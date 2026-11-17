@@ -49,9 +49,11 @@ jobs:
   # parallel and push the multi-arch manifest directly. arm64 is only built on
   # pushes to main and release tags — PR and manual dispatch builds stay
   # amd64-only to keep iteration fast. Fork PRs skip the job so untrusted
-  # changes do not run on the hosted image builders.
+  # changes do not run on the hosted image builders. The fork publishes
+  # through Buildkite ECR; these hosted builders and the registry/overlay
+  # below belong to the upstream repository.
   build:
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
+    if: ${{ github.repository == 'paradigmxyz/centaur' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) }}
     runs-on: depot-ubuntu-24.04
     # Warm builds finish in a few minutes and a cold agent build in well under
     # this. A stalled remote build step otherwise holds the run (and, on main,
@@ -206,7 +208,7 @@ jobs:
   # Runs the e2e scenarios against the images just published.
   e2e:
     needs: build
-    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+    if: ${{ github.repository == 'paradigmxyz/centaur' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') }}
     permissions:
       contents: read
     uses: ./.github/workflows/e2e.yml
@@ -214,7 +216,7 @@ jobs:
   notify-centaur-paradigm:
     name: Notify Paradigm Overlay
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.repository == 'paradigmxyz/centaur' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: depot-ubuntu-24.04
     environment: centaur-paradigm-dispatch
     permissions: {}
