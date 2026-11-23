@@ -2444,9 +2444,14 @@ async function syncThreadMessageToSession(
     const latest = (await thread.state) ?? {}
     const latestMessageIds = new Set(latest.forwardedMessageIds ?? [])
     for (const item of messagesToAppend) latestMessageIds.add(item.id)
+    // api-rs answers the append only after it has handed the message to the
+    // active execution, so a delivered steer's reaction is removed once the
+    // forward returns (finishSteeringReaction). A steer api-rs could not
+    // deliver becomes its own queued turn and keeps its reaction until that
+    // turn's response posts, as does a message that starts a turn
+    // (commitExecutionStarted).
     const steeringReactionAck = input.steeringReactionAck
-    const holdSteeringReaction =
-      steeringReactionAck !== undefined && latest.activeExecution === true
+    const holdSteeringReaction = steeringReactionAck !== undefined && queuedPendingTurn
     // Queue the turn before marking the message forwarded, so no crash can
     // leave it forwarded yet unanswered.
     if (queuedPendingTurn) await enqueuePendingTurn(thread, message, input, trace)
