@@ -1876,6 +1876,11 @@ impl SessionRuntime {
         Ok(session)
     }
 
+    /// Append messages and steer newly inserted ones into the thread's active
+    /// execution. Steering is at most once per `client_message_id`: a retry
+    /// with an id already on the thread is not forwarded again, so a retry
+    /// after a crash between the commit and the forward is stored but not
+    /// steered.
     pub async fn append_messages(
         &self,
         thread_key: &ThreadKey,
@@ -11561,6 +11566,7 @@ mod adoption_tests {
         let (new_messages, _) =
             newly_appended(&[message("webhook:x:1"), message("webhook:x:2")], &again);
         assert_eq!(new_messages, vec![message("webhook:x:2")]);
+        reset_test_store(&store).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
