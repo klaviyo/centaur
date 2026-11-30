@@ -508,6 +508,46 @@ trigger key is configured, Centaur uses the raw body SHA-256 hash.
 The webhook endpoint returns `202` when it creates a new run and `200` when the
 same trigger key maps to an existing run.
 
+### Run an agent per event
+
+`WebhookAgent` is a ready-made handler for the common case: pull a few fields
+out of the payload, skip some events, run one agent turn.
+
+```python
+from api.webhook_agent import Field, Precheck, WebhookAgent
+
+async def resolve_pr(values, ctx):
+    pr = await find_open_pr(values["sha"])  # your lookup, e.g. GitHub's API
+    return Precheck(values={"pr": str(pr)}) if pr else Precheck(skip="no_open_pr")
+
+handler = WebhookAgent(
+    fields={
+        "sha": Field("body:sha", pattern=r"[0-9a-f]{40}", required=True),
+        "state": Field("body:state", pattern=r"failure|error", required=True),
+    },
+    precheck=resolve_pr,
+    derived={"pr": r"\d{1,9}"},
+    thread_key="status:pr:$pr",
+    message_id="$sha",
+    prompt="CI failed on PR $pr at $sha.\n\n$event",
+)
+```
+
+`Field` sources are `body:<dot.path>`, `header:<name>` and `query:<name>`; a
+`pattern` with a named group `value` keeps just that group. `precheck` (sync or
+async) gets the extracted fields and the context and returns a `Precheck`: a
+`skip` reason, or `values` computed in code. If it raises, the event is skipped
+(`precheck_error:<ExceptionClass>`) and no turn runs. A derived value is usable
+only if declared in `derived` with a regex it must fully match, else the event
+is skipped as `invalid_derived:<name>`. `message_id` templates the turn's
+idempotency id; without it the body hash is used.
+
+Payloads are attacker-influenced text. A value reaches the prompt only through
+`$event`, which renders the extracted fields as JSON inside an
+`<untrusted-event>` fence the agent is told not to obey, or by name, and only
+for a `pattern`-checked field or a derived value; other references fail when
+the module loads. Unpatterned text is cut to `MAX_FIELD_CHARS` (4,000).
+
 ## Verify
 
 After deploying an overlay, check API logs for workflow load events and create a
