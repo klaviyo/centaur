@@ -48,6 +48,10 @@ class RequestRpc(FakeRpc):
     def __init__(self) -> None:
         super().__init__()
         self.requests = []
+        self.notifications = []
+
+    def notify(self, payload):
+        self.notifications.append(payload)
 
     async def request(self, payload):
         self.requests.append(payload)
@@ -333,6 +337,7 @@ class WorkflowHostTests(unittest.TestCase):
             },
         )
 
+        self.assertIn("workflow_agent_defaults_ignored", json.dumps(rpc.notifications))
         result = asyncio.run(ctx.agent_turn("this event", message_id="m-1"))
         self.assertEqual(result, {"model": "claude-opus-4-8", "text": "this event", "message_id": "m-1"})
         [agent] = asyncio.run(ctx.run_agents([{"name": "a", "text": "x"}]))["results"]

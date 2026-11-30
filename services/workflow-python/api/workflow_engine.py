@@ -70,6 +70,9 @@ class WorkflowContext:
             key: value for key, value in (agent_defaults or {}).items()
             if key not in _TURN_IDENTITY_KEYS
         }
+        ignored = sorted(set(agent_defaults or {}) & _TURN_IDENTITY_KEYS)
+        if ignored:
+            self.log("workflow_agent_defaults_ignored", keys=ignored)
         self.tools = WorkflowTools(WorkflowToolManager(self._rpc))
 
     def log(self, event: str, **fields: Any) -> None:
