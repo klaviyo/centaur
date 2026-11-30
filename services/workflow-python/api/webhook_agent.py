@@ -15,7 +15,7 @@ of a hand-written handler::
         },
         precheck=resolve_pr,  # returns Precheck(skip=...) or Precheck(values={"pr": "42"})
         derived={"pr": r"[0-9]{1,9}"},
-        thread_key="status:pr:$pr",
+        thread_key="status:pr:$pr:$sha",
         prompt="CI failed on PR $pr.\\n\\n$event",
     )
 

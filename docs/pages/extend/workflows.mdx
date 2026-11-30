@@ -527,7 +527,7 @@ handler = WebhookAgent(
     },
     precheck=resolve_pr,
     derived={"pr": r"[0-9]{1,9}"},
-    thread_key="status:pr:$pr",
+    thread_key="status:pr:$pr:$sha",
     message_id="$sha",
     prompt="CI failed on PR $pr at $sha.\n\n$event",
 )
@@ -554,7 +554,10 @@ same message id; the session store neither re-appends nor forwards a message it
 already holds, so the turn reattaches to its original execution. The rendered
 `message_id` is also the turn's execution key, so give each distinct prompt its
 own id: a new prompt sent with the key of a turn that is still running is
-stored but not delivered to it. `agent` options can't replace the turn's text
+stored but not delivered to it. Give distinct events that can overlap distinct
+threads too (the example keys the thread by commit): a new prompt on a thread
+whose turn is still running is steered into that turn, and a thread runs one
+execution at a time. `agent` options can't replace the turn's text
 or keys (`idempotency_key`, `client_message_id` and the like).
 
 Payloads are attacker-influenced text. A value reaches the prompt only through

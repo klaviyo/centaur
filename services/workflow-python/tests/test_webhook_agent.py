@@ -458,6 +458,44 @@ class PrecheckTests(unittest.TestCase):
         self.assertEqual(result, {"skipped": True, "reason": "precheck_error:TypeError"})
         self.assertEqual(ctx.turns, [])
 
+    def test_module_defaults_cannot_merge_two_events_through_the_real_context(self) -> None:
+        from api.workflow_engine import WorkflowContext
+
+        class Rpc:
+            def __init__(self):
+                self.turns = []
+
+            def notify(self, payload):
+                pass
+
+            async def request(self, payload):
+                if payload["type"] == "ctx.step.get":
+                    return {"done": False, "checkpoint_name": payload["step"]}
+                if payload["type"] == "ctx.step.put":
+                    return payload["value"]
+                if payload["type"] == "ctx.agent_turn":
+                    self.turns.append(payload["args"])
+                    return {"status": "completed"}
+                raise AssertionError(payload["type"])
+
+        async def precheck(values, ctx):
+            return Precheck(values={"pr": "42"})
+
+        rpc = Rpc()
+        ctx = WorkflowContext(
+            rpc, run_id="r", task_id="t", workflow_name="unit",
+            agent_defaults={"model": "m", "text": "default", "idempotency_key": "fixed"},
+        )
+        handler = status_agent(precheck, thread_key="status:pr:$pr:$sha")
+        for sha in ("a" * 40, "b" * 40):
+            asyncio.run(handler(envelope({"sha": sha, "context": "ci/build"}), ctx))
+        first, second = rpc.turns
+        self.assertNotEqual(first["message_id"], second["message_id"])
+        self.assertNotIn("idempotency_key", first)
+        self.assertTrue(first["text"].startswith("CI failed on PR 42 (" + "a" * 40))
+        self.assertTrue(second["text"].startswith("CI failed on PR 42 (" + "b" * 40))
+        self.assertEqual((first["model"], second["model"]), ("m", "m"))
+
     def test_turn_is_checkpointed(self) -> None:
         async def precheck(values, ctx):
             return Precheck(values={"pr": "42"})
