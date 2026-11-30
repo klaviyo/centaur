@@ -1968,14 +1968,26 @@ impl SessionRuntime {
         // Only newly inserted messages steer an active execution: a repeated
         // client_message_id (a retried or replayed delivery) is already part
         // of the thread and must not be forwarded into the running turn again.
-        let (new_messages, new_ids) = newly_appended(messages, &appended);
-        self.forward_messages_to_active_execution(
-            thread_key,
-            &new_messages,
-            &new_ids,
-            own_execution_key,
-        )
-        .await;
+        if appended.iter().all(|message| message.inserted) {
+            // The common case: nothing was repeated, so forward as-is.
+            let ids: Vec<String> = appended.iter().map(|m| m.message_id.clone()).collect();
+            self.forward_messages_to_active_execution(
+                thread_key,
+                messages,
+                &ids,
+                own_execution_key,
+            )
+            .await;
+        } else {
+            let (new_messages, new_ids) = newly_appended(messages, &appended);
+            self.forward_messages_to_active_execution(
+                thread_key,
+                &new_messages,
+                &new_ids,
+                own_execution_key,
+            )
+            .await;
+        }
         self.spawn_session_title_generation(thread_key);
         Ok(appended
             .into_iter()
