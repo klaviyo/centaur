@@ -130,6 +130,17 @@ describe('Slack user-group mentions in streamed text', () => {
     expectStreamed(short, short.replace('> <@S0BRZ82M9EY>', '> <!subteam^S0BRZ82M9EY>'))
   })
 
+  it('leaves a token escaped by an odd number of backslashes', () => {
+    expectStreamed('Write \\<@S0BRZ82M9EY> literally, ask <@S0BRZ82M9EY>',
+      'Write \\<@S0BRZ82M9EY> literally, ask <!subteam^S0BRZ82M9EY>')
+    expectStreamed('odd \\\\\\<@S0BRZ82M9EY>', 'odd \\\\\\<@S0BRZ82M9EY>')
+    expectStreamed('even \\\\<@S0BRZ82M9EY>', 'even \\\\<!subteam^S0BRZ82M9EY>')
+  })
+
+  it('leaves an HTML-escaped explicit token as written', () => {
+    expectStreamed('Write &lt;@S0BRZ82M9EY&gt; literally', 'Write &lt;@S0BRZ82M9EY&gt; literally')
+  })
+
   it('emits backtick and tilde runs immediately, however long', () => {
     const filter = new SlackMentionFilter()
     for (let index = 0; index < 1000; index += 1) expect(filter.append('`')).toBe('`')

@@ -38,8 +38,8 @@ type Run = { marker: Marker; length: number; lineStart: boolean; escaped: boolea
  * backtick run, not escaped by an odd number of backslashes, closed by a run
  * of the same length on the same line. Inside another Slack token (`<@`,
  * `<#`, `<!` or `<scheme:`, nested ones counted, ending at its `>` or the
- * newline) nothing is rewritten and backticks are not code; any other `<` is
- * plain text.
+ * newline) nothing is rewritten and backticks are not code; any other `<`,
+ * and a `<` escaped by an odd number of backslashes, is plain text.
  */
 export class SlackMentionFilter {
   private pending = ''
@@ -93,7 +93,8 @@ export class SlackMentionFilter {
         continue
       }
       this.endRun()
-      if (character === '<' && !this.inCode()) {
+      // After an odd run of backslashes, `\<` is a literal `<`: no token starts here.
+      if (character === '<' && !this.inCode() && this.backslashes % 2 === 0) {
         const rest = text.slice(offset)
         const match = this.tokenDepth === 0 ? USER_GROUP_TOKEN.exec(rest) : null
         if (match && match[0].length <= MAX_TOKEN) {

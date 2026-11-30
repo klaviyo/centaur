@@ -410,3 +410,53 @@ for (const cache of [false, true]) {
     }
   })
 }
+
+// An ID right after an escaped "&lt;" is literal text: posts and the stream
+// fallback keep the SDK's old non-resolving <@…> rather than notifying the group.
+// A correct subteam mention after "&lt;" is unchanged.
+const ESCAPED_TEXT = 'Write &lt;@S0BRZ82M9EY&gt; literally, keep &lt;<!subteam^S0C22UJFAUA>, ask @S0C4WTXCXL5.'
+const ESCAPED_LINKED = 'Write &lt;<@S0BRZ82M9EY>&gt; literally, keep &lt;<!subteam^S0C22UJFAUA>, ask <!subteam^S0C4WTXCXL5>.'
+
+it('keeps an HTML-escaped group example non-resolving in a post', async () => {
+  const calls: Array<{ method: string; body: Record<string, string> }> = []
+  const server = Bun.serve({ port: 0, async fetch(request) {
+    const method = new URL(request.url).pathname.split('/').at(-1)!
+    calls.push({ method, body: Object.fromEntries(new URLSearchParams(await request.text())) })
+    return Response.json({ ok: true, ts: '100.1' })
+  } })
+  const adapter = createSlackAdapter({
+    botToken: 'xoxb-fixture', signingSecret: 'fixture', botUserId: 'UBOT', apiUrl: `${server.url}api/`,
+    logger: new ConsoleLogger('silent'),
+  })
+  try {
+    await adapter.postMessage('slack:CCHANNEL:100', { markdown: ESCAPED_TEXT })
+    await adapter.postMessage('slack:CCHANNEL:100', ESCAPED_TEXT)
+    const posts = calls.filter(call => call.method === 'chat.postMessage')
+    expect(posts.map(call => call.body.markdown_text ?? call.body.text)).toEqual([ESCAPED_LINKED, ESCAPED_LINKED])
+  } finally {
+    await server.stop(true)
+  }
+})
+
+it('keeps an HTML-escaped group example non-resolving when the stream falls back to posts', async () => {
+  const calls: Array<{ method: string; body: Record<string, string> }> = []
+  const server = Bun.serve({ port: 0, async fetch(request) {
+    const method = new URL(request.url).pathname.split('/').at(-1)!
+    calls.push({ method, body: Object.fromEntries(new URLSearchParams(await request.text())) })
+    if (method === 'chat.startStream') return Response.json({ ok: false, error: 'feature_not_enabled' })
+    return Response.json({ ok: true, ts: '100.1' })
+  } })
+  const adapter = createSlackAdapter({
+    botToken: 'xoxb-fixture', signingSecret: 'fixture', botUserId: 'UBOT', apiUrl: `${server.url}api/`,
+    logger: new ConsoleLogger('silent'),
+  })
+  try {
+    await adapter.stream('slack:CCHANNEL:100', (async function* () {
+      yield ESCAPED_TEXT
+    })(), { recipientUserId: 'UUSER', recipientTeamId: 'TTEAM', updateIntervalMs: 0 })
+    const final = calls.filter(call => call.method === 'chat.update' || call.method === 'chat.postMessage').at(-1)!
+    expect(final.body.markdown_text).toBe(ESCAPED_LINKED)
+  } finally {
+    await server.stop(true)
+  }
+})
