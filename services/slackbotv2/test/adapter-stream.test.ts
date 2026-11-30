@@ -385,3 +385,53 @@ it('links bare user-group IDs as subteam mentions in posted markdown', async () 
     await server.stop(true)
   }
 })
+
+// With chat state, a cached user name wins over the group-ID shape, and a post
+// makes the group decision once (in finalize), so adjacent IDs link once.
+function withUserCache(adapter: ReturnType<typeof createSlackAdapter>) {
+  const users: Record<string, string> = { alice: 'UALICE', someth1ng: 'USOMETHING' }
+  Object.assign(adapter, { chat: { getState: () => ({
+    getList: async (key: string) => {
+      const name = Object.keys(users).find(user => key.endsWith(`:${user}`) || key.endsWith(user))
+      return name ? [users[name]] : []
+    }
+  }) } })
+  return adapter
+}
+
+it('resolves cached names first and skips quoted fences when linking groups in a native stream', async () => {
+  const fixture = streamFixture()
+  withUserCache(fixture.adapter)
+  try {
+    await fixture.adapter.stream('slack:CCHANNEL:100', (async function* () {
+      yield 'Hey @alice and @S0BRZ82M9EY, @SOMETH1NG\n'
+      yield '> ```\n> @S0BRZ82M9EY\n> ```\n'
+      yield 'after @S0C22UJFAUA\n'
+    })(), streamOptions)
+    const [message] = [...fixture.messages.values()]
+    expect(message!.text).toBe('Hey <@UALICE> and <!subteam^S0BRZ82M9EY>, <@USOMETHING>\n' +
+      '> ```\n> @S0BRZ82M9EY\n> ```\nafter <!subteam^S0C22UJFAUA>\n')
+  } finally {
+    await fixture.close()
+  }
+})
+
+it('links each bare group ID once in a post with chat state', async () => {
+  const calls: Array<{ method: string; body: Record<string, string> }> = []
+  const server = Bun.serve({ port: 0, async fetch(request) {
+    const method = new URL(request.url).pathname.split('/').at(-1)!
+    calls.push({ method, body: Object.fromEntries(new URLSearchParams(await request.text())) })
+    return Response.json({ ok: true, ts: '100.1' })
+  } })
+  const adapter = withUserCache(createSlackAdapter({
+    botToken: 'xoxb-fixture', signingSecret: 'fixture', botUserId: 'UBOT', apiUrl: `${server.url}api/`,
+    logger: new ConsoleLogger('silent'),
+  }))
+  try {
+    await adapter.postMessage('slack:CCHANNEL:100', { markdown: 'Ask @alice, @SOMETH1NG and @S0BRZ82M9EY@S0C22UJFAUA.' })
+    expect(calls.at(-1)!.body.markdown_text)
+      .toBe('Ask <@UALICE>, <@USOMETHING> and <!subteam^S0BRZ82M9EY>@S0C22UJFAUA.')
+  } finally {
+    await server.stop(true)
+  }
+})

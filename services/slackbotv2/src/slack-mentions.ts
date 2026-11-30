@@ -13,11 +13,15 @@
 
 /** Longest `<@S…|label>` token rewritten, and so the most text ever held back. */
 const MAX_TOKEN = 256
-const USER_GROUP_TOKEN = /^<@(S[A-Z0-9]+)(\|[^<>\n]*)?>/
+/** A user-group ID, as the SDK patch recognizes one: S, a digit, at least nine characters. */
+const USER_GROUP_TOKEN = /^<@(S(?=[A-Z0-9]*\d)[A-Z0-9]{8,})(\|[^<>\n]*)?>/
 const PARTIAL_USER_GROUP_TOKEN = /^<(?:@(?:S[A-Z0-9]*(?:\|[^<>\n]*)?)?)?$/
+/** How a Slack `<…>` token starts: a mention, channel or special token, or a URL scheme. */
+const SLACK_TOKEN_OPENER = /^<(?:[@#!]|[A-Za-z][A-Za-z0-9+.-]*:)/
+const PARTIAL_SLACK_TOKEN_OPENER = /^<(?:[A-Za-z][A-Za-z0-9+.-]*)?$/
 
 type Marker = '`' | '~'
-type Run = { marker: Marker; length: number; lineStart: boolean; escaped: boolean }
+type Run = { marker: Marker; length: number; lineStart: boolean; escaped: boolean; inToken: boolean }
 
 /**
  * Streaming-safe like CitationTextFilter: only a possible `<@S…` token (at
@@ -30,9 +34,10 @@ type Run = { marker: Marker; length: number; lineStart: boolean; escaped: boolea
  * unless a backtick fence's info string has a backtick, and a line of the same
  * marker at least as long with nothing after it closes it. Inline code is a
  * backtick run, not escaped by an odd number of backslashes, closed by a run
- * of the same length on the same line. A `<` that does not start a group
- * token opens a Slack token that lasts to the next `>` or newline, and nothing
- * inside it is rewritten.
+ * of the same length on the same line. Inside another Slack token (`<@`,
+ * `<#`, `<!` or `<scheme:`, nested ones counted, ending at its `>` or the
+ * newline) nothing is rewritten and backticks are not code; any other `<` is
+ * plain text.
  */
 export class SlackMentionFilter {
   private pending = ''
@@ -45,7 +50,8 @@ export class SlackMentionFilter {
   /** A fence marker on this line; whether it opens or closes is known at the newline. */
   private fenceLine: { run: Run; text: boolean; backtick: boolean } | null = null
   private inlineRun = 0
-  private inAngle = false
+  /** Open Slack `<…>` tokens on this line. */
+  private tokenDepth = 0
 
   append(text: string): string {
     return this.consume(this.pending + text, false)
@@ -72,7 +78,8 @@ export class SlackMentionFilter {
             marker: character,
             length: 1,
             lineStart: this.lineStart,
-            escaped: this.backslashes % 2 === 1
+            escaped: this.backslashes % 2 === 1,
+            inToken: this.tokenDepth > 0
           }
         }
         output += this.emit(character)
@@ -80,9 +87,9 @@ export class SlackMentionFilter {
         continue
       }
       this.endRun()
-      if (character === '<' && !this.inAngle && !this.inCode()) {
+      if (character === '<' && !this.inCode()) {
         const rest = text.slice(offset)
-        const match = USER_GROUP_TOKEN.exec(rest)
+        const match = this.tokenDepth === 0 ? USER_GROUP_TOKEN.exec(rest) : null
         if (match && match[0].length <= MAX_TOKEN) {
           output += `<!subteam^${match[1]}${match[2] ?? ''}>`
           this.backslashes = 0
@@ -90,10 +97,13 @@ export class SlackMentionFilter {
           offset += match[0].length
           continue
         }
-        if (!match && !final && rest.length < MAX_TOKEN && PARTIAL_USER_GROUP_TOKEN.test(rest)) {
+        const undecided = (this.tokenDepth === 0 && PARTIAL_USER_GROUP_TOKEN.test(rest)) ||
+          PARTIAL_SLACK_TOKEN_OPENER.test(rest)
+        if (!match && !final && rest.length < MAX_TOKEN && undecided) {
           this.pending = rest
           return output
         }
+        if (SLACK_TOKEN_OPENER.test(rest)) this.tokenDepth += 1
       }
       output += this.emit(character)
       offset += 1
@@ -107,8 +117,7 @@ export class SlackMentionFilter {
       this.endLine()
       return character
     }
-    if (character === '<' && !this.inCode()) this.inAngle = true
-    else if (character === '>') this.inAngle = false
+    if (character === '>' && this.tokenDepth > 0) this.tokenDepth -= 1
     if (this.fenceLine) {
       if (this.run) {
         if (character === '`') this.fenceLine.backtick = true
@@ -128,7 +137,9 @@ export class SlackMentionFilter {
     const run = this.run
     if (!run) return
     this.run = null
-    if (this.fenceLine) {
+    if (run.inToken) {
+      // Backticks inside a Slack token (a link label, say) are not code.
+    } else if (this.fenceLine) {
       // A later run on a fence line is part of its info string.
       this.fenceLine.text = true
       if (run.marker === '`') this.fenceLine.backtick = true
@@ -158,7 +169,7 @@ export class SlackMentionFilter {
     }
     this.fenceLine = null
     this.inlineRun = 0
-    this.inAngle = false
+    this.tokenDepth = 0
     this.lineStart = true
     this.indent = 0
   }

@@ -1,5 +1,5 @@
 diff --git a/dist/index.js b/dist/index.js
-index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede8460d462 100644
+index 15079461bef1214fb56d6db919d59f4fa547327e..d8ae6eb43efce018ab9b49fb7b177d3e9bf7e2a7 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -1,3 +1,368 @@
@@ -400,7 +400,15 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
  var SLACK_RESPONSE_URL_HOSTS = /* @__PURE__ */ new Set([
    "hooks.slack-gov.com",
    "hooks.slack.com"
-@@ -4310,7 +4687,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -1455,6 +1832,7 @@ var TOKEN_LIFECYCLE_EVENT_TYPES = /* @__PURE__ */ new Set([
+   "tokens_revoked"
+ ]);
+ var FENCE_LINE_PATTERN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
++var BLOCK_QUOTE_PREFIX_PATTERN = /^(?: {0,3}> ?)+/;
+ var TABLE_ROW_PATTERN = /^\|.*\|$/;
+ var TABLE_SEPARATOR_PATTERN = /^\|[\s:]*-+[\s:]*(?:\|[\s:]*-+[\s:]*)*\|$/;
+ var FenceTracker = class {
+@@ -4310,7 +4688,7 @@ var SlackAdapter = class _SlackAdapter {
          userName,
          fullName,
          email,
@@ -409,41 +417,51 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
          isSystem: event.user === SLACK_SYSTEM_USER_ID,
          isMe
        },
-@@ -4498,12 +4875,12 @@ var SlackAdapter = class _SlackAdapter {
+@@ -4496,9 +4874,9 @@ var SlackAdapter = class _SlackAdapter {
+    * reverse user cache. When multiple users share a display name, prefers
+    * the one who is a participant in the given thread.
     */
-   async resolveOutgoingMentions(text, threadId) {
+-  async resolveOutgoingMentions(text, threadId) {
++  async resolveOutgoingMentions(text, threadId, linkGroups = false) {
      if (!this.chat) {
 -      return text;
-+      return linkUserGroupIds(text);
++      return linkGroups ? linkUserGroupIds(text) : text;
      }
      const state = this.chat.getState();
      const mentions = /* @__PURE__ */ new Map();
-     replaceBareMentions2(text, (mention, name) => {
--      if (SLACK_USER_ID_EXACT_PATTERN.test(name)) {
-+      if (SLACK_USER_ID_EXACT_PATTERN.test(name) || SLACK_USER_GROUP_ID_PATTERN.test(name)) {
-         return mention;
-       }
-       if (!mentions.has(name.toLowerCase())) {
-@@ -4512,7 +4889,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -4512,7 +4890,7 @@ var SlackAdapter = class _SlackAdapter {
        return mention;
      });
      if (mentions.size === 0) {
 -      return text;
-+      return linkUserGroupIds(text);
++      return linkGroups ? linkUserGroupIds(text) : text;
      }
      for (const name of mentions.keys()) {
        const userIds = await state.getList(
-@@ -4535,6 +4912,9 @@ var SlackAdapter = class _SlackAdapter {
+@@ -4535,9 +4913,12 @@ var SlackAdapter = class _SlackAdapter {
        if (SLACK_USER_ID_EXACT_PATTERN.test(name)) {
          return mention;
        }
-+      if (SLACK_USER_GROUP_ID_PATTERN.test(name)) {
-+        return `<!subteam^${name}>`;
-+      }
++      // A cached user name wins; an unresolved group-shaped ID links as a
++      // group only where no later pass links bare mentions (native streams).
++      const unresolved = linkGroups && SLACK_USER_GROUP_ID_PATTERN.test(name) ? `<!subteam^${name}>` : mention;
        const userIds = mentions.get(name.toLowerCase());
        if (!userIds || userIds.length === 0) {
-         return mention;
-@@ -5324,7 +5704,7 @@ var SlackAdapter = class _SlackAdapter {
+-        return mention;
++        return unresolved;
+       }
+       if (userIds.length === 1) {
+         return `<@${userIds[0]}>`;
+@@ -4548,7 +4929,7 @@ var SlackAdapter = class _SlackAdapter {
+           return `<@${inThread[0]}>`;
+         }
+       }
+-      return mention;
++      return unresolved;
+     });
+   }
+   /**
+@@ -5324,7 +5705,7 @@ var SlackAdapter = class _SlackAdapter {
      }
      this.logger.debug("Slack: starting stream", { channel, threadTs });
      const token = await this.getToken();
@@ -452,7 +470,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
        channel,
        thread_ts: threadTs,
        ...options?.recipientUserId && {
-@@ -5336,7 +5716,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5336,7 +5717,7 @@ var SlackAdapter = class _SlackAdapter {
        ...options?.taskDisplayMode && {
          task_display_mode: options.taskDisplayMode
        }
@@ -461,7 +479,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
      const segment = {
        streamer: createStreamer(),
        startedAt: void 0,
-@@ -5345,6 +5725,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5345,6 +5726,7 @@ var SlackAdapter = class _SlackAdapter {
        tableHeader: ""
      };
      let rotations = 0;
@@ -469,7 +487,30 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
      const finalizedMessageIds = [];
      const toStreamResult = (message) => message && {
        ...message,
-@@ -5453,6 +5834,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5368,16 +5750,19 @@ var SlackAdapter = class _SlackAdapter {
+           lineStart,
+           newlineAt === -1 ? lineEnd : newlineAt
+         );
+-        if (fences.open || FENCE_LINE_PATTERN.test(line)) {
++        // Fences inside block quotes are code too.
++        const unquoted = line.replace(BLOCK_QUOTE_PREFIX_PATTERN, "");
++        if (fences.open || FENCE_LINE_PATTERN.test(unquoted)) {
+           resolvedCommitted += piece;
+         } else {
+           resolvedCommitted += await this.resolveOutgoingMentions(
+             piece,
+-            threadId
++            threadId,
++            true
+           );
+         }
+         if (newlineAt !== -1) {
+-          fences.feed(line);
++          fences.feed(unquoted);
+         }
+         resolvedSourceDone = lineEnd;
+       }
+@@ -5453,6 +5838,7 @@ var SlackAdapter = class _SlackAdapter {
        }
      };
      const disableStructuredChunks = (chunkType, error) => {
@@ -477,7 +518,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
        structuredChunksSupported = false;
        this.logger.warn(
          "Structured streaming chunk failed, falling back to text-only streaming. Ensure your Slack app manifest includes the agent/assistant feature and the assistant:write scope",
-@@ -5538,6 +5920,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5538,6 +5924,7 @@ var SlackAdapter = class _SlackAdapter {
            });
            disableStructuredChunks("task_update", error);
          }
@@ -485,7 +526,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
          lastFlushed = sent;
          this.logger.debug("Slack: rotated stream segment", {
            channel,
-@@ -5545,7 +5928,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5545,7 +5932,7 @@ var SlackAdapter = class _SlackAdapter {
            ageMs
          });
        } catch (error) {
@@ -494,7 +535,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
            throw error;
          }
          this.logger.warn(
-@@ -5586,7 +5969,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5586,7 +5973,7 @@ var SlackAdapter = class _SlackAdapter {
        try {
          await sendDelta(delta, false);
        } catch (error) {
@@ -503,7 +544,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
            throw error;
          }
          switchToFallback(error);
-@@ -5615,6 +5998,8 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5615,6 +6002,8 @@ var SlackAdapter = class _SlackAdapter {
          disableStructuredChunks(chunk.type, error);
        }
      };
@@ -512,7 +553,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
      for await (const chunk of textStream) {
        if (options?.signal?.aborted) {
          break;
-@@ -5631,6 +6016,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5631,6 +6020,7 @@ var SlackAdapter = class _SlackAdapter {
      }
      renderer.finish();
      await flushCommitted(true);
@@ -520,7 +561,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
      if (fallback.mode === "fallback") {
        if (options?.stopBlocks || this.feedbackButtons) {
          this.logger.warn(
-@@ -5655,9 +6041,14 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5655,9 +6045,14 @@ var SlackAdapter = class _SlackAdapter {
      };
      let result;
      try {
@@ -537,7 +578,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
          switchToFallback(error);
          await flushFallback(true);
          this.logger.debug("Slack: fallback stream complete", {
-@@ -5666,7 +6057,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5666,7 +6061,7 @@ var SlackAdapter = class _SlackAdapter {
          await this.endTyping(threadId, options?.sessionStatus ?? "active");
          return toStreamResult(fallback.message);
        }
@@ -546,7 +587,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
          throw error;
        }
        const unconfirmed = lastAppended.slice(lastFlushed.length);
-@@ -5712,7 +6103,18 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5712,7 +6107,18 @@ var SlackAdapter = class _SlackAdapter {
        threadId,
        raw: result
      });
@@ -565,7 +606,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..a508daf6a783ef7fb6f4cd8405014ede
    /**
     * Open a direct message conversation with a user.
     * Returns a thread ID that can be used to post messages.
-@@ -6029,7 +6431,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -6029,7 +6435,7 @@ var SlackAdapter = class _SlackAdapter {
          userId: event.user || event.bot_profile?.user_id || event.bot_id || "unknown",
          userName,
          fullName,

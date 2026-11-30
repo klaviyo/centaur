@@ -90,6 +90,27 @@ describe('Slack user-group mentions in streamed text', () => {
     expectStreamed(text, text.replace('link> <@S0BRZ82M9EY>', 'link> <!subteam^S0BRZ82M9EY>'))
   })
 
+  it('rewrites only group-shaped IDs, as the SDK patch recognizes them', () => {
+    const text = '<@SUPPORT>, <@S12> and <@S1234567> stay; <@S12345678> changes.'
+    expectStreamed(text, text.replace('<@S12345678>', '<!subteam^S12345678>'))
+  })
+
+  it('counts nested Slack tokens', () => {
+    const text = '<https://example.com|<@U0BMTJ9UF0F> and <@S0BRZ82M9EY>> then <@S0BRZ82M9EY>'
+    expectStreamed(text, text.replace('> then <@S0BRZ82M9EY>', '> then <!subteam^S0BRZ82M9EY>'))
+  })
+
+  it('treats a < that does not open a Slack token as text', () => {
+    expectStreamed('1 < 2, ask <@S0BRZ82M9EY>', '1 < 2, ask <!subteam^S0BRZ82M9EY>')
+    expectStreamed('takes <5 min, cc <@S0BRZ82M9EY>', 'takes <5 min, cc <!subteam^S0BRZ82M9EY>')
+    expectStreamed('a <b> c <@S0BRZ82M9EY>', 'a <b> c <!subteam^S0BRZ82M9EY>')
+  })
+
+  it('keeps backticks inside a Slack token out of the code state', () => {
+    const text = '<https://example.com|a ` label> Ask <@S0BRZ82M9EY>'
+    expectStreamed(text, text.replace('Ask <@S0BRZ82M9EY>', 'Ask <!subteam^S0BRZ82M9EY>'))
+  })
+
   it('emits backtick and tilde runs immediately, however long', () => {
     const filter = new SlackMentionFilter()
     for (let index = 0; index < 1000; index += 1) expect(filter.append('`')).toBe('`')
