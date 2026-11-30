@@ -4,11 +4,12 @@
  * and Slack shows the raw ID instead of notifying the group.
  *
  * SlackMentionFilter rewrites those explicit `<@S…>` tokens in outgoing text.
- * A bare `@S…` is left to the Chat SDK, whose mention linking (patched in
- * patches/@chat-adapter__slack@4.44.0.patch) writes group IDs as subteam
- * mentions on posts, edits and streams alike. User, channel and special
- * mentions are never changed, and neither is code or the inside of another
- * Slack `<…>` token such as a link.
+ * A bare `@S…` is left to the Chat SDK: on posts and edits it links bare
+ * mentions, and its patch (patches/@chat-adapter__slack@4.44.0.patch) writes
+ * a group ID there as a subteam mention. Native streams don't link bare
+ * mentions, so a bare `@S…` is sent as written, as before. User, channel and
+ * special mentions are never changed, and neither is code or the inside of
+ * another Slack `<…>` token such as a link.
  */
 
 /** Longest `<@S…|label>` token rewritten, and so the most text ever held back. */
@@ -32,7 +33,8 @@ type Run = { marker: Marker; length: number; lineStart: boolean; escaped: boolea
  * Code follows the SDK's fence rules: after up to three spaces (and any
  * block-quote `>` markers), three or more backticks or tildes open a fence,
  * unless a backtick fence's info string has a backtick, and a line of the same
- * marker at least as long with nothing after it closes it. Inline code is a
+ * marker at least as long with nothing after it, at the same quote depth,
+ * closes it. A fence opened inside a block quote also ends with the quote. Inline code is a
  * backtick run, not escaped by an odd number of backslashes, closed by a run
  * of the same length on the same line. Inside another Slack token (`<@`,
  * `<#`, `<!` or `<scheme:`, nested ones counted, ending at its `>` or the
@@ -46,7 +48,10 @@ export class SlackMentionFilter {
   private lineStart = true
   private indent = 0
   private run: Run | null = null
-  private fence: { marker: Marker; length: number } | null = null
+  private fence: { marker: Marker; length: number; quoteDepth: number } | null = null
+  /** Block-quote markers before this line's content, known once the prefix ends. */
+  private quoteDepth = 0
+  private prefixDone = false
   /** A fence marker on this line; whether it opens or closes is known at the newline. */
   private fenceLine: { run: Run; text: boolean; backtick: boolean } | null = null
   private inlineRun = 0
@@ -69,6 +74,7 @@ export class SlackMentionFilter {
     let offset = 0
     while (offset < text.length) {
       const character = text[offset]!
+      if (!this.prefixDone && character !== ' ' && character !== '>' && character !== '\n') this.endPrefix()
       if (character === '`' || character === '~') {
         if (this.run?.marker === character) {
           this.run.length += 1
@@ -103,7 +109,9 @@ export class SlackMentionFilter {
           this.pending = rest
           return output
         }
-        if (SLACK_TOKEN_OPENER.test(rest)) this.tokenDepth += 1
+        const opener = SLACK_TOKEN_OPENER.exec(rest)
+        // The same limit as a held opener, so splitting never changes the result.
+        if (opener && opener[0].length < MAX_TOKEN) this.tokenDepth += 1
       }
       output += this.emit(character)
       offset += 1
@@ -117,7 +125,8 @@ export class SlackMentionFilter {
       this.endLine()
       return character
     }
-    if (character === '>' && this.tokenDepth > 0) this.tokenDepth -= 1
+    if (character === '>' && !this.prefixDone) this.quoteDepth += 1
+    else if (character === '>' && this.tokenDepth > 0) this.tokenDepth -= 1
     if (this.fenceLine) {
       if (this.run) {
         if (character === '`') this.fenceLine.backtick = true
@@ -155,16 +164,24 @@ export class SlackMentionFilter {
     this.lineStart = false
   }
 
+  /** The line's quote prefix has ended: a fence opened deeper in a quote ends here. */
+  private endPrefix(): void {
+    this.prefixDone = true
+    if (this.fence && this.quoteDepth < this.fence.quoteDepth) this.fence = null
+  }
+
   private endLine(): void {
     this.endRun()
+    if (!this.prefixDone) this.endPrefix()
     const line = this.fenceLine
     if (line) {
       if (this.fence) {
-        if (line.run.marker === this.fence.marker && line.run.length >= this.fence.length && !line.text) {
+        if (line.run.marker === this.fence.marker && line.run.length >= this.fence.length && !line.text &&
+          this.quoteDepth === this.fence.quoteDepth) {
           this.fence = null
         }
       } else if (!(line.run.marker === '`' && line.backtick)) {
-        this.fence = { marker: line.run.marker, length: line.run.length }
+        this.fence = { marker: line.run.marker, length: line.run.length, quoteDepth: this.quoteDepth }
       }
     }
     this.fenceLine = null
@@ -172,6 +189,8 @@ export class SlackMentionFilter {
     this.tokenDepth = 0
     this.lineStart = true
     this.indent = 0
+    this.quoteDepth = 0
+    this.prefixDone = false
   }
 
   private inCode(): boolean {

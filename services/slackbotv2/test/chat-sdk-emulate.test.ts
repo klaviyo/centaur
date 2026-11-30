@@ -3350,7 +3350,9 @@ describe('slackbotv2', () => {
       })
 
       await Promise.all(waits)
-      const expected = 'GROUPS_START Hey <!subteam^S0BRZ82M9EY> and <!subteam^S0C22UJFAUA>, cc ' +
+      // A post links bare IDs; a native stream sends them as written.
+      const bare = plainText ? '<!subteam^S0C22UJFAUA>' : '@S0C22UJFAUA'
+      const expected = `GROUPS_START Hey <!subteam^S0BRZ82M9EY> and ${bare}, cc ` +
         '<@U0BMTJ9UF0F> <!subteam^S0C4WTXCXL5> <#C0ADMQPC9BP> GROUPS_END'
       if (plainText) {
         const replies = await threadTexts(parent.ts)

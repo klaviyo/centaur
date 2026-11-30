@@ -111,6 +111,25 @@ describe('Slack user-group mentions in streamed text', () => {
     expectStreamed(text, text.replace('Ask <@S0BRZ82M9EY>', 'Ask <!subteam^S0BRZ82M9EY>'))
   })
 
+  it('ends a quoted fence with its block quote', () => {
+    const text = '> ```\n> <@S0BRZ82M9EY>\n\nAsk <@S0BRZ82M9EY>'
+    expectStreamed(text, text.replace('Ask <@S0BRZ82M9EY>', 'Ask <!subteam^S0BRZ82M9EY>'))
+    const nested = '>> ```\n>> <@S0BRZ82M9EY>\n> back in the outer quote <@S0BRZ82M9EY>'
+    expectStreamed(nested, nested.replace('quote <@S0BRZ82M9EY>', 'quote <!subteam^S0BRZ82M9EY>'))
+  })
+
+  it('does not close an unquoted fence on a quoted marker line', () => {
+    const text = '```markdown\n> ```\n<@S0BRZ82M9EY>\n```\nafter <@S0BRZ82M9EY>'
+    expectStreamed(text, text.replace('after <@S0BRZ82M9EY>', 'after <!subteam^S0BRZ82M9EY>'))
+  })
+
+  it('caps a token opener at the same length whole or split', () => {
+    const long = `<${'h'.repeat(255)}:x|<@S0BRZ82M9EY>> <@S0BRZ82M9EY>`
+    expect(streamed(long)).toBe(streamed(long, [...long]))
+    const short = `<${'h'.repeat(20)}:x|<@S0BRZ82M9EY>> <@S0BRZ82M9EY>`
+    expectStreamed(short, short.replace('> <@S0BRZ82M9EY>', '> <!subteam^S0BRZ82M9EY>'))
+  })
+
   it('emits backtick and tilde runs immediately, however long', () => {
     const filter = new SlackMentionFilter()
     for (let index = 0; index < 1000; index += 1) expect(filter.append('`')).toBe('`')
