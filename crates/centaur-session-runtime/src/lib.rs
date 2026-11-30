@@ -1890,6 +1890,9 @@ impl SessionRuntime {
     /// forwarded into an active execution with that same key: that execution
     /// already carries them as its input, so steering would deliver the prompt
     /// twice when a concurrent delivery started it first.
+    ///
+    /// Use one key per message: a *new* message appended with the key of an
+    /// already-active execution is stored but not delivered to it.
     pub async fn append_messages_for_execution(
         &self,
         thread_key: &ThreadKey,
@@ -11111,7 +11114,7 @@ mod adoption_tests {
             .enqueue_session_execution(
                 &thread_key,
                 ExecuteSessionInput {
-                    idempotency_key: None,
+                    idempotency_key: Some("persona-turn".to_owned()),
                     metadata: Some(json!({"model": "explicit"})),
                     input_lines: vec![
                         r#"{"type":"user","model":"explicit","provider":"amazon-bedrock","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
@@ -11183,6 +11186,44 @@ mod adoption_tests {
             "repeated id was steered again: {next}"
         );
         assert!(!next.contains("also this"));
+
+        // A workflow turn's own message is never steered into the execution
+        // that carries its key; the next line is the following plain append.
+        runtime
+            .append_messages_for_execution(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("own-turn".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type": "text", "text": "own turn prompt"})],
+                    metadata: json!({}),
+                }],
+                Some("persona-turn"),
+            )
+            .await
+            .expect("append own-turn message");
+        runtime
+            .append_messages(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("after-own".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type": "text", "text": "after own"})],
+                    metadata: json!({}),
+                }],
+            )
+            .await
+            .expect("append message after own turn");
+        let after = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("line after own turn written")
+            .expect("read line after own turn")
+            .expect("line after own turn present");
+        assert!(
+            after.contains("after own"),
+            "own-key message was steered: {after}"
+        );
+        assert!(!after.contains("own turn prompt"));
         reset_test_store(&store).await;
     }
 
