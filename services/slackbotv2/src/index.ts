@@ -44,6 +44,7 @@ import {
   type GenerativeUiFailureReason
 } from './generative-ui'
 import { CitationTextFilter, stripUnresolvedCitations } from './citation-text'
+import { normalizeSlackUserGroupMentions, SlackMentionFilter } from './slack-mentions'
 import { observeSeconds, slackbotMetrics } from './metrics'
 import {
   isPlainTextOnlyRequest,
@@ -3882,7 +3883,8 @@ class SlackRenderFallback {
     const terminalText = stripUnresolvedCitations(this.terminalText).trim()
     const markdownText = this.markdownText.trim()
     if (this.interrupted && !terminalText && markdownText === EMPTY_FINAL_ANSWER_TEXT) return ''
-    return terminalText || markdownText
+    // The terminal result skips slackSafeChatSdkStream, so it is normalized here.
+    return normalizeSlackUserGroupMentions(terminalText || markdownText)
   }
 
   /** The text to post; empty when a stop ended the turn before any answer. */
@@ -3937,15 +3939,16 @@ async function* slackSafeChatSdkStream(
   stream: AsyncIterable<ChatSDKStreamChunk>
 ): AsyncIterable<ChatSDKStreamChunk> {
   const citations = new CitationTextFilter()
+  const mentions = new SlackMentionFilter()
   for await (const chunk of stream) {
     if (chunk.type === 'markdown_text') {
-      const text = citations.append(chunk.text)
+      const text = mentions.append(citations.append(chunk.text))
       if (text) yield { ...chunk, text }
       continue
     }
     yield slackSafeChatSdkChunk(chunk)
   }
-  const text = citations.finish()
+  const text = mentions.append(citations.finish()) + mentions.finish()
   if (text) yield { type: 'markdown_text', text }
 }
 
@@ -4886,8 +4889,9 @@ async function postProgressUpdate(
   const data = 'data' in event ? event.data : undefined
   const eventId = 'eventId' in event ? event.eventId : undefined
   if (!isJsonObject(data) || typeof eventId !== 'number' || !options.state) return
-  const text = stringValue(data.text)
-  if (!text) return
+  const rawText = stringValue(data.text)
+  if (!rawText) return
+  const text = normalizeSlackUserGroupMentions(rawText)
   const fields = { event_id: eventId }
   try {
     // Claim before deciding to skip so a replay cannot post an update the
