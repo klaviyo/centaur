@@ -41,9 +41,14 @@ are; only the ``$event`` rendering is capped at ``MAX_FIELD_CHARS`` per field.
 Its decision is checkpointed with ``ctx.step``, so a replayed run never
 re-decides, and a precheck that raises is retried after ``precheck_retries``
 durable sleeps before the event is skipped. The turn itself is checkpointed
-the same way. An optional ``dispatch_check`` runs inside the turn's step, right
-before the turn is dispatched: a replay that has not dispatched yet checks
-again with fresh reads, and one that has gets the stored result.
+the same way, behind a claim checkpoint taken just before dispatch:
+
+* a replay from before the claim runs ``dispatch_check`` (if any) with fresh
+  reads and dispatches;
+* a replay from after the claim but before the turn's result was stored never
+  sends the prompt again (the runtime would forward a repeated message into the
+  running turn); it skips as ``turn_dispatch_interrupted``;
+* a replay after the result was stored gets that result.
 """
 
 from __future__ import annotations
@@ -53,6 +58,7 @@ import inspect
 import json
 import re
 import string
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -225,7 +231,15 @@ class WebhookAgent:
             {**substitutions, EVENT_PLACEHOLDER: untrusted_block(slug, _bounded(values))}
         )
 
+        # The claim's value is this attempt's nonce, so only the run that took
+        # the claim sees its own nonce come back; a replay sees the stored one.
+        nonce = uuid.uuid4().hex
+        claim = await ctx.step("agent_turn_claim", lambda: {"nonce": nonce})
+        claimed_here = isinstance(claim, dict) and claim.get("nonce") == nonce
+
         async def dispatch() -> dict[str, Any]:
+            if not claimed_here:
+                return {"skip": "turn_dispatch_interrupted"}
             if self.dispatch_check is not None:
                 try:
                     reason = self.dispatch_check(dict(values), dict(derived), ctx)
