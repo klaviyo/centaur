@@ -496,6 +496,20 @@ class PrecheckTests(unittest.TestCase):
         self.assertTrue(second["text"].startswith("CI failed on PR 42 (" + "b" * 40))
         self.assertEqual((first["model"], second["model"]), ("m", "m"))
 
+    def test_a_declared_slug_pins_the_turn_ids(self) -> None:
+        async def precheck(values, ctx):
+            return Precheck(values={"pr": "42"})
+
+        handler = status_agent(precheck, slug="unit-hook")
+        _, ctx = run(handler, STATUS_EVENT)
+        self.assertEqual(ctx.turns[0][1]["message_id"], f"webhook:unit-hook:{SHA}:42")
+        # Webhook-shaped input started directly, claiming another slug.
+        result, ctx = run(handler, envelope({"sha": SHA, "context": "ci/build"}, slug="other-hook"))
+        self.assertEqual(result, {"skipped": True, "reason": "unexpected_webhook_slug"})
+        self.assertEqual(ctx.turns, [])
+        with self.assertRaisesRegex(ValueError, "slug must be"):
+            status_agent(precheck, slug="Bad Slug")
+
     def test_turn_is_checkpointed(self) -> None:
         async def precheck(values, ctx):
             return Precheck(values={"pr": "42"})

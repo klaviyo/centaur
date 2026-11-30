@@ -156,6 +156,10 @@ class WebhookAgent:
     precheck_retries: tuple[float, ...] = DEFAULT_PRECHECK_RETRIES
     dispatch_check: DispatchCheckFn | None = None
     dispatch_check_retries: tuple[float, ...] = DEFAULT_DISPATCH_CHECK_RETRIES
+    # The registered webhook slug. When set, an input claiming another slug
+    # (a direct or child start with webhook-shaped input) is skipped, and the
+    # turn's ids always use this slug, so input can't change a turn's key.
+    slug: str | None = None
 
     def __post_init__(self) -> None:
         for name in self.fields:
@@ -179,6 +183,8 @@ class WebhookAgent:
             _check_template("message_id", self.message_id, keyed, keys=True)
         for key, value in self.metadata.items():
             _check_template(f"metadata[{key!r}]", value, trusted)
+        if self.slug is not None and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", self.slug):
+            raise ValueError("slug must be a webhook slug (lowercase letters, digits and dashes)")
         reserved = _RESERVED_AGENT_KEYS & set(self.agent)
         if reserved:
             raise ValueError(f"agent options may not set {sorted(reserved)}")
@@ -192,6 +198,10 @@ class WebhookAgent:
         if not isinstance(webhook, dict):
             return {"skipped": True, "reason": "not_a_webhook_event"}
         slug = str(webhook.get("slug") or "webhook")
+        if self.slug is not None:
+            if slug != self.slug:
+                return {"skipped": True, "reason": "unexpected_webhook_slug"}
+            slug = self.slug
         values: dict[str, Any] = {}
         for name, field in self.fields.items():
             value = _extract(webhook, field)

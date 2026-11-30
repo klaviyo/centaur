@@ -543,7 +543,9 @@ and if it still raises, the event is skipped (`precheck_error:<ExceptionClass>`)
 and no turn runs. A derived value is usable only if declared in `derived` with
 a regex it must fully match, else the event is skipped as
 `invalid_derived:<name>`. `message_id` templates the turn's idempotency id;
-without it the body hash is used. `thread_key` and `message_id` take only
+without it the body hash is used. Pass `slug=` (the registered webhook slug) to pin it: an input
+claiming another slug, from a direct or child start, is skipped as
+`unexpected_webhook_slug`, and the turn's ids always use the declared slug. `thread_key` and `message_id` take only
 required `pattern` fields and derived values, so an absent value never merges
 two events. The turn is checkpointed as `agent_turn`. An optional
 `dispatch_check(values, derived, ctx)` runs inside that step, right before the
