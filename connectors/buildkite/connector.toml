@@ -1,0 +1,5 @@
+description = "Buildkite (read-only): list and read CI builds and their jobs, read failed job logs and build annotations"
+
+secrets = [
+  { type = "http", name = "BUILDKITE_API_TOKEN", mode = "inject", inject_header = "Authorization", inject_formatter = "Bearer {{ .Value }}", hosts = ["api.buildkite.com"] },
+]
