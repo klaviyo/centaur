@@ -183,8 +183,9 @@ class WebhookAgent:
             _check_template("message_id", self.message_id, keyed, keys=True)
         for key, value in self.metadata.items():
             _check_template(f"metadata[{key!r}]", value, trusted)
-        if self.slug is not None and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", self.slug):
-            raise ValueError("slug must be a webhook slug (lowercase letters, digits and dashes)")
+        # The same rule the workflow registry applies to webhook slugs.
+        if self.slug is not None and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", self.slug):
+            raise ValueError("slug must be a webhook slug (lowercase letters, digits, '.', '_' or '-')")
         reserved = _RESERVED_AGENT_KEYS & set(self.agent)
         if reserved:
             raise ValueError(f"agent options may not set {sorted(reserved)}")

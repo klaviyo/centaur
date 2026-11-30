@@ -509,6 +509,10 @@ class PrecheckTests(unittest.TestCase):
         self.assertEqual(ctx.turns, [])
         with self.assertRaisesRegex(ValueError, "slug must be"):
             status_agent(precheck, slug="Bad Slug")
+        for slug in ("ci.status", "ci_status", "a" * 128):
+            status_agent(precheck, slug=slug)
+        with self.assertRaisesRegex(ValueError, "slug must be"):
+            status_agent(precheck, slug="a" * 129)
 
     def test_turn_is_checkpointed(self) -> None:
         async def precheck(values, ctx):
