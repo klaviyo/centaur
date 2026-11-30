@@ -38,8 +38,9 @@ type Run = { marker: Marker; length: number; lineStart: boolean; escaped: boolea
  * backtick run, not escaped by an odd number of backslashes, closed by a run
  * of the same length on the same line. Inside another Slack token (`<@`,
  * `<#`, `<!` or `<scheme:`, nested ones counted, ending at its `>` or the
- * newline) nothing is rewritten and backticks are not code; any other `<`,
- * and a `<` escaped by an odd number of backslashes, is plain text.
+ * newline) nothing is rewritten and backticks are not code; any other `<` is
+ * plain text. A token escaped by an odd number of backslashes is never
+ * rewritten, but still counts as a token.
  */
 export class SlackMentionFilter {
   private pending = ''
@@ -93,10 +94,12 @@ export class SlackMentionFilter {
         continue
       }
       this.endRun()
-      // After an odd run of backslashes, `\<` is a literal `<`: no token starts here.
-      if (character === '<' && !this.inCode() && this.backslashes % 2 === 0) {
+      if (character === '<' && !this.inCode()) {
         const rest = text.slice(offset)
-        const match = this.tokenDepth === 0 ? USER_GROUP_TOKEN.exec(rest) : null
+        // After an odd run of backslashes the token is literal: it is not rewritten, but it is
+        // still counted as a token, so nesting and the code state match the unescaped text.
+        const escaped = this.backslashes % 2 === 1
+        const match = this.tokenDepth === 0 && !escaped ? USER_GROUP_TOKEN.exec(rest) : null
         if (match && match[0].length <= MAX_TOKEN) {
           output += `<!subteam^${match[1]}${match[2] ?? ''}>`
           this.backslashes = 0
@@ -104,7 +107,7 @@ export class SlackMentionFilter {
           offset += match[0].length
           continue
         }
-        const undecided = (this.tokenDepth === 0 && PARTIAL_USER_GROUP_TOKEN.test(rest)) ||
+        const undecided = (this.tokenDepth === 0 && !escaped && PARTIAL_USER_GROUP_TOKEN.test(rest)) ||
           PARTIAL_SLACK_TOKEN_OPENER.test(rest)
         if (!match && !final && rest.length < MAX_TOKEN && undecided) {
           this.pending = rest

@@ -137,6 +137,13 @@ describe('Slack user-group mentions in streamed text', () => {
     expectStreamed('even \\\\<@S0BRZ82M9EY>', 'even \\\\<!subteam^S0BRZ82M9EY>')
   })
 
+  it('still counts an escaped token for nesting and code state', () => {
+    const nested = '<https://example.com|show \\<@U012345678\\> and <@S012345678>> then <@S087654321>'
+    expectStreamed(nested, nested.replace('then <@S087654321>', 'then <!subteam^S087654321>'))
+    const label = '\\<https://a.com|`x> <@S0BRZ82M9EY>'
+    expectStreamed(label, label.replace('> <@S0BRZ82M9EY>', '> <!subteam^S0BRZ82M9EY>'))
+  })
+
   it('leaves an HTML-escaped explicit token as written', () => {
     expectStreamed('Write &lt;@S0BRZ82M9EY&gt; literally', 'Write &lt;@S0BRZ82M9EY&gt; literally')
   })

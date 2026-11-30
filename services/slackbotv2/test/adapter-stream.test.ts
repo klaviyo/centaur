@@ -431,8 +431,13 @@ it('keeps an HTML-escaped group example non-resolving in a post', async () => {
   try {
     await adapter.postMessage('slack:CCHANNEL:100', { markdown: ESCAPED_TEXT })
     await adapter.postMessage('slack:CCHANNEL:100', ESCAPED_TEXT)
-    const posts = calls.filter(call => call.method === 'chat.postMessage')
-    expect(posts.map(call => call.body.markdown_text ?? call.body.text)).toEqual([ESCAPED_LINKED, ESCAPED_LINKED])
+    await adapter.editMessage('slack:CCHANNEL:100', '100.1', { markdown: ESCAPED_TEXT })
+    // Text that already holds the first private-use character still links groups.
+    await adapter.postMessage('slack:CCHANNEL:100', { markdown: '\uE000 and \0 ask @S0BRZ82M9EY' })
+    const writes = calls.filter(call => call.method === 'chat.postMessage' || call.method === 'chat.update')
+    expect(writes.map(call => call.body.markdown_text ?? call.body.text))
+      .toEqual([ESCAPED_LINKED, ESCAPED_LINKED, ESCAPED_LINKED, '\uE000 and \0 ask <!subteam^S0BRZ82M9EY>'])
+    expect(writes.map(call => call.method)).toEqual(['chat.postMessage', 'chat.postMessage', 'chat.update', 'chat.postMessage'])
   } finally {
     await server.stop(true)
   }
@@ -452,10 +457,19 @@ it('keeps an HTML-escaped group example non-resolving when the stream falls back
   })
   try {
     await adapter.stream('slack:CCHANNEL:100', (async function* () {
-      yield ESCAPED_TEXT
+      yield 'Write &lt;@S0BRZ82M9EY&gt; literally,\n\n'
+      yield ESCAPED_TEXT.slice('Write &lt;@S0BRZ82M9EY&gt; literally,'.length).trimStart()
     })(), { recipientUserId: 'UUSER', recipientTeamId: 'TTEAM', updateIntervalMs: 0 })
-    const final = calls.filter(call => call.method === 'chat.update' || call.method === 'chat.postMessage').at(-1)!
-    expect(final.body.markdown_text).toBe(ESCAPED_LINKED)
+    const writes = calls.filter(call => call.method === 'chat.update' || call.method === 'chat.postMessage')
+    // Every write, not only the last, keeps the escaped example non-resolving
+    // (edits are covered directly through editMessage in the post test).
+    expect(writes.length).toBeGreaterThan(0)
+    for (const write of writes) {
+      expect(write.body.markdown_text).toStartWith('Write &lt;<@S0BRZ82M9EY>&gt; literally,')
+      expect(write.body.markdown_text).not.toContain('<!subteam^S0BRZ82M9EY>')
+    }
+    expect(writes.at(-1)!.body.markdown_text)
+      .toBe(ESCAPED_LINKED.replace('literally, keep', 'literally,\n\nkeep'))
   } finally {
     await server.stop(true)
   }
