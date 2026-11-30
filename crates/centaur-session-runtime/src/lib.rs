@@ -1881,6 +1881,21 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
     ) -> Result<Vec<String>, SessionRuntimeError> {
+        self.append_messages_for_execution(thread_key, messages, None)
+            .await
+    }
+
+    /// Append messages that a keyed execution is about to deliver itself (a
+    /// workflow turn passes its execution idempotency key). They are never
+    /// forwarded into an active execution with that same key: that execution
+    /// already carries them as its input, so steering would deliver the prompt
+    /// twice when a concurrent delivery started it first.
+    pub async fn append_messages_for_execution(
+        &self,
+        thread_key: &ThreadKey,
+        messages: &[SessionMessageInput],
+        own_execution_key: Option<&str>,
+    ) -> Result<Vec<String>, SessionRuntimeError> {
         let span = info_span!(
             "centaur.api_rs.session.messages.append",
             component = COMPONENT_SESSION_RUNTIME,
@@ -1946,8 +1961,13 @@ impl SessionRuntime {
         // client_message_id (a retried or replayed delivery) is already part
         // of the thread and must not be forwarded into the running turn again.
         let (new_messages, new_ids) = newly_appended(messages, &appended);
-        self.forward_messages_to_active_execution(thread_key, &new_messages, &new_ids)
-            .await;
+        self.forward_messages_to_active_execution(
+            thread_key,
+            &new_messages,
+            &new_ids,
+            own_execution_key,
+        )
+        .await;
         self.spawn_session_title_generation(thread_key);
         Ok(appended
             .into_iter()
@@ -2838,6 +2858,7 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
         message_ids: &[String],
+        own_execution_key: Option<&str>,
     ) {
         let input_lines = steering_input_lines(thread_key, messages, message_ids);
         if input_lines.is_empty() {
@@ -2853,6 +2874,9 @@ impl SessionRuntime {
         }) else {
             return;
         };
+        if !steers_into(&execution, own_execution_key) {
+            return;
+        }
 
         // A steer that lands after the turn ends starts a new turn, which must
         // run the pinned model too.
@@ -7653,6 +7677,15 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
     Some(context)
 }
 
+/// Whether appended messages should be forwarded into `execution`: never into
+/// the execution that will deliver them itself (same idempotency key).
+fn steers_into(execution: &SessionExecution, own_execution_key: Option<&str>) -> bool {
+    match own_execution_key {
+        Some(key) => execution.idempotency_key.as_deref() != Some(key),
+        None => true,
+    }
+}
+
 /// The messages an append actually inserted, with their ids.
 fn newly_appended(
     messages: &[SessionMessageInput],
@@ -9404,6 +9437,29 @@ mod tests {
                 .iter()
                 .all(|line| !line.contains("repeat"))
         );
+    }
+
+    #[test]
+    fn a_turn_never_steers_its_own_keyed_execution() {
+        let execution = |key: Option<&str>| SessionExecution {
+            execution_id: "exe_1".to_owned(),
+            idempotency_key: key.map(ToOwned::to_owned),
+            thread_key: ThreadKey::parse("cli:test-own-key").unwrap(),
+            status: ExecutionStatus::Running,
+            metadata: json!({}),
+            error: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            started_at: None,
+            completed_at: None,
+        };
+        // A concurrent delivery already started this turn's own execution.
+        assert!(!steers_into(&execution(Some("turn-key")), Some("turn-key")));
+        // Another execution on the thread is steered as before.
+        assert!(steers_into(&execution(Some("other-key")), Some("turn-key")));
+        assert!(steers_into(&execution(None), Some("turn-key")));
+        // Plain appends (Slack, API, CLI) are unchanged.
+        assert!(steers_into(&execution(Some("turn-key")), None));
     }
 
     #[test]
