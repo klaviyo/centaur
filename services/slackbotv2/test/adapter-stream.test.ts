@@ -318,3 +318,70 @@ it('continues native text after Slack rejects structured progress', async () => 
     await server.stop(true)
   }
 })
+
+// The adapter patch links bare user-group IDs (S…) as <!subteam^…> wherever it
+// links bare user IDs: native streams, the post-and-edit stream fallback, and
+// ordinary posts. User IDs, code, URLs and existing <…> tokens are unchanged.
+const GROUP_TEXT = 'Hey @S0BRZ82M9EY and cc:@S0C22UJFAUA, ask @U0BMTJ9UF0F. ' +
+  'Keep `@S0BRZ82M9EY`, https://example.com/@S0BRZ82M9EY and <!subteam^S0C4WTXCXL5>.\n'
+const GROUP_LINKED = 'Hey <!subteam^S0BRZ82M9EY> and cc:<!subteam^S0C22UJFAUA>, ask '
+const GROUP_KEPT = 'Keep `@S0BRZ82M9EY`, https://example.com/@S0BRZ82M9EY and <!subteam^S0C4WTXCXL5>.'
+
+it('links bare user-group IDs as subteam mentions in a native stream', async () => {
+  const fixture = streamFixture()
+  try {
+    await fixture.adapter.stream('slack:CCHANNEL:100', (async function* () {
+      yield 'Hey @S0BRZ82M9EY and cc:@S0C22UJFAUA, ask @U0BMTJ9UF0F. '
+      yield 'Keep `@S0BRZ82M9EY`, https://example.com/@S0BRZ82M9EY and <!subteam^S0C4WTXCXL5>.\n'
+      yield '```\n@S0BRZ82M9EY\n```\n'
+    })(), streamOptions)
+    const [message] = [...fixture.messages.values()]
+    expect(message!.text).toBe(`${GROUP_LINKED}@U0BMTJ9UF0F. ${GROUP_KEPT}\n\`\`\`\n@S0BRZ82M9EY\n\`\`\`\n`)
+  } finally {
+    await fixture.close()
+  }
+})
+
+it('links bare user-group IDs as subteam mentions when the stream falls back to posts', async () => {
+  const calls: Array<{ method: string; body: Record<string, string> }> = []
+  const server = Bun.serve({ port: 0, async fetch(request) {
+    const method = new URL(request.url).pathname.split('/').at(-1)!
+    const body = Object.fromEntries(new URLSearchParams(await request.text()))
+    calls.push({ method, body })
+    if (method === 'chat.startStream') return Response.json({ ok: false, error: 'feature_not_enabled' })
+    return Response.json({ ok: true, ts: '100.1' })
+  } })
+  const adapter = createSlackAdapter({
+    botToken: 'xoxb-fixture', signingSecret: 'fixture', botUserId: 'UBOT', apiUrl: `${server.url}api/`,
+    logger: new ConsoleLogger('silent'),
+  })
+  try {
+    await adapter.stream('slack:CCHANNEL:100', (async function* () {
+      yield GROUP_TEXT
+    })(), { recipientUserId: 'UUSER', recipientTeamId: 'TTEAM', updateIntervalMs: 0 })
+    const final = calls.filter(call => call.method === 'chat.update' || call.method === 'chat.postMessage').at(-1)!
+    expect(final.body.markdown_text).toBe(`${GROUP_LINKED}<@U0BMTJ9UF0F>. ${GROUP_KEPT}\n`)
+  } finally {
+    await server.stop(true)
+  }
+})
+
+it('links bare user-group IDs as subteam mentions in posted markdown', async () => {
+  const calls: Array<{ method: string; body: Record<string, string> }> = []
+  const server = Bun.serve({ port: 0, async fetch(request) {
+    const method = new URL(request.url).pathname.split('/').at(-1)!
+    calls.push({ method, body: Object.fromEntries(new URLSearchParams(await request.text())) })
+    return Response.json({ ok: true, ts: '100.1' })
+  } })
+  const adapter = createSlackAdapter({
+    botToken: 'xoxb-fixture', signingSecret: 'fixture', botUserId: 'UBOT', apiUrl: `${server.url}api/`,
+    logger: new ConsoleLogger('silent'),
+  })
+  try {
+    await adapter.postMessage('slack:CCHANNEL:100', { markdown: `${GROUP_TEXT}@S0BRZ82M9EY@S0C22UJFAUA @SUPPORT` })
+    expect(calls.at(-1)!.body.markdown_text)
+      .toBe(`${GROUP_LINKED}<@U0BMTJ9UF0F>. ${GROUP_KEPT}\n<!subteam^S0BRZ82M9EY>@S0C22UJFAUA <@SUPPORT>`)
+  } finally {
+    await server.stop(true)
+  }
+})

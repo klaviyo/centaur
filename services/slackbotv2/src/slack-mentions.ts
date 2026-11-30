@@ -1,47 +1,51 @@
 /**
  * Slack resolves a user-group mention only as `<!subteam^S…>`. Agents
  * sometimes write a group ID (always `S…`) with user-mention syntax, `<@S…>`,
- * and Slack shows the raw ID instead of notifying the group. On posts the Chat
- * SDK also links a bare `@S…` as `<@S…>`, with the same result.
+ * and Slack shows the raw ID instead of notifying the group.
  *
- * SlackMentionFilter rewrites explicit `<@S…>` tokens outside code in streamed
- * text. Streams are not linked by the SDK, so bare IDs are left as written
- * there. normalizeSlackUserGroupMentions also rewrites the bare IDs the SDK
- * would link on a post, found with the SDK's own scanner, so code, URLs,
- * hosts and `<…>` tokens are skipped exactly as the SDK skips them. User,
- * channel and special mentions are never changed.
+ * SlackMentionFilter rewrites those explicit `<@S…>` tokens in outgoing text.
+ * A bare `@S…` is left to the Chat SDK, whose mention linking (patched in
+ * patches/@chat-adapter__slack@4.44.0.patch) writes group IDs as subteam
+ * mentions on posts, edits and streams alike. User, channel and special
+ * mentions are never changed, and neither is code or the inside of another
+ * Slack `<…>` token such as a link.
  */
-import { replaceBareMentions } from '@chat-adapter/shared'
 
 /** Longest `<@S…|label>` token rewritten, and so the most text ever held back. */
 const MAX_TOKEN = 256
 const USER_GROUP_TOKEN = /^<@(S[A-Z0-9]+)(\|[^<>\n]*)?>/
 const PARTIAL_USER_GROUP_TOKEN = /^<(?:@(?:S[A-Z0-9]*(?:\|[^<>\n]*)?)?)?$/
-/** A bare name the SDK would link that is shaped like a user-group ID. */
-const BARE_USER_GROUP_ID = /^S(?=[A-Z0-9]*\d)[A-Z0-9]{8,}$/
 
-type Run = { marker: '`' | '~'; length: number; lineStart: boolean; escaped: boolean }
-type Fence = { marker: '`' | '~'; length: number }
+type Marker = '`' | '~'
+type Run = { marker: Marker; length: number; lineStart: boolean; escaped: boolean }
 
 /**
  * Streaming-safe like CitationTextFilter: only a possible `<@S…` token (at
  * most MAX_TOKEN characters) is held back, so a split token converts exactly
- * as it would in one chunk. Fences follow the SDK's line rules (up to three
- * spaces, then three or more backticks or tildes; a fence closes on a line of
- * the same marker at least as long with nothing after it). Inline code is a
- * backtick run closed by one of the same length on the same line.
+ * as it would in one chunk; marker runs and everything else are emitted at
+ * once.
+ *
+ * Code follows the SDK's fence rules: after up to three spaces (and any
+ * block-quote `>` markers), three or more backticks or tildes open a fence,
+ * unless a backtick fence's info string has a backtick, and a line of the same
+ * marker at least as long with nothing after it closes it. Inline code is a
+ * backtick run, not escaped by an odd number of backslashes, closed by a run
+ * of the same length on the same line. A `<` that does not start a group
+ * token opens a Slack token that lasts to the next `>` or newline, and nothing
+ * inside it is rewritten.
  */
 export class SlackMentionFilter {
   private pending = ''
-  private previous = ''
-  /** Only spaces (at most three) since the last newline. */
+  private backslashes = 0
+  /** Only indentation and block-quote markers since the last newline. */
   private lineStart = true
   private indent = 0
   private run: Run | null = null
-  private fence: Fence | null = null
+  private fence: { marker: Marker; length: number } | null = null
   /** A fence marker on this line; whether it opens or closes is known at the newline. */
-  private fenceLine: { run: Run; info: string } | null = null
+  private fenceLine: { run: Run; text: boolean; backtick: boolean } | null = null
   private inlineRun = 0
+  private inAngle = false
 
   append(text: string): string {
     return this.consume(this.pending + text, false)
@@ -64,19 +68,24 @@ export class SlackMentionFilter {
           this.run.length += 1
         } else {
           this.endRun()
-          this.run = { marker: character, length: 1, lineStart: this.lineStart, escaped: this.previous === '\\' }
+          this.run = {
+            marker: character,
+            length: 1,
+            lineStart: this.lineStart,
+            escaped: this.backslashes % 2 === 1
+          }
         }
         output += this.emit(character)
         offset += 1
         continue
       }
       this.endRun()
-      if (character === '<' && !this.inCode()) {
+      if (character === '<' && !this.inAngle && !this.inCode()) {
         const rest = text.slice(offset)
         const match = USER_GROUP_TOKEN.exec(rest)
         if (match && match[0].length <= MAX_TOKEN) {
           output += `<!subteam^${match[1]}${match[2] ?? ''}>`
-          this.previous = '>'
+          this.backslashes = 0
           this.lineStart = false
           offset += match[0].length
           continue
@@ -93,16 +102,25 @@ export class SlackMentionFilter {
   }
 
   private emit(character: string): string {
+    this.backslashes = character === '\\' ? this.backslashes + 1 : 0
     if (character === '\n') {
       this.endLine()
-    } else if (this.fenceLine) {
-      this.fenceLine.info += character
-    } else if (this.lineStart && character === ' ' && this.indent < 3) {
-      this.indent += 1
-    } else if (!this.run) {
-      this.lineStart = false
+      return character
     }
-    this.previous = character
+    if (character === '<' && !this.inCode()) this.inAngle = true
+    else if (character === '>') this.inAngle = false
+    if (this.fenceLine) {
+      if (this.run) {
+        if (character === '`') this.fenceLine.backtick = true
+      } else if (character.trim() !== '') {
+        this.fenceLine.text = true
+        if (character === '`') this.fenceLine.backtick = true
+      }
+    } else if (this.lineStart && !this.run) {
+      if (character === '>') this.indent = 0
+      else if (character === ' ' && this.indent < 3) this.indent += 1
+      else this.lineStart = false
+    }
     return character
   }
 
@@ -110,9 +128,13 @@ export class SlackMentionFilter {
     const run = this.run
     if (!run) return
     this.run = null
-    if (run.lineStart && run.length >= 3 && !this.fenceLine && this.inlineRun === 0) {
-      this.fenceLine = { run, info: '' }
-    } else if (run.marker === '`' && !this.fence && !this.fenceLine) {
+    if (this.fenceLine) {
+      // A later run on a fence line is part of its info string.
+      this.fenceLine.text = true
+      if (run.marker === '`') this.fenceLine.backtick = true
+    } else if (run.lineStart && run.length >= 3 && this.inlineRun === 0) {
+      this.fenceLine = { run, text: false, backtick: false }
+    } else if (run.marker === '`' && !this.fence) {
       if (this.inlineRun === 0) {
         if (!run.escaped) this.inlineRun = run.length
       } else if (run.length === this.inlineRun) {
@@ -126,17 +148,17 @@ export class SlackMentionFilter {
     this.endRun()
     const line = this.fenceLine
     if (line) {
-      const { run, info } = line
       if (this.fence) {
-        if (run.marker === this.fence.marker && run.length >= this.fence.length && info.trim() === '') {
+        if (line.run.marker === this.fence.marker && line.run.length >= this.fence.length && !line.text) {
           this.fence = null
         }
-      } else if (!(run.marker === '`' && info.includes('`'))) {
-        this.fence = { marker: run.marker, length: run.length }
+      } else if (!(line.run.marker === '`' && line.backtick)) {
+        this.fence = { marker: line.run.marker, length: line.run.length }
       }
     }
     this.fenceLine = null
     this.inlineRun = 0
+    this.inAngle = false
     this.lineStart = true
     this.indent = 0
   }
@@ -146,15 +168,8 @@ export class SlackMentionFilter {
   }
 }
 
-/**
- * Normalizes complete text that is posted (not streamed): explicit `<@S…>`
- * tokens as in SlackMentionFilter, then each bare `@S…` the SDK would link.
- * An escaped `&lt;@S…` stays literal.
- */
+/** Rewrites explicit `<@S…>` tokens in complete text, as SlackMentionFilter does. */
 export function normalizeSlackUserGroupMentions(text: string): string {
   const filter = new SlackMentionFilter()
-  const explicit = filter.append(text) + filter.finish()
-  return replaceBareMentions(explicit, (mention, name) => {
-    return BARE_USER_GROUP_ID.test(name) ? `<!subteam^${name}>` : mention
-  }).replace(/&lt;<!subteam\^(S[A-Z0-9]+)>/g, '&lt;@$1')
+  return filter.append(text) + filter.finish()
 }

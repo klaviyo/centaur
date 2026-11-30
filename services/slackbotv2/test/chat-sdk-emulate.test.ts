@@ -3350,10 +3350,7 @@ describe('slackbotv2', () => {
       })
 
       await Promise.all(waits)
-      // A post links bare IDs, so they are rewritten there. A stream sends them
-      // as written, so only the explicit token changes.
-      const bare = plainText ? '<!subteam^S0C22UJFAUA>' : '@S0C22UJFAUA'
-      const expected = `GROUPS_START Hey <!subteam^S0BRZ82M9EY> and ${bare}, cc ` +
+      const expected = 'GROUPS_START Hey <!subteam^S0BRZ82M9EY> and <!subteam^S0C22UJFAUA>, cc ' +
         '<@U0BMTJ9UF0F> <!subteam^S0C4WTXCXL5> <#C0ADMQPC9BP> GROUPS_END'
       if (plainText) {
         const replies = await threadTexts(parent.ts)
