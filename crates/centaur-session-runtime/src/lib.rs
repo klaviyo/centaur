@@ -31,7 +31,8 @@ use centaur_session_core::{
     SessionMessageInput, ThreadKey,
 };
 use centaur_session_sqlx::{
-    PgSessionStore, ProxyBindingLock, SessionEventListener, SessionStoreError, default_metadata,
+    AppendedMessage, PgSessionStore, ProxyBindingLock, SessionEventListener, SessionStoreError,
+    default_metadata,
 };
 use centaur_telemetry::{
     record_sandbox_warm_pool_claim, record_session_execution_finished,
@@ -1875,10 +1876,33 @@ impl SessionRuntime {
         Ok(session)
     }
 
+    /// Append messages and steer newly inserted ones into the thread's active
+    /// execution. Steering is at most once per `client_message_id`: a retry
+    /// with an id already on the thread is not forwarded again, so a retry
+    /// after a crash between the commit and the forward is stored but not
+    /// steered.
     pub async fn append_messages(
         &self,
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
+    ) -> Result<Vec<String>, SessionRuntimeError> {
+        self.append_messages_for_execution(thread_key, messages, None)
+            .await
+    }
+
+    /// Append messages that a keyed execution is about to deliver itself (a
+    /// workflow turn passes its execution idempotency key). They are never
+    /// forwarded into an active execution with that same key: that execution
+    /// already carries them as its input, so steering would deliver the prompt
+    /// twice when a concurrent delivery started it first.
+    ///
+    /// Use one key per message: a *new* message appended with the key of an
+    /// already-active execution is stored but not delivered to it.
+    pub async fn append_messages_for_execution(
+        &self,
+        thread_key: &ThreadKey,
+        messages: &[SessionMessageInput],
+        own_execution_key: Option<&str>,
     ) -> Result<Vec<String>, SessionRuntimeError> {
         let span = info_span!(
             "centaur.api_rs.session.messages.append",
@@ -1901,7 +1925,10 @@ impl SessionRuntime {
                 message_count = messages.len(),
                 "appending session messages"
             );
-            let message_ids = self.store.append_messages(thread_key, messages).await?;
+            let appended = self
+                .store
+                .append_messages_with_status(thread_key, messages)
+                .await?;
             if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -1916,16 +1943,16 @@ impl SessionRuntime {
                 event = "session_messages_append_completed",
                 thread_key = %thread_key,
                 message_count = messages.len(),
-                message_id_count = message_ids.len(),
+                message_id_count = appended.len(),
                 "session messages appended"
             );
-            Ok(message_ids)
+            Ok(appended)
         }
         .instrument(span)
         .await;
 
-        let message_ids = match result {
-            Ok(message_ids) => message_ids,
+        let appended = match result {
+            Ok(appended) => appended,
             Err(error) => {
                 error!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -1938,10 +1965,34 @@ impl SessionRuntime {
                 return Err(error);
             }
         };
-        self.forward_messages_to_active_execution(thread_key, messages, &message_ids)
+        // Only newly inserted messages steer an active execution: a repeated
+        // client_message_id (a retried or replayed delivery) is already part
+        // of the thread and must not be forwarded into the running turn again.
+        if appended.iter().all(|message| message.inserted) {
+            // The common case: nothing was repeated, so forward as-is.
+            let ids: Vec<String> = appended.iter().map(|m| m.message_id.clone()).collect();
+            self.forward_messages_to_active_execution(
+                thread_key,
+                messages,
+                &ids,
+                own_execution_key,
+            )
             .await;
+        } else {
+            let (new_messages, new_ids) = newly_appended(messages, &appended);
+            self.forward_messages_to_active_execution(
+                thread_key,
+                &new_messages,
+                &new_ids,
+                own_execution_key,
+            )
+            .await;
+        }
         self.spawn_session_title_generation(thread_key);
-        Ok(message_ids)
+        Ok(appended
+            .into_iter()
+            .map(|message| message.message_id)
+            .collect())
     }
 
     fn spawn_session_title_generation(&self, thread_key: &ThreadKey) {
@@ -2827,6 +2878,7 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
         message_ids: &[String],
+        own_execution_key: Option<&str>,
     ) {
         let input_lines = steering_input_lines(thread_key, messages, message_ids);
         if input_lines.is_empty() {
@@ -2842,6 +2894,9 @@ impl SessionRuntime {
         }) else {
             return;
         };
+        if !steers_into(&execution, own_execution_key) {
+            return;
+        }
 
         // A steer that lands after the turn ends starts a new turn, which must
         // run the pinned model too.
@@ -7642,6 +7697,28 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
     Some(context)
 }
 
+/// Whether appended messages should be forwarded into `execution`: never into
+/// the execution that will deliver them itself (same idempotency key).
+fn steers_into(execution: &SessionExecution, own_execution_key: Option<&str>) -> bool {
+    match own_execution_key {
+        Some(key) => execution.idempotency_key.as_deref() != Some(key),
+        None => true,
+    }
+}
+
+/// The messages an append actually inserted, with their ids.
+fn newly_appended(
+    messages: &[SessionMessageInput],
+    appended: &[AppendedMessage],
+) -> (Vec<SessionMessageInput>, Vec<String>) {
+    messages
+        .iter()
+        .zip(appended)
+        .filter(|(_, appended)| appended.inserted)
+        .map(|(message, appended)| (message.clone(), appended.message_id.clone()))
+        .unzip()
+}
+
 fn steering_input_lines(
     thread_key: &ThreadKey,
     messages: &[SessionMessageInput],
@@ -9353,6 +9430,59 @@ mod tests {
     }
 
     #[test]
+    fn only_newly_inserted_messages_are_forwarded() {
+        let message = |id: &str| SessionMessageInput {
+            client_message_id: Some(id.to_owned()),
+            role: MessageRole::User,
+            parts: vec![json!({"type": "text", "text": id})],
+            metadata: json!({}),
+        };
+        let messages = vec![message("repeat"), message("fresh")];
+        let appended = vec![
+            AppendedMessage {
+                message_id: "msg_existing".to_owned(),
+                inserted: false,
+            },
+            AppendedMessage {
+                message_id: "msg_new".to_owned(),
+                inserted: true,
+            },
+        ];
+        let (new_messages, new_ids) = newly_appended(&messages, &appended);
+        assert_eq!(new_messages, vec![message("fresh")]);
+        assert_eq!(new_ids, vec!["msg_new".to_owned()]);
+        let thread_key = ThreadKey::parse("cli:test-steer-filter").unwrap();
+        assert!(
+            steering_input_lines(&thread_key, &new_messages, &new_ids)
+                .iter()
+                .all(|line| !line.contains("repeat"))
+        );
+    }
+
+    #[test]
+    fn a_turn_never_steers_its_own_keyed_execution() {
+        let execution = |key: Option<&str>| SessionExecution {
+            execution_id: "exe_1".to_owned(),
+            idempotency_key: key.map(ToOwned::to_owned),
+            thread_key: ThreadKey::parse("cli:test-own-key").unwrap(),
+            status: ExecutionStatus::Running,
+            metadata: json!({}),
+            error: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            started_at: None,
+            completed_at: None,
+        };
+        // A concurrent delivery already started this turn's own execution.
+        assert!(!steers_into(&execution(Some("turn-key")), Some("turn-key")));
+        // Another execution on the thread is steered as before.
+        assert!(steers_into(&execution(Some("other-key")), Some("turn-key")));
+        assert!(steers_into(&execution(None), Some("turn-key")));
+        // Plain appends (Slack, API, CLI) are unchanged.
+        assert!(steers_into(&execution(Some("turn-key")), None));
+    }
+
+    #[test]
     fn steering_input_lines_forward_only_user_messages() {
         let thread_key = ThreadKey::parse("cli:test-steering").unwrap();
         let messages = vec![
@@ -11001,7 +11131,7 @@ mod adoption_tests {
             .enqueue_session_execution(
                 &thread_key,
                 ExecuteSessionInput {
-                    idempotency_key: None,
+                    idempotency_key: Some("persona-turn".to_owned()),
                     metadata: Some(json!({"model": "explicit"})),
                     input_lines: vec![
                         r#"{"type":"user","model":"explicit","provider":"amazon-bedrock","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
@@ -11046,6 +11176,71 @@ mod adoption_tests {
             .expect("steering line present");
         let steer: Value = serde_json::from_str(&steer).unwrap();
         assert_eq!(steer["model"], "eng-model");
+
+        // The same client message id again writes nothing; the next new
+        // message is the next line the running turn sees.
+        for (client_message_id, text) in [("steer", "also this"), ("steer-2", "and this")] {
+            runtime
+                .append_messages(
+                    &thread_key,
+                    &[SessionMessageInput {
+                        client_message_id: Some(client_message_id.to_owned()),
+                        role: MessageRole::User,
+                        parts: vec![json!({"type": "text", "text": text})],
+                        metadata: json!({}),
+                    }],
+                )
+                .await
+                .expect("append message");
+        }
+        let next = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("next steering line written")
+            .expect("read next steering line")
+            .expect("next steering line present");
+        assert!(
+            next.contains("and this"),
+            "repeated id was steered again: {next}"
+        );
+        assert!(!next.contains("also this"));
+
+        // A workflow turn's own message is never steered into the execution
+        // that carries its key; the next line is the following plain append.
+        runtime
+            .append_messages_for_execution(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("own-turn".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type": "text", "text": "own turn prompt"})],
+                    metadata: json!({}),
+                }],
+                Some("persona-turn"),
+            )
+            .await
+            .expect("append own-turn message");
+        runtime
+            .append_messages(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("after-own".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type": "text", "text": "after own"})],
+                    metadata: json!({}),
+                }],
+            )
+            .await
+            .expect("append message after own turn");
+        let after = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("line after own turn written")
+            .expect("read line after own turn")
+            .expect("line after own turn present");
+        assert!(
+            after.contains("after own"),
+            "own-key message was steered: {after}"
+        );
+        assert!(!after.contains("own turn prompt"));
         reset_test_store(&store).await;
     }
 
@@ -11337,6 +11532,52 @@ mod adoption_tests {
 
         // Already suspended: nothing left to pause.
         assert!(!runtime.pause_idle_session(&thread_key).await.unwrap());
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_client_message_id_is_reported_as_not_inserted() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key = ThreadKey::parse(format!("test:repeat-{}", uuid::Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        let message = |client_message_id: &str| SessionMessageInput {
+            client_message_id: Some(client_message_id.to_owned()),
+            role: MessageRole::User,
+            parts: vec![json!({"type": "text", "text": "run once"})],
+            metadata: json!({}),
+        };
+
+        let first = store
+            .append_messages_with_status(&thread_key, &[message("webhook:x:1")])
+            .await
+            .expect("first append");
+        let again = store
+            .append_messages_with_status(
+                &thread_key,
+                &[message("webhook:x:1"), message("webhook:x:2")],
+            )
+            .await
+            .expect("second append");
+
+        assert!(first[0].inserted);
+        assert_eq!(again[0].message_id, first[0].message_id);
+        assert!(!again[0].inserted);
+        assert!(again[1].inserted);
+        let (new_messages, _) =
+            newly_appended(&[message("webhook:x:1"), message("webhook:x:2")], &again);
+        assert_eq!(new_messages, vec![message("webhook:x:2")]);
         reset_test_store(&store).await;
     }
 

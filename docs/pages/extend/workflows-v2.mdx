@@ -222,6 +222,10 @@ async def handler(inp: Input, ctx: WorkflowContext) -> dict[str, Any]:
     await ctx.agent_turn("Tidy formatting.", reasoning="low")  # gpt-5.2 @ low
 ```
 
+`AGENT_DEFAULTS` never supplies a turn's text or keys (`text`, `thread_key`,
+`message_id`, `client_message_id`, `idempotency_key` and the like): those are
+always per call, and are dropped from the defaults.
+
 Keep `harness` and `model` together — a model is only meaningful within its
 harness, and because kwargs override `AGENT_DEFAULTS` key by key, overriding one
 without the other can strand a model on the wrong harness.

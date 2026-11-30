@@ -48,6 +48,10 @@ class RequestRpc(FakeRpc):
     def __init__(self) -> None:
         super().__init__()
         self.requests = []
+        self.notifications = []
+
+    def notify(self, payload):
+        self.notifications.append(payload)
 
     async def request(self, payload):
         self.requests.append(payload)
@@ -313,6 +317,31 @@ class WorkflowHostTests(unittest.TestCase):
             result,
             {"model": "claude-opus-4-8", "reasoning": "low", "text": "cheap step"},
         )
+
+    def test_agent_defaults_never_supply_a_turns_text_or_keys(self) -> None:
+        host = load_workflow_host()
+        rpc = RequestRpc()
+        ctx = host.WorkflowContext(
+            rpc,
+            run_id="run-123",
+            task_id="task-456",
+            workflow_name="sample",
+            agent_defaults={
+                "model": "claude-opus-4-8",
+                "text": "default prompt",
+                "idempotency_key": "fixed",
+                "execution_idempotency_key": "fixed",
+                "client_message_id": "fixed",
+                "message_id": "fixed",
+                "thread_key": "fixed",
+            },
+        )
+
+        self.assertIn("workflow_agent_defaults_ignored", json.dumps(rpc.notifications))
+        result = asyncio.run(ctx.agent_turn("this event", message_id="m-1"))
+        self.assertEqual(result, {"model": "claude-opus-4-8", "text": "this event", "message_id": "m-1"})
+        [agent] = asyncio.run(ctx.run_agents([{"name": "a", "text": "x"}]))["results"]
+        self.assertEqual(agent["result"], {"model": "claude-opus-4-8", "name": "a", "text": "x"})
 
     def test_agent_turn_forwards_principal_foreign_id(self) -> None:
         host = load_workflow_host()

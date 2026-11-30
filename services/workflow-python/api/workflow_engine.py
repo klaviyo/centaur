@@ -38,6 +38,14 @@ class ButtonClick:
     action_ts: str
 
 
+# Per-turn identity: always per call, never inherited from AGENT_DEFAULTS, so a
+# module default can't give two turns the same prompt or execution key.
+_TURN_IDENTITY_KEYS = frozenset({
+    "text", "thread_key", "message_id", "client_message_id", "idempotency_key",
+    "execution_idempotency_key", "parts", "content", "prompt",
+})
+
+
 class WorkflowContext:
     def __init__(
         self,
@@ -58,7 +66,13 @@ class WorkflowContext:
         # Module-level `AGENT_DEFAULTS` (e.g. {"model": ..., "reasoning": ...})
         # applied to every ctx.agent_turn as a per-workflow default; explicit
         # per-call kwargs always win. See agent_turn().
-        self._agent_defaults = dict(agent_defaults or {})
+        self._agent_defaults = {
+            key: value for key, value in (agent_defaults or {}).items()
+            if key not in _TURN_IDENTITY_KEYS
+        }
+        ignored = sorted(set(agent_defaults or {}) & _TURN_IDENTITY_KEYS)
+        if ignored:
+            self.log("workflow_agent_defaults_ignored", keys=ignored)
         self.tools = WorkflowTools(WorkflowToolManager(self._rpc))
 
     def log(self, event: str, **fields: Any) -> None:
@@ -148,7 +162,7 @@ class WorkflowContext:
         # ...) form the base; explicit per-call kwargs override them key by key.
         args = {**self._agent_defaults, **kwargs}
         if text is not None:
-            args.setdefault("text", text)
+            args["text"] = text
         return await self._rpc.request({"type": "ctx.agent_turn", "args": args})
 
     async def run_agent(self, *args: Any, text: str | None = None, **kwargs: Any) -> Any:

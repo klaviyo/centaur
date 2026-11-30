@@ -4491,8 +4491,11 @@ async fn run_agent_session_turn(
         .await?
         .session;
     set_execution_persona_metadata(&mut execution_metadata, session.persona_id.as_deref());
+    // The keyed execution below delivers this prompt as its own input, so the
+    // append never steers that execution, even if a concurrent delivery of the
+    // same turn started it first.
     session_runtime
-        .append_messages(
+        .append_messages_for_execution(
             &thread_key,
             &[SessionMessageInput {
                 client_message_id: Some(client_message_id),
@@ -4500,6 +4503,7 @@ async fn run_agent_session_turn(
                 parts: parts.clone(),
                 metadata: message_metadata,
             }],
+            Some(&execution_idempotency_key),
         )
         .await?;
     let execution = session_runtime

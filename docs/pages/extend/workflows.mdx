@@ -508,6 +508,66 @@ trigger key is configured, Centaur uses the raw body SHA-256 hash.
 The webhook endpoint returns `202` when it creates a new run and `200` when the
 same trigger key maps to an existing run.
 
+### Run an agent per event
+
+`WebhookAgent` is a ready-made handler for the common case: pull a few fields
+out of the payload, skip some events, run one agent turn.
+
+```python
+from api.webhook_agent import Field, Precheck, WebhookAgent
+
+async def resolve_pr(values, ctx):
+    pr = await find_open_pr(values["sha"])  # your lookup, e.g. GitHub's API
+    return Precheck(values={"pr": str(pr)}) if pr else Precheck(skip="no_open_pr")
+
+handler = WebhookAgent(
+    fields={
+        "sha": Field("body:sha", pattern=r"[0-9a-f]{40}", required=True),
+        "state": Field("body:state", pattern=r"failure|error", required=True),
+    },
+    precheck=resolve_pr,
+    derived={"pr": r"[0-9]{1,9}"},
+    thread_key="status:pr:$pr:$sha",
+    message_id="$sha",
+    prompt="CI failed on PR $pr at $sha.\n\n$event",
+)
+```
+
+`Field` sources are `body:<dot.path>`, `header:<name>` and `query:<name>`; a
+`pattern` with a named group `value` keeps just that group. `precheck` (sync or
+async) gets the extracted fields and the context and returns a `Precheck`: a
+`skip` reason, or `values` computed in code. It sees each field whole, lists
+and objects included. Its decision is checkpointed with `ctx.step`; if it
+raises, it is retried after durable sleeps (`precheck_retries`, 5 s then 15 s),
+and if it still raises, the event is skipped (`precheck_error:<ExceptionClass>`)
+and no turn runs. A derived value is usable only if declared in `derived` with
+a regex it must fully match, else the event is skipped as
+`invalid_derived:<name>`. `message_id` templates the turn's idempotency id;
+without it the body hash is used. Pass `slug=` (the registered webhook slug) to pin it: an input
+claiming another slug, from a direct or child start, is skipped as
+`unexpected_webhook_slug`, and the turn's ids always use the declared slug. `thread_key` and `message_id` take only
+required `pattern` fields and derived values, so an absent value never merges
+two events. The turn is checkpointed as `agent_turn`. An optional
+`dispatch_check(values, derived, ctx)` runs inside that step, right before the
+turn: it returns `None` to go ahead or a reason to skip. One that raises is
+retried after short in-step pauses (`dispatch_check_retries`, 2 s then 5 s),
+then skips as `dispatch_check_error:<ExceptionClass>`. A replay with no stored turn result checks again with fresh reads and sends the
+same message id; the session store neither re-appends nor forwards a message it
+already holds, so the turn reattaches to its original execution. The rendered
+`message_id` is also the turn's execution key, so give each distinct prompt its
+own id: a new prompt sent with the key of a turn that is still running is
+stored but not delivered to it. Give distinct events that can overlap distinct
+threads too (the example keys the thread by commit): a new prompt on a thread
+whose turn is still running is steered into that turn, and a thread runs one
+execution at a time. `agent` options can't replace the turn's text
+or keys (`idempotency_key`, `client_message_id` and the like).
+
+Payloads are attacker-influenced text. A value reaches the prompt only through
+`$event`, which renders the extracted fields as JSON inside an
+`<untrusted-event>` fence the agent is told not to obey, or by name, and only
+for a `pattern`-checked field or a derived value; other references fail when
+the module loads. In `$event`, each value is cut to `MAX_FIELD_CHARS` (4,000).
+
 ## Verify
 
 After deploying an overlay, check API logs for workflow load events and create a
