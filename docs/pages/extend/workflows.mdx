@@ -547,8 +547,9 @@ without it the body hash is used. `thread_key` and `message_id` take only
 required `pattern` fields and derived values, so an absent value never merges
 two events. The turn is checkpointed as `agent_turn`. An optional
 `dispatch_check(values, derived, ctx)` runs inside that step, right before the
-turn: it returns `None` to go ahead or a reason to skip, and an error skips as
-`dispatch_check_error:<ExceptionClass>`. A claim checkpoint (`agent_turn_claim`)
+turn: it returns `None` to go ahead or a reason to skip. One that raises is
+retried after short in-step pauses (`dispatch_check_retries`, 2 s then 5 s),
+then skips as `dispatch_check_error:<ExceptionClass>`. A claim checkpoint (`agent_turn_claim`)
 is taken just before dispatch: a replay from before it checks again with fresh
 reads and dispatches, and a replay from after it whose result wasn't stored
 skips as `turn_dispatch_interrupted` instead of sending the prompt again, since

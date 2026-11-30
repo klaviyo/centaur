@@ -427,10 +427,31 @@ class PrecheckTests(unittest.TestCase):
         for check, reason in [(boom, "dispatch_check_error:RuntimeError"),
                               (lambda v, d, c: "", "dispatch_check_error:TypeError"),
                               (lambda v, d, c: 7, "dispatch_check_error:TypeError")]:
-            result, ctx = run(status_agent(precheck, dispatch_check=check), STATUS_EVENT)
+            result, ctx = run(
+                status_agent(precheck, dispatch_check=check, dispatch_check_retries=(0, 0)), STATUS_EVENT
+            )
             self.assertEqual(result, {"skipped": True, "reason": reason})
             self.assertEqual(ctx.turns, [])
+            self.assertEqual(len(ctx.logs), 3)
             self.assertNotIn("secret", json.dumps(ctx.logs))
+
+    def test_a_transient_dispatch_check_failure_is_retried(self) -> None:
+        async def precheck(values, ctx):
+            return Precheck(values={"pr": "42"})
+
+        calls = []
+
+        def flaky(values, derived, ctx):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("timeout")
+            return None
+
+        result, ctx = run(status_agent(precheck, dispatch_check=flaky, dispatch_check_retries=(0,)), STATUS_EVENT)
+        self.assertTrue(result["ran"])
+        self.assertEqual(len(calls), 2)
+        with self.assertRaisesRegex(ValueError, "dispatch_check_retries"):
+            status_agent(precheck, dispatch_check_retries=(-1,))
 
     def test_an_empty_skip_reason_fails_closed(self) -> None:
         result, ctx = run(

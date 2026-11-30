@@ -53,6 +53,7 @@ the same way, behind a claim checkpoint taken just before dispatch:
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import inspect
 import json
@@ -77,6 +78,9 @@ _RESERVED_AGENT_KEYS = {
 # Seconds to wait before each retry of a precheck that raised, as in the
 # existing GitHub workflows' membership reads.
 DEFAULT_PRECHECK_RETRIES = (5, 15)
+# In-step pauses before retrying a dispatch_check that raised. It runs inside
+# the turn's checkpoint, where durable sleeps are not available.
+DEFAULT_DISPATCH_CHECK_RETRIES = (2, 5)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -139,7 +143,8 @@ class WebhookAgent:
     without it the event's body hash is used. ``agent`` is passed through to
     ``ctx.agent_turn`` (for example ``persona``, ``delivery`` or timeouts).
     ``dispatch_check`` (sync or async) is the last check before the turn; a
-    reason, or an error, skips it as ``<reason>`` or
+    reason skips it as ``<reason>``. One that raises is retried after the
+    in-step pauses in ``dispatch_check_retries``, then skips as
     ``dispatch_check_error:<ExceptionClass>``.
     """
 
@@ -153,6 +158,7 @@ class WebhookAgent:
     metadata: Mapping[str, str] = dataclasses.field(default_factory=dict)
     precheck_retries: tuple[float, ...] = DEFAULT_PRECHECK_RETRIES
     dispatch_check: DispatchCheckFn | None = None
+    dispatch_check_retries: tuple[float, ...] = DEFAULT_DISPATCH_CHECK_RETRIES
 
     def __post_init__(self) -> None:
         for name in self.fields:
@@ -179,8 +185,10 @@ class WebhookAgent:
         reserved = _RESERVED_AGENT_KEYS & set(self.agent)
         if reserved:
             raise ValueError(f"agent options may not set {sorted(reserved)}")
-        if any(not isinstance(delay, (int, float)) or delay < 0 for delay in self.precheck_retries):
-            raise ValueError("precheck_retries must be non-negative numbers of seconds")
+        for label, delays in (("precheck_retries", self.precheck_retries),
+                              ("dispatch_check_retries", self.dispatch_check_retries)):
+            if any(not isinstance(delay, (int, float)) or delay < 0 for delay in delays):
+                raise ValueError(f"{label} must be non-negative numbers of seconds")
 
     async def __call__(self, inp: Any, ctx: WorkflowContext) -> dict[str, Any]:
         webhook = inp.get("webhook") if isinstance(inp, dict) else None
@@ -241,15 +249,7 @@ class WebhookAgent:
             if not claimed_here:
                 return {"skip": "turn_dispatch_interrupted"}
             if self.dispatch_check is not None:
-                try:
-                    reason = self.dispatch_check(dict(values), dict(derived), ctx)
-                    if inspect.isawaitable(reason):
-                        reason = await reason
-                    if reason is not None and (not isinstance(reason, str) or not reason):
-                        raise TypeError("dispatch_check must return None or a non-empty reason")
-                except Exception as error:  # noqa: BLE001
-                    ctx.log("webhook_agent_dispatch_check_failed", slug=slug, error_class=type(error).__name__)
-                    return {"skip": f"dispatch_check_error:{type(error).__name__}"}
+                reason = await self._check_dispatch(values, derived, ctx, slug)
                 if reason is not None:
                     return {"skip": reason}
             turn = await ctx.agent_turn(
@@ -265,6 +265,27 @@ class WebhookAgent:
         if "skip" in outcome:
             return {"skipped": True, "reason": outcome["skip"]}
         return {"ran": True, "thread_key": thread_key, "agent_result": outcome["turn"]}
+
+    async def _check_dispatch(
+        self, values: dict[str, Any], derived: dict[str, str], ctx: WorkflowContext, slug: str
+    ) -> str | None:
+        """Run ``dispatch_check``, retrying one that raised; a reason or error skips."""
+        assert self.dispatch_check is not None
+        error_class = ""
+        for delay in (None, *self.dispatch_check_retries):
+            if delay is not None:
+                await asyncio.sleep(delay)
+            try:
+                reason = self.dispatch_check(dict(values), dict(derived), ctx)
+                if inspect.isawaitable(reason):
+                    reason = await reason
+                if reason is not None and (not isinstance(reason, str) or not reason):
+                    raise TypeError("dispatch_check must return None or a non-empty reason")
+                return reason
+            except Exception as error:  # noqa: BLE001
+                error_class = type(error).__name__
+                ctx.log("webhook_agent_dispatch_check_failed", slug=slug, error_class=error_class)
+        return f"dispatch_check_error:{error_class}"
 
     async def _decide(self, values: dict[str, Any], ctx: WorkflowContext, slug: str) -> dict[str, Any]:
         """Run ``precheck`` as checkpointed steps, retrying one that raised."""
