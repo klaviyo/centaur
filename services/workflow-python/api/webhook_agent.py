@@ -41,7 +41,9 @@ are; only the ``$event`` rendering is capped at ``MAX_FIELD_CHARS`` per field.
 Its decision is checkpointed with ``ctx.step``, so a replayed run never
 re-decides, and a precheck that raises is retried after ``precheck_retries``
 durable sleeps before the event is skipped. The turn itself is checkpointed
-the same way.
+the same way. An optional ``dispatch_check`` runs inside the turn's step, right
+before the turn is dispatched: a replay that has not dispatched yet checks
+again with fresh reads, and one that has gets the stored result.
 """
 
 from __future__ import annotations
@@ -59,7 +61,13 @@ from api.workflow_engine import WorkflowContext
 EVENT_PLACEHOLDER = "event"
 MAX_FIELD_CHARS = 4000
 _SOURCES = ("body", "header", "query")
-_RESERVED_AGENT_KEYS = {"text", "thread_key", "message_id", "metadata"}
+# The turn's text and keys come only from the declaration; ``agent`` options
+# may not replace them (``idempotency_key`` would detach the execution key from
+# ``message_id``).
+_RESERVED_AGENT_KEYS = {
+    "text", "thread_key", "message_id", "metadata", "idempotency_key",
+    "execution_idempotency_key", "client_message_id", "parts", "content", "prompt",
+}
 # Seconds to wait before each retry of a precheck that raised, as in the
 # existing GitHub workflows' membership reads.
 DEFAULT_PRECHECK_RETRIES = (5, 15)
@@ -105,6 +113,11 @@ class Precheck:
 
 
 PrecheckFn = Callable[[dict[str, Any], WorkflowContext], "Awaitable[Precheck] | Precheck"]
+# Gets the fields, the derived values and the context; returns a skip reason,
+# or None to dispatch.
+DispatchCheckFn = Callable[
+    [dict[str, Any], dict[str, str], WorkflowContext], "Awaitable[str | None] | str | None"
+]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -119,6 +132,9 @@ class WebhookAgent:
     optional template; the final id is ``webhook:<slug>:<rendered>``, and
     without it the event's body hash is used. ``agent`` is passed through to
     ``ctx.agent_turn`` (for example ``persona``, ``delivery`` or timeouts).
+    ``dispatch_check`` (sync or async) is the last check before the turn; a
+    reason, or an error, skips it as ``<reason>`` or
+    ``dispatch_check_error:<ExceptionClass>``.
     """
 
     fields: Mapping[str, Field]
@@ -130,6 +146,7 @@ class WebhookAgent:
     agent: Mapping[str, Any] = dataclasses.field(default_factory=dict)
     metadata: Mapping[str, str] = dataclasses.field(default_factory=dict)
     precheck_retries: tuple[float, ...] = DEFAULT_PRECHECK_RETRIES
+    dispatch_check: DispatchCheckFn | None = None
 
     def __post_init__(self) -> None:
         for name in self.fields:
@@ -207,14 +224,33 @@ class WebhookAgent:
         text = string.Template(self.prompt).substitute(
             {**substitutions, EVENT_PLACEHOLDER: untrusted_block(slug, _bounded(values))}
         )
-        result = await ctx.step("agent_turn", lambda: ctx.agent_turn(
-            text,
-            thread_key=thread_key,
-            message_id=f"webhook:{slug}:{event_id}",
-            metadata=metadata,
-            **dict(self.agent),
-        ))
-        return {"ran": True, "thread_key": thread_key, "agent_result": result}
+
+        async def dispatch() -> dict[str, Any]:
+            if self.dispatch_check is not None:
+                try:
+                    reason = self.dispatch_check(dict(values), dict(derived), ctx)
+                    if inspect.isawaitable(reason):
+                        reason = await reason
+                    if reason is not None and (not isinstance(reason, str) or not reason):
+                        raise TypeError("dispatch_check must return None or a non-empty reason")
+                except Exception as error:  # noqa: BLE001
+                    ctx.log("webhook_agent_dispatch_check_failed", slug=slug, error_class=type(error).__name__)
+                    return {"skip": f"dispatch_check_error:{type(error).__name__}"}
+                if reason is not None:
+                    return {"skip": reason}
+            turn = await ctx.agent_turn(
+                text,
+                thread_key=thread_key,
+                message_id=f"webhook:{slug}:{event_id}",
+                metadata=metadata,
+                **dict(self.agent),
+            )
+            return {"turn": turn}
+
+        outcome = await ctx.step("agent_turn", dispatch)
+        if "skip" in outcome:
+            return {"skipped": True, "reason": outcome["skip"]}
+        return {"ran": True, "thread_key": thread_key, "agent_result": outcome["turn"]}
 
     async def _decide(self, values: dict[str, Any], ctx: WorkflowContext, slug: str) -> dict[str, Any]:
         """Run ``precheck`` as checkpointed steps, retrying one that raised."""
@@ -237,11 +273,11 @@ class WebhookAgent:
                 outcome = await outcome
             if not isinstance(outcome, Precheck):
                 raise TypeError("precheck must return a Precheck")
-            if outcome.skip is not None and not isinstance(outcome.skip, str):
-                raise TypeError("Precheck.skip must be a string")
+            if outcome.skip is not None and (not isinstance(outcome.skip, str) or not outcome.skip):
+                raise TypeError("Precheck.skip must be a non-empty string")
             if not isinstance(outcome.values, Mapping):
                 raise TypeError("Precheck.values must be a mapping")
-            if outcome.skip:
+            if outcome.skip is not None:
                 return {"skip": outcome.skip}
             return {"values": {str(k): v for k, v in outcome.values.items() if isinstance(v, str)}}
         except Exception as error:  # noqa: BLE001

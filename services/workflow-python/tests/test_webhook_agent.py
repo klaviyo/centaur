@@ -44,6 +44,22 @@ class FakeCtx:
         self.logs.append((event, fields))
 
 
+class ReplayCtx(FakeCtx):
+    """Keeps checkpoints across runs, as the engine does when it replays a run."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.checkpoints: dict[str, object] = {}
+
+    async def step(self, name, fn):
+        if name in self.checkpoints:
+            self.steps.append(f"replayed:{name}")
+            return self.checkpoints[name]
+        value = await super().step(name, fn)
+        self.checkpoints[name] = value
+        return value
+
+
 def envelope(body, headers=None, slug="unit-hook"):
     return {
         "webhook": {
@@ -357,6 +373,70 @@ class PrecheckTests(unittest.TestCase):
         self.assertNotIn("klaviyo-package-199", text)
         self.assertNotIn("m" * (MAX_FIELD_CHARS + 1), text)
 
+    def test_a_replay_reuses_the_decision_and_the_turn(self) -> None:
+        calls = []
+
+        async def precheck(values, ctx):
+            calls.append("precheck")
+            return Precheck(values={"pr": "42"})
+
+        handler = status_agent(precheck)
+        ctx = ReplayCtx()
+        first = asyncio.run(handler(STATUS_EVENT, ctx))
+        second = asyncio.run(handler(STATUS_EVENT, ctx))
+        self.assertEqual(first, second)
+        self.assertEqual(calls, ["precheck"])
+        self.assertEqual(len(ctx.turns), 1)
+        self.assertEqual(ctx.steps[-2:], ["replayed:webhook_agent_precheck", "replayed:agent_turn"])
+
+    def test_dispatch_check_runs_last_and_fresh_on_an_undispatched_replay(self) -> None:
+        checks = []
+
+        async def precheck(values, ctx):
+            return Precheck(values={"pr": "42"})
+
+        def dispatch_check(values, derived, ctx):
+            checks.append((values["sha"], derived["pr"]))
+            return None if len(checks) > 1 else "label_removed"
+
+        handler = status_agent(precheck, dispatch_check=dispatch_check)
+        result, ctx = run(handler, STATUS_EVENT)
+        self.assertEqual(result, {"skipped": True, "reason": "label_removed"})
+        self.assertEqual(ctx.turns, [])
+        # A run that crashed after the decision but before dispatch replays the
+        # decision and checks again, fresh.
+        ctx = ReplayCtx()
+        ctx.checkpoints["webhook_agent_precheck"] = {"values": {"pr": "42"}}
+        result = asyncio.run(handler(STATUS_EVENT, ctx))
+        self.assertTrue(result["ran"])
+        self.assertEqual(checks, [(SHA, "42"), (SHA, "42")])
+        # Once dispatched, the stored turn is returned without another check.
+        asyncio.run(handler(STATUS_EVENT, ctx))
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(len(ctx.turns), 1)
+
+    def test_dispatch_check_errors_and_bad_results_skip(self) -> None:
+        async def precheck(values, ctx):
+            return Precheck(values={"pr": "42"})
+
+        def boom(values, derived, ctx):
+            raise RuntimeError("secret upstream text")
+
+        for check, reason in [(boom, "dispatch_check_error:RuntimeError"),
+                              (lambda v, d, c: "", "dispatch_check_error:TypeError"),
+                              (lambda v, d, c: 7, "dispatch_check_error:TypeError")]:
+            result, ctx = run(status_agent(precheck, dispatch_check=check), STATUS_EVENT)
+            self.assertEqual(result, {"skipped": True, "reason": reason})
+            self.assertEqual(ctx.turns, [])
+            self.assertNotIn("secret", json.dumps(ctx.logs))
+
+    def test_an_empty_skip_reason_fails_closed(self) -> None:
+        result, ctx = run(
+            status_agent(lambda values, ctx: Precheck(skip=""), precheck_retries=()), STATUS_EVENT
+        )
+        self.assertEqual(result, {"skipped": True, "reason": "precheck_error:TypeError"})
+        self.assertEqual(ctx.turns, [])
+
     def test_turn_is_checkpointed(self) -> None:
         async def precheck(values, ctx):
             return Precheck(values={"pr": "42"})
@@ -418,10 +498,10 @@ class PrecheckTests(unittest.TestCase):
             WebhookAgent(
                 fields=fields, prompt="$event", thread_key="x:$id", agent={"thread_key": "y"}
             )
-        with self.assertRaisesRegex(ValueError, "may not set"):
-            WebhookAgent(
-                fields=fields, prompt="$event", thread_key="x:$id", agent={"message_id": "y"}
-            )
+        for key in ["message_id", "idempotency_key", "execution_idempotency_key",
+                    "client_message_id", "parts", "content", "prompt", "text", "metadata"]:
+            with self.assertRaisesRegex(ValueError, "may not set"):
+                WebhookAgent(fields=fields, prompt="$event", thread_key="x:$id", agent={key: "y"})
         with self.assertRaisesRegex(ValueError, "field source"):
             Field("cookie:session")
         # A name that was never declared as derived is rejected in every template.

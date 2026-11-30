@@ -545,7 +545,12 @@ a regex it must fully match, else the event is skipped as
 `invalid_derived:<name>`. `message_id` templates the turn's idempotency id;
 without it the body hash is used. `thread_key` and `message_id` take only
 required `pattern` fields and derived values, so an absent value never merges
-two events. The turn is checkpointed as `agent_turn`.
+two events. The turn is checkpointed as `agent_turn`. An optional
+`dispatch_check(values, derived, ctx)` runs inside that step, right before the
+turn: it returns `None` to go ahead or a reason to skip, and an error skips as
+`dispatch_check_error:<ExceptionClass>`. A replay that hasn't dispatched yet
+runs it again with fresh reads. `agent` options can't replace the turn's text
+or keys (`idempotency_key`, `client_message_id` and the like).
 
 Payloads are attacker-influenced text. A value reaches the prompt only through
 `$event`, which renders the extracted fields as JSON inside an
