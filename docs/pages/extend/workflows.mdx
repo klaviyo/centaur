@@ -549,11 +549,9 @@ two events. The turn is checkpointed as `agent_turn`. An optional
 `dispatch_check(values, derived, ctx)` runs inside that step, right before the
 turn: it returns `None` to go ahead or a reason to skip. One that raises is
 retried after short in-step pauses (`dispatch_check_retries`, 2 s then 5 s),
-then skips as `dispatch_check_error:<ExceptionClass>`. A claim checkpoint (`agent_turn_claim`)
-is taken just before dispatch: a replay from before it checks again with fresh
-reads and dispatches, and a replay from after it whose result wasn't stored
-skips as `turn_dispatch_interrupted` instead of sending the prompt again, since
-the runtime would forward a repeated message into the running turn. `agent` options can't replace the turn's text
+then skips as `dispatch_check_error:<ExceptionClass>`. A replay with no stored turn result checks again with fresh reads and sends the
+same message id; the session store neither re-appends nor forwards a message it
+already holds, so the turn reattaches to its original execution. `agent` options can't replace the turn's text
 or keys (`idempotency_key`, `client_message_id` and the like).
 
 Payloads are attacker-influenced text. A value reaches the prompt only through

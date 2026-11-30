@@ -35,6 +35,14 @@ const DEFAULT_MAX_CONNECTIONS: u32 = 500;
 /// burst of slow bindings from crowding ordinary queries out of the pool.
 const PROXY_BINDING_LOCK_CONCURRENCY: usize = 64;
 
+/// One appended message: its persisted id, and whether this append inserted it
+/// (false when a message with the same `client_message_id` was already there).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppendedMessage {
+    pub message_id: String,
+    pub inserted: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct CreateExecutionResult {
     pub execution: SessionExecution,
@@ -340,13 +348,29 @@ impl PgSessionStore {
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
     ) -> Result<Vec<String>, SessionStoreError> {
+        Ok(self
+            .append_messages_with_status(thread_key, messages)
+            .await?
+            .into_iter()
+            .map(|message| message.message_id)
+            .collect())
+    }
+
+    /// Append messages, reporting for each whether it was newly inserted. A
+    /// message whose `client_message_id` already exists on the thread is not
+    /// inserted again; its existing id is returned with `inserted: false`.
+    pub async fn append_messages_with_status(
+        &self,
+        thread_key: &ThreadKey,
+        messages: &[SessionMessageInput],
+    ) -> Result<Vec<AppendedMessage>, SessionStoreError> {
         let mut tx = self.pool.begin().await?;
-        let mut message_ids = Vec::with_capacity(messages.len());
+        let mut appended = Vec::with_capacity(messages.len());
 
         for message in messages {
             let message_id = prefixed_id("msg");
             let parts = Value::Array(message.parts.clone());
-            let persisted_message_id = sqlx::query_scalar::<_, String>(
+            let (persisted_message_id, inserted) = sqlx::query_as::<_, (String, bool)>(
                 r#"
                 insert into session_messages
                     (message_id, thread_key, client_message_id, role, parts, metadata)
@@ -354,7 +378,7 @@ impl PgSessionStore {
                 on conflict (thread_key, client_message_id)
                     where client_message_id is not null
                 do update set client_message_id = excluded.client_message_id
-                returning message_id
+                returning message_id, message_id = $1 as inserted
                 "#,
             )
             .bind(&message_id)
@@ -365,11 +389,14 @@ impl PgSessionStore {
             .bind(message.metadata.clone())
             .fetch_one(&mut *tx)
             .await?;
-            message_ids.push(persisted_message_id);
+            appended.push(AppendedMessage {
+                message_id: persisted_message_id,
+                inserted,
+            });
         }
 
         tx.commit().await?;
-        Ok(message_ids)
+        Ok(appended)
     }
 
     pub async fn title_generation_candidate(

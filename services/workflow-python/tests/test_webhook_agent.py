@@ -327,8 +327,7 @@ class PrecheckTests(unittest.TestCase):
         result, ctx = run(status_agent(flaky), STATUS_EVENT)
         self.assertTrue(result["ran"])
         self.assertEqual(len(calls), 2)
-        self.assertEqual(ctx.steps, ["webhook_agent_precheck", "webhook_agent_precheck_2",
-                                     "agent_turn_claim", "agent_turn"])
+        self.assertEqual(ctx.steps, ["webhook_agent_precheck", "webhook_agent_precheck_2", "agent_turn"])
 
     def test_no_retries_when_configured_off(self) -> None:
         async def boom(values, ctx):
@@ -388,8 +387,7 @@ class PrecheckTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(calls, ["precheck"])
         self.assertEqual(len(ctx.turns), 1)
-        self.assertEqual(ctx.steps[-3:], ["replayed:webhook_agent_precheck",
-                                          "replayed:agent_turn_claim", "replayed:agent_turn"])
+        self.assertEqual(ctx.steps[-2:], ["replayed:webhook_agent_precheck", "replayed:agent_turn"])
 
     def test_dispatch_check_runs_last_and_fresh_on_an_undispatched_replay(self) -> None:
         checks = []
@@ -465,24 +463,21 @@ class PrecheckTests(unittest.TestCase):
             return Precheck(values={"pr": "42"})
 
         _, ctx = run(status_agent(precheck), STATUS_EVENT)
-        self.assertEqual(ctx.steps, ["webhook_agent_precheck", "agent_turn_claim", "agent_turn"])
+        self.assertEqual(ctx.steps, ["webhook_agent_precheck", "agent_turn"])
 
-    def test_a_replay_after_the_claim_never_sends_the_prompt_again(self) -> None:
-        # The worker lost the run while the turn was running: the claim is
-        # stored, the turn's result is not. Sending again would steer a
-        # duplicate prompt into the running turn.
-        checks = []
-
+    def test_a_replay_without_a_stored_result_dispatches_with_the_same_message_id(self) -> None:
+        # The worker lost the run while the turn was running. The replay sends
+        # the same message id; the session store dedupes it and reattaches.
         async def precheck(values, ctx):
             return Precheck(values={"pr": "42"})
 
-        handler = status_agent(precheck, dispatch_check=lambda v, d, c: checks.append(1))
-        ctx = ReplayCtx()
-        ctx.checkpoints["webhook_agent_precheck"] = {"values": {"pr": "42"}}
-        ctx.checkpoints["agent_turn_claim"] = {"nonce": "from-the-lost-run"}
-        result = asyncio.run(handler(STATUS_EVENT, ctx))
-        self.assertEqual(result, {"skipped": True, "reason": "turn_dispatch_interrupted"})
-        self.assertEqual((ctx.turns, checks), ([], []))
+        handler = status_agent(precheck)
+        first, ctx = run(handler, STATUS_EVENT)
+        replay = ReplayCtx()
+        replay.checkpoints["webhook_agent_precheck"] = {"values": {"pr": "42"}}
+        asyncio.run(handler(STATUS_EVENT, replay))
+        self.assertEqual(ctx.turns[0][1]["message_id"], replay.turns[0][1]["message_id"])
+        self.assertEqual(ctx.turns[0][1]["thread_key"], replay.turns[0][1]["thread_key"])
 
     def test_precheck_returning_the_wrong_type_fails_closed(self) -> None:
         result, ctx = run(status_agent(lambda values, ctx: {"pr": "42"}), STATUS_EVENT)

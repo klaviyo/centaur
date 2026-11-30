@@ -31,7 +31,8 @@ use centaur_session_core::{
     SessionMessageInput, ThreadKey,
 };
 use centaur_session_sqlx::{
-    PgSessionStore, ProxyBindingLock, SessionEventListener, SessionStoreError, default_metadata,
+    AppendedMessage, PgSessionStore, ProxyBindingLock, SessionEventListener, SessionStoreError,
+    default_metadata,
 };
 use centaur_telemetry::{
     record_sandbox_warm_pool_claim, record_session_execution_finished,
@@ -1901,7 +1902,10 @@ impl SessionRuntime {
                 message_count = messages.len(),
                 "appending session messages"
             );
-            let message_ids = self.store.append_messages(thread_key, messages).await?;
+            let appended = self
+                .store
+                .append_messages_with_status(thread_key, messages)
+                .await?;
             if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -1916,16 +1920,16 @@ impl SessionRuntime {
                 event = "session_messages_append_completed",
                 thread_key = %thread_key,
                 message_count = messages.len(),
-                message_id_count = message_ids.len(),
+                message_id_count = appended.len(),
                 "session messages appended"
             );
-            Ok(message_ids)
+            Ok(appended)
         }
         .instrument(span)
         .await;
 
-        let message_ids = match result {
-            Ok(message_ids) => message_ids,
+        let appended = match result {
+            Ok(appended) => appended,
             Err(error) => {
                 error!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -1938,10 +1942,17 @@ impl SessionRuntime {
                 return Err(error);
             }
         };
-        self.forward_messages_to_active_execution(thread_key, messages, &message_ids)
+        // Only newly inserted messages steer an active execution: a repeated
+        // client_message_id (a retried or replayed delivery) is already part
+        // of the thread and must not be forwarded into the running turn again.
+        let (new_messages, new_ids) = newly_appended(messages, &appended);
+        self.forward_messages_to_active_execution(thread_key, &new_messages, &new_ids)
             .await;
         self.spawn_session_title_generation(thread_key);
-        Ok(message_ids)
+        Ok(appended
+            .into_iter()
+            .map(|message| message.message_id)
+            .collect())
     }
 
     fn spawn_session_title_generation(&self, thread_key: &ThreadKey) {
@@ -7642,6 +7653,19 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
     Some(context)
 }
 
+/// The messages an append actually inserted, with their ids.
+fn newly_appended(
+    messages: &[SessionMessageInput],
+    appended: &[AppendedMessage],
+) -> (Vec<SessionMessageInput>, Vec<String>) {
+    messages
+        .iter()
+        .zip(appended)
+        .filter(|(_, appended)| appended.inserted)
+        .map(|(message, appended)| (message.clone(), appended.message_id.clone()))
+        .unzip()
+}
+
 fn steering_input_lines(
     thread_key: &ThreadKey,
     messages: &[SessionMessageInput],
@@ -9349,6 +9373,36 @@ mod tests {
                 reason: "turn_completed",
                 result_text: Some("The failing test is fixed.".to_owned())
             })
+        );
+    }
+
+    #[test]
+    fn only_newly_inserted_messages_are_forwarded() {
+        let message = |id: &str| SessionMessageInput {
+            client_message_id: Some(id.to_owned()),
+            role: MessageRole::User,
+            parts: vec![json!({"type": "text", "text": id})],
+            metadata: json!({}),
+        };
+        let messages = vec![message("repeat"), message("fresh")];
+        let appended = vec![
+            AppendedMessage {
+                message_id: "msg_existing".to_owned(),
+                inserted: false,
+            },
+            AppendedMessage {
+                message_id: "msg_new".to_owned(),
+                inserted: true,
+            },
+        ];
+        let (new_messages, new_ids) = newly_appended(&messages, &appended);
+        assert_eq!(new_messages, vec![message("fresh")]);
+        assert_eq!(new_ids, vec!["msg_new".to_owned()]);
+        let thread_key = ThreadKey::parse("cli:test-steer-filter").unwrap();
+        assert!(
+            steering_input_lines(&thread_key, &new_messages, &new_ids)
+                .iter()
+                .all(|line| !line.contains("repeat"))
         );
     }
 
@@ -11338,6 +11392,51 @@ mod adoption_tests {
         // Already suspended: nothing left to pause.
         assert!(!runtime.pause_idle_session(&thread_key).await.unwrap());
         reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_client_message_id_is_reported_as_not_inserted() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key = ThreadKey::parse(format!("test:repeat-{}", uuid::Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        let message = |client_message_id: &str| SessionMessageInput {
+            client_message_id: Some(client_message_id.to_owned()),
+            role: MessageRole::User,
+            parts: vec![json!({"type": "text", "text": "run once"})],
+            metadata: json!({}),
+        };
+
+        let first = store
+            .append_messages_with_status(&thread_key, &[message("webhook:x:1")])
+            .await
+            .expect("first append");
+        let again = store
+            .append_messages_with_status(
+                &thread_key,
+                &[message("webhook:x:1"), message("webhook:x:2")],
+            )
+            .await
+            .expect("second append");
+
+        assert!(first[0].inserted);
+        assert_eq!(again[0].message_id, first[0].message_id);
+        assert!(!again[0].inserted);
+        assert!(again[1].inserted);
+        let (new_messages, _) =
+            newly_appended(&[message("webhook:x:1"), message("webhook:x:2")], &again);
+        assert_eq!(new_messages, vec![message("webhook:x:2")]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
