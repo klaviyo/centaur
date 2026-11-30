@@ -22,6 +22,19 @@ class FakeCtx:
     def __init__(self) -> None:
         self.turns: list[tuple[str, dict]] = []
         self.logs: list[tuple[str, dict]] = []
+        self.steps: list[str] = []
+        self.sleeps: list[tuple[str, float]] = []
+
+    async def step(self, name, fn):
+        self.steps.append(name)
+        value = fn()
+        if asyncio.iscoroutine(value):
+            value = await value
+        # A checkpoint is stored as JSON.
+        return json.loads(json.dumps(value))
+
+    async def sleep(self, name, duration):
+        self.sleeps.append((name, duration))
 
     async def agent_turn(self, text, **kwargs):
         self.turns.append((text, kwargs))
@@ -274,9 +287,82 @@ class PrecheckTests(unittest.TestCase):
             result, ctx = run(status_agent(precheck), STATUS_EVENT)
             self.assertEqual(result, {"skipped": True, "reason": f"precheck_error:{name}"})
             self.assertEqual(ctx.turns, [])
-            [(event, fields)] = ctx.logs
-            self.assertEqual(event, "webhook_agent_precheck_failed")
-            self.assertEqual(fields["error_class"], name)
+            # One first try and two durable retries, each checkpointed.
+            self.assertEqual(len(ctx.logs), 3)
+            for event, fields in ctx.logs:
+                self.assertEqual(event, "webhook_agent_precheck_failed")
+                # Only the class: exception text can carry upstream data.
+                self.assertEqual(fields, {"slug": "unit-hook", "error_class": name})
+            self.assertEqual(
+                ctx.steps,
+                ["webhook_agent_precheck", "webhook_agent_precheck_2", "webhook_agent_precheck_3"],
+            )
+            self.assertEqual([d for _, d in ctx.sleeps], [5, 15])
+
+    def test_precheck_that_recovers_on_retry_runs_the_turn(self) -> None:
+        calls = []
+
+        async def flaky(values, ctx):
+            calls.append(True)
+            if len(calls) == 1:
+                raise RuntimeError("transient")
+            return Precheck(values={"pr": "42"})
+
+        result, ctx = run(status_agent(flaky), STATUS_EVENT)
+        self.assertTrue(result["ran"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(ctx.steps, ["webhook_agent_precheck", "webhook_agent_precheck_2", "agent_turn"])
+
+    def test_no_retries_when_configured_off(self) -> None:
+        async def boom(values, ctx):
+            raise RuntimeError("down")
+
+        result, ctx = run(status_agent(boom, precheck_retries=()), STATUS_EVENT)
+        self.assertEqual(result["reason"], "precheck_error:RuntimeError")
+        self.assertEqual(ctx.sleeps, [])
+        with self.assertRaisesRegex(ValueError, "precheck_retries"):
+            status_agent(boom, precheck_retries=(-1,))
+
+    def test_precheck_with_malformed_values_fails_closed(self) -> None:
+        for outcome in [Precheck(values=["pr", "42"]), Precheck(skip=7)]:
+            result, ctx = run(
+                status_agent(lambda values, ctx, o=outcome: o, precheck_retries=()), STATUS_EVENT
+            )
+            self.assertEqual(result, {"skipped": True, "reason": "precheck_error:TypeError"})
+            self.assertEqual(ctx.turns, [])
+
+    def test_precheck_sees_values_whole_and_event_is_capped(self) -> None:
+        seen = {}
+        packages = [{"package": f"klaviyo-package-{i:03d}", "version": "1.2.3"} for i in range(200)]
+        message = "m" * (MAX_FIELD_CHARS + 10)
+
+        def precheck(values, ctx):
+            seen.update(values)
+            return Precheck(values={"pr": "42"})
+
+        handler = status_agent(precheck)
+        handler = WebhookAgent(
+            fields={**handler.fields, "packages": Field("body:packages"), "message": Field("body:message")},
+            prompt=handler.prompt,
+            thread_key=handler.thread_key,
+            precheck=precheck,
+            derived=handler.derived,
+        )
+        body = {**STATUS_EVENT["webhook"]["body"], "packages": packages, "message": message}
+        _, ctx = run(handler, envelope(body))
+        self.assertGreater(len(json.dumps(packages)), MAX_FIELD_CHARS)
+        self.assertEqual(seen["packages"], packages)
+        self.assertEqual(seen["message"], message)
+        [(text, _)] = ctx.turns
+        self.assertNotIn("klaviyo-package-199", text)
+        self.assertNotIn("m" * (MAX_FIELD_CHARS + 1), text)
+
+    def test_turn_is_checkpointed(self) -> None:
+        async def precheck(values, ctx):
+            return Precheck(values={"pr": "42"})
+
+        _, ctx = run(status_agent(precheck), STATUS_EVENT)
+        self.assertEqual(ctx.steps, ["webhook_agent_precheck", "agent_turn"])
 
     def test_precheck_returning_the_wrong_type_fails_closed(self) -> None:
         result, ctx = run(status_agent(lambda values, ctx: {"pr": "42"}), STATUS_EVENT)
@@ -308,7 +394,7 @@ class PrecheckTests(unittest.TestCase):
         def precheck(values, ctx):
             return Precheck()
 
-        fields = {"title": Field("body:title"), "id": Field("body:id", pattern=r"\d+")}
+        fields = {"title": Field("body:title"), "id": Field("body:id", pattern=r"\d+", required=True)}
         with self.assertRaisesRegex(ValueError, "prompt references \\['title'\\]"):
             WebhookAgent(fields=fields, prompt="Fix $title", thread_key="x:$id")
         with self.assertRaisesRegex(ValueError, "thread_key references \\['event'\\]"):
@@ -321,6 +407,13 @@ class PrecheckTests(unittest.TestCase):
             WebhookAgent(fields=fields, prompt="$event", thread_key="x:$id", message_id="$title")
         with self.assertRaisesRegex(ValueError, "message_id references \\['event'\\]"):
             WebhookAgent(fields=fields, prompt="$event", thread_key="x:$id", message_id="$event")
+        # Keys take only required pattern fields: an absent optional one would
+        # render empty and collapse distinct events onto one key.
+        optional = {**fields, "label": Field("body:label", pattern=r"[a-z]+")}
+        with self.assertRaisesRegex(ValueError, "thread_key references \\['label'\\]; only required"):
+            WebhookAgent(fields=optional, prompt="$label", thread_key="x:$label")
+        with self.assertRaisesRegex(ValueError, "message_id references \\['label'\\]; only required"):
+            WebhookAgent(fields=optional, prompt="$label", thread_key="x:$id", message_id="$label")
         with self.assertRaisesRegex(ValueError, "may not set"):
             WebhookAgent(
                 fields=fields, prompt="$event", thread_key="x:$id", agent={"thread_key": "y"}
@@ -356,7 +449,7 @@ class PrecheckTests(unittest.TestCase):
         def precheck(values, ctx):
             return Precheck()
 
-        fields = {"id": Field("body:id", pattern=r"\d+")}
+        fields = {"id": Field("body:id", pattern=r"\d+", required=True)}
         base = {"prompt": "$event", "thread_key": "x:$id"}
         with self.assertRaisesRegex(ValueError, "need a precheck"):
             WebhookAgent(fields=fields, derived={"pr": r"\d+"}, **base)
