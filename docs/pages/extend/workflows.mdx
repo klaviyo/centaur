@@ -526,7 +526,7 @@ handler = WebhookAgent(
         "state": Field("body:state", pattern=r"failure|error", required=True),
     },
     precheck=resolve_pr,
-    derived={"pr": r"\d{1,9}"},
+    derived={"pr": r"[0-9]{1,9}"},
     thread_key="status:pr:$pr",
     message_id="$sha",
     prompt="CI failed on PR $pr at $sha.\n\n$event",

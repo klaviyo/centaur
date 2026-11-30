@@ -11156,6 +11156,33 @@ mod adoption_tests {
             .expect("steering line present");
         let steer: Value = serde_json::from_str(&steer).unwrap();
         assert_eq!(steer["model"], "eng-model");
+
+        // The same client message id again writes nothing; the next new
+        // message is the next line the running turn sees.
+        for (client_message_id, text) in [("steer", "also this"), ("steer-2", "and this")] {
+            runtime
+                .append_messages(
+                    &thread_key,
+                    &[SessionMessageInput {
+                        client_message_id: Some(client_message_id.to_owned()),
+                        role: MessageRole::User,
+                        parts: vec![json!({"type": "text", "text": text})],
+                        metadata: json!({}),
+                    }],
+                )
+                .await
+                .expect("append message");
+        }
+        let next = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("next steering line written")
+            .expect("read next steering line")
+            .expect("next steering line present");
+        assert!(
+            next.contains("and this"),
+            "repeated id was steered again: {next}"
+        );
+        assert!(!next.contains("also this"));
         reset_test_store(&store).await;
     }
 

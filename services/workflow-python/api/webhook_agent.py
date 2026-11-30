@@ -14,7 +14,7 @@ of a hand-written handler::
             "context": Field("body:context"),
         },
         precheck=resolve_pr,  # returns Precheck(skip=...) or Precheck(values={"pr": "42"})
-        derived={"pr": r"\\d{1,9}"},
+        derived={"pr": r"[0-9]{1,9}"},
         thread_key="status:pr:$pr",
         prompt="CI failed on PR $pr.\\n\\n$event",
     )
