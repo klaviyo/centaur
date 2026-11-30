@@ -339,6 +339,9 @@ importers:
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
+      '@chat-adapter/shared':
+        specifier: 4.44.0
+        version: 4.44.0(zod@4.6.7)
       '@chat-adapter/slack':
         specifier: 4.44.0
         version: 4.44.0(patch_hash=f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3)(zod@4.6.7)

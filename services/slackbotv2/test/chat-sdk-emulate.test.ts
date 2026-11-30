@@ -3350,7 +3350,10 @@ describe('slackbotv2', () => {
       })
 
       await Promise.all(waits)
-      const expected = 'GROUPS_START Hey <!subteam^S0BRZ82M9EY> and <!subteam^S0C22UJFAUA>, cc ' +
+      // A post links bare IDs, so they are rewritten there. A stream sends them
+      // as written, so only the explicit token changes.
+      const bare = plainText ? '<!subteam^S0C22UJFAUA>' : '@S0C22UJFAUA'
+      const expected = `GROUPS_START Hey <!subteam^S0BRZ82M9EY> and ${bare}, cc ` +
         '<@U0BMTJ9UF0F> <!subteam^S0C4WTXCXL5> <#C0ADMQPC9BP> GROUPS_END'
       if (plainText) {
         const replies = await threadTexts(parent.ts)
@@ -3957,6 +3960,28 @@ describe('slackbotv2', () => {
     await waitFor(() => stopStreams() > stopStreamsBeforeRecovery, 2000)
 
     expect((await threadTexts(parent.ts)).filter(text => text === progress)).toHaveLength(1)
+  })
+
+  it('posts user groups in progress updates as subteam mentions', async () => {
+    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
+    codexApi.autoRespond = false
+
+    const parent = await postUserMessage('Context before a routed task.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> route every review`, { threadTs: parent.ts })
+    expect(mention.response.status).toBe(200)
+    await waitFor(() => codexApi.streamCount === 1)
+
+    const key = threadKey(parent.ts)
+    codexApi.emitSessionEvent(key, 'session.progress_update', {
+      elapsed_secs: 120,
+      text: 'PROGRESS asked <@S0BRZ82M9EY> and @S0C22UJFAUA; <@U0BMTJ9UF0F> next.'
+    })
+    const expected = 'PROGRESS asked <!subteam^S0BRZ82M9EY> and <!subteam^S0C22UJFAUA>; <@U0BMTJ9UF0F> next.'
+    await waitFor(async () => (await threadTexts(parent.ts)).includes(expected))
+    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Routing complete.' }))
+    await mention.finished()
+
+    expect((await threadTexts(parent.ts)).filter(text => text.startsWith('PROGRESS'))).toEqual([expected])
   })
 
   it('skips a progress update once the answer is already streaming', async () => {

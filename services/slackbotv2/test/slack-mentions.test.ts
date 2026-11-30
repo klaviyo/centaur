@@ -1,105 +1,140 @@
 import { describe, expect, it } from 'bun:test'
 import { normalizeSlackUserGroupMentions, SlackMentionFilter } from '../src/slack-mentions'
 
-function streamed(text: string, split: (text: string) => string[]): string {
+function streamed(text: string, parts: string[] = [text]): string {
   const filter = new SlackMentionFilter()
-  return split(text).map(part => filter.append(part)).join('') + filter.finish()
+  return parts.map(part => filter.append(part)).join('') + filter.finish()
 }
 
-const characters = (text: string) => [...text]
+function everySplit(text: string): string[][] {
+  const splits: string[][] = [[...text]]
+  for (let at = 1; at < text.length; at += 1) splits.push([text.slice(0, at), text.slice(at)])
+  return splits
+}
 
-describe('Slack user-group mentions', () => {
+/** The stream filter gives the same output however the text is chunked. */
+function expectStreamed(text: string, expected: string): void {
+  for (const parts of everySplit(text)) expect(streamed(text, parts)).toBe(expected)
+}
+
+describe('Slack user-group mentions in streamed text', () => {
   it('rewrites a user group written with user-mention syntax', () => {
-    expect(normalizeSlackUserGroupMentions('Hey <@S0BRZ82M9EY>, could someone take a look?'))
-      .toBe('Hey <!subteam^S0BRZ82M9EY>, could someone take a look?')
+    expectStreamed('Hey <@S0BRZ82M9EY>, could someone take a look?',
+      'Hey <!subteam^S0BRZ82M9EY>, could someone take a look?')
+    expectStreamed('<@S0BRZ82M9EY|harness>', '<!subteam^S0BRZ82M9EY|harness>')
   })
 
-  it('keeps a label on a rewritten user group', () => {
-    expect(normalizeSlackUserGroupMentions('<@S0BRZ82M9EY|harness>'))
-      .toBe('<!subteam^S0BRZ82M9EY|harness>')
+  it('leaves user, channel, special and correct user-group mentions unchanged', () => {
+    const text = 'Hi <@U0BMTJ9UF0F>, <@W012ABCDEF>, <@U0BN06Y0C7M|thomas.young>, ' +
+      '<!subteam^S0C22UJFAUA>, <!subteam^S0BRZ82M9EY|@harness>, <#C0ADMQPC9BP>, ' +
+      '<#C0ADMQPC9BP|composer-dev-team>, <!here>, <!channel>, <!everyone>.'
+    expectStreamed(text, text)
   })
 
-  it('rewrites a bare user-group ID', () => {
-    expect(normalizeSlackUserGroupMentions('Hey @S0BRZ82M9EY, please review.'))
-      .toBe('Hey <!subteam^S0BRZ82M9EY>, please review.')
-    expect(normalizeSlackUserGroupMentions('@S0C22UJFAUA')).toBe('<!subteam^S0C22UJFAUA>')
-    expect(normalizeSlackUserGroupMentions('(@S0C22UJFAUA)')).toBe('(<!subteam^S0C22UJFAUA>)')
+  it('leaves bare IDs, escaped text and links as written', () => {
+    const text = 'Hey @S0BRZ82M9EY and cc:@S0C22UJFAUA, &lt;@S0BRZ82M9EY&gt;, ' +
+      '<https://example.com|Hey @S0BRZ82M9EY>, https://example.com/?q=(@S0BRZ82M9EY)'
+    expectStreamed(text, text)
   })
 
-  it('leaves user mentions unchanged', () => {
-    const text = 'Hi <@U0BMTJ9UF0F>, <@W012ABCDEF>, <@U0BN06Y0C7M|thomas.young> and @U0BMTJ9UF0F'
-    expect(normalizeSlackUserGroupMentions(text)).toBe(text)
-  })
-
-  it('leaves correct user-group mentions unchanged', () => {
-    const text = 'Hi <!subteam^S0C22UJFAUA>, and <!subteam^S0BRZ82M9EY|@harness>.'
-    expect(normalizeSlackUserGroupMentions(text)).toBe(text)
-  })
-
-  it('leaves channel and special mentions unchanged', () => {
-    const text = 'See <#C0ADMQPC9BP>, <#C0ADMQPC9BP|composer-dev-team>, <!here>, <!channel>, <!everyone>.'
-    expect(normalizeSlackUserGroupMentions(text)).toBe(text)
-  })
-
-  it('leaves words, emails, URLs and links alone', () => {
+  it('leaves inline code and fenced code untouched', () => {
     const text = [
-      '@SUPPORT and @Sam and @S12 stay as written.',
-      'Mail team@S0BRZ82M9EY.example or visit https://example.com/@S0BRZ82M9EY',
-      '<https://example.com/@S0BRZ82M9EY|link>',
-      '@S0BRZ82M9EYabc is not an ID.'
-    ].join('\n')
-    expect(normalizeSlackUserGroupMentions(text)).toBe(text)
-  })
-
-  it('leaves code untouched', () => {
-    const text = [
-      'Use `<@S0BRZ82M9EY>` or ``@S0BRZ82M9EY`` literally.',
+      'Use `<@S0BRZ82M9EY>` or ``<@S0BRZ82M9EY>`` literally, then <@S0BRZ82M9EY>.',
       '```',
-      'post("<@S0BRZ82M9EY>")',
-      '@S0BRZ82M9EY',
+      '<@S0BRZ82M9EY>',
       '```',
-      'After the fence <@S0BRZ82M9EY>.'
+      '~~~',
+      '<@S0BRZ82M9EY>',
+      '~~~',
+      'after <@S0BRZ82M9EY>'
     ].join('\n')
-    expect(normalizeSlackUserGroupMentions(text)).toBe(text.replace(
-      'After the fence <@S0BRZ82M9EY>.',
-      'After the fence <!subteam^S0BRZ82M9EY>.'
-    ))
+    expectStreamed(text, text
+      .replace('then <@S0BRZ82M9EY>.', 'then <!subteam^S0BRZ82M9EY>.')
+      .replace('after <@S0BRZ82M9EY>', 'after <!subteam^S0BRZ82M9EY>'))
   })
 
-  it('ends an unclosed inline code span at the end of its line', () => {
-    expect(normalizeSlackUserGroupMentions('a stray ` tick\n<@S0BRZ82M9EY>'))
-      .toBe('a stray ` tick\n<!subteam^S0BRZ82M9EY>')
+  it('keeps a longer fence open across a shorter inner fence', () => {
+    const text = '````\n```\n<@S0BRZ82M9EY>\n```\n````\nafter <@S0BRZ82M9EY>'
+    expectStreamed(text, text.replace('after <@S0BRZ82M9EY>', 'after <!subteam^S0BRZ82M9EY>'))
   })
 
-  it('handles every split of a streamed mention', () => {
-    const cases: Array<[string, string]> = [
-      ['Hey <@S0BRZ82M9EY|harness>, review?', 'Hey <!subteam^S0BRZ82M9EY|harness>, review?'],
-      ['Hey @S0BRZ82M9EY, review?', 'Hey <!subteam^S0BRZ82M9EY>, review?'],
-      ['Hi <@U0BMTJ9UF0F> and <!subteam^S0C22UJFAUA>', 'Hi <@U0BMTJ9UF0F> and <!subteam^S0C22UJFAUA>'],
-      ['`<@S0BRZ82M9EY>` then <@S0BRZ82M9EY>', '`<@S0BRZ82M9EY>` then <!subteam^S0BRZ82M9EY>'],
-      ['```\n<@S0BRZ82M9EY>\n```\n<@S0BRZ82M9EY>', '```\n<@S0BRZ82M9EY>\n```\n<!subteam^S0BRZ82M9EY>']
-    ]
-    for (const [input, expected] of cases) {
-      for (let split = 1; split < input.length; split += 1) {
-        expect(streamed(input, text => [text.slice(0, split), text.slice(split)])).toBe(expected)
-      }
-      expect(streamed(input, characters)).toBe(expected)
-    }
+  it('closes a fence only on a bare marker line', () => {
+    const text = '```\n``` not a close\n<@S0BRZ82M9EY>\n   ```\nafter <@S0BRZ82M9EY>'
+    expectStreamed(text, text.replace('after <@S0BRZ82M9EY>', 'after <!subteam^S0BRZ82M9EY>'))
   })
 
-  it('emits text that cannot become a mention without waiting', () => {
+  it('does not open a fence whose backtick info string contains a backtick', () => {
+    expectStreamed('```a`b\n<@S0BRZ82M9EY>', '```a`b\n<!subteam^S0BRZ82M9EY>')
+  })
+
+  it('treats an escaped backtick as literal and ends an open code span at the newline', () => {
+    expectStreamed('a \\` tick then <@S0BRZ82M9EY>', 'a \\` tick then <!subteam^S0BRZ82M9EY>')
+    expectStreamed('a stray ` tick\n<@S0BRZ82M9EY>', 'a stray ` tick\n<!subteam^S0BRZ82M9EY>')
+  })
+
+  it('emits backtick and tilde runs immediately, however long', () => {
+    const filter = new SlackMentionFilter()
+    for (let index = 0; index < 1000; index += 1) expect(filter.append('`')).toBe('`')
+    for (let index = 0; index < 1000; index += 1) expect(filter.append('~')).toBe('~')
+    expect(filter.finish()).toBe('')
+  })
+
+  it('holds back only a possible user-group token, and at most MAX_TOKEN characters', () => {
     const filter = new SlackMentionFilter()
     expect(filter.append('Plain text, <b> and ')).toBe('Plain text, <b> and ')
     expect(filter.append('<@S0BR')).toBe('')
-    expect(filter.append('Z82M9EY> ok')).toBe('<!subteam^S0BRZ82M9EY> ok')
+    expect(filter.append('Z82M9EY> ok <@U0B')).toBe('<!subteam^S0BRZ82M9EY> ok <@U0B')
     expect(filter.append(' tail <@')).toBe(' tail ')
     expect(filter.finish()).toBe('<@')
+
+    const long = `<@S0BRZ82M9EY|${'x'.repeat(300)}>`
+    expect(streamed(long)).toBe(long)
+    expect(streamed(long, [...long])).toBe(long)
+    const held = new SlackMentionFilter()
+    expect(held.append(long.slice(0, 255))).toBe('')
+    expect(held.append(long.slice(255, 256))).toBe(long.slice(0, 256))
   })
 
-  it('flushes a held fragment that never closes', () => {
-    const filter = new SlackMentionFilter()
-    expect(filter.append('Hey @S0BRZ82M9EY')).toBe('Hey ')
-    expect(filter.finish()).toBe('<!subteam^S0BRZ82M9EY>')
-    expect(normalizeSlackUserGroupMentions('broken <@S0BRZ82M9EY')).toBe('broken <@S0BRZ82M9EY')
+  it('converts a token at the length limit however it is chunked', () => {
+    const label = 'x'.repeat(256 - '<@S0BRZ82M9EY|>'.length)
+    const token = `<@S0BRZ82M9EY|${label}>`
+    expect(token.length).toBe(256)
+    expectStreamed(token, `<!subteam^S0BRZ82M9EY|${label}>`)
+  })
+
+  it('flushes an unfinished token at completion', () => {
+    expect(streamed('broken <@S0BRZ82M9EY')).toBe('broken <@S0BRZ82M9EY')
+  })
+})
+
+describe('Slack user-group mentions in posted text', () => {
+  it('rewrites explicit tokens and the bare IDs the SDK would link', () => {
+    expect(normalizeSlackUserGroupMentions('Hey <@S0BRZ82M9EY> and @S0C22UJFAUA, cc:@S0C4WTXCXL5 (@S0CAX2N64MV).'))
+      .toBe('Hey <!subteam^S0BRZ82M9EY> and <!subteam^S0C22UJFAUA>, cc:<!subteam^S0C4WTXCXL5> (<!subteam^S0CAX2N64MV>).')
+  })
+
+  it('leaves user, channel, special and correct user-group mentions unchanged', () => {
+    const text = 'Hi <@U0BMTJ9UF0F>, @U0BMTJ9UF0F, <@W012ABCDEF>, <!subteam^S0C22UJFAUA>, ' +
+      '<!subteam^S0BRZ82M9EY|@harness>, <#C0ADMQPC9BP>, <!here>, <!channel>, <!everyone>.'
+    expect(normalizeSlackUserGroupMentions(text)).toBe(text)
+  })
+
+  it('leaves words, emails, escaped text, URLs, hosts, links and code alone', () => {
+    const text = [
+      '@SUPPORT, @Sam, @S12 and @S0BRZ82M9EYabc stay as written.',
+      'Mail team@S0BRZ82M9EY.example, or &lt;@S0BRZ82M9EY&gt; as text.',
+      'https://example.com/?q=(@S0BRZ82M9EY) and example.com/@S0BRZ82M9EY',
+      '<https://example.com|Hey @S0BRZ82M9EY>',
+      '`@S0BRZ82M9EY` and `<@S0BRZ82M9EY>`',
+      '```',
+      '@S0BRZ82M9EY <@S0BRZ82M9EY>',
+      '```'
+    ].join('\n')
+    expect(normalizeSlackUserGroupMentions(text)).toBe(text)
+  })
+
+  it('is idempotent', () => {
+    const once = normalizeSlackUserGroupMentions('Hey <@S0BRZ82M9EY> and @S0C22UJFAUA @S0C4WTXCXL5')
+    expect(normalizeSlackUserGroupMentions(once)).toBe(once)
   })
 })
