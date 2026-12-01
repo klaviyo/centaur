@@ -141,7 +141,8 @@ async fn adopts_the_klaviyo_fork_rails_schema() {
     db.pool
         .execute(
             "DELETE FROM schema_migrations WHERE version = '20261112120000'; \
-             INSERT INTO schema_migrations (version) VALUES ('20261027183903'), ('20261029162508'); \
+             INSERT INTO schema_migrations (version) VALUES ('20261027183903'), ('20261029162508'), \
+                 ('20261016150807'), ('20261029211259'), ('20261029221757'), ('20261120193500'); \
              CREATE TABLE skill_readers (id bigserial PRIMARY KEY, skill_id bigint NOT NULL, \
                  user_id bigint NOT NULL, created_at timestamp(6) NOT NULL, \
                  updated_at timestamp(6) NOT NULL);",
@@ -178,8 +179,13 @@ async fn refuses_rails_migrations_the_baseline_lacks() {
         return;
     };
     db.load_rails_schema().await;
-    sqlx::query("INSERT INTO schema_migrations (version) VALUES ('29991231000000')")
-        .execute(&db.pool)
+    // Also missing the backfilled version, which a refused database must not
+    // gain.
+    db.pool
+        .execute(
+            "DELETE FROM schema_migrations WHERE version = '20261112120000'; \
+             INSERT INTO schema_migrations (version) VALUES ('29991231000000');",
+        )
         .await
         .unwrap();
     let error = migrate(&db.pool).await.unwrap_err();
@@ -187,6 +193,13 @@ async fn refuses_rails_migrations_the_baseline_lacks() {
         matches!(&error, SetupError::Schema(message) if message.contains("29991231000000")),
         "{error}"
     );
+    let backfilled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '20261112120000')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!backfilled);
     db.drop().await;
 }
 

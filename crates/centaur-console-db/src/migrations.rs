@@ -22,10 +22,21 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// Version of the baseline migration.
 const BASELINE_VERSION: i64 = 1;
 
-/// Klaviyo fork: Rails migrations only the fork ran (skill readers and SSH
-/// connections). `0100_klaviyo_fork_tables.sql` creates the same tables on a
-/// new database and records these versions.
-const FORK_RAILS_VERSIONS: [&str; 2] = ["20261027183903", "20261029162508"];
+/// Klaviyo fork: Rails migrations only the fork ran. The first two create the
+/// skill readers and SSH connections tables, which
+/// `0100_klaviyo_fork_tables.sql` creates on a new database (recording both
+/// versions). The rest ran on the fork's deployed database from code since
+/// removed: an unused `mcp_oauth_clients.first_party_key` column, two SSH
+/// connection column changes folded into the table's final schema, and a
+/// one-time GitHub request-rule data update.
+const FORK_RAILS_VERSIONS: [&str; 6] = [
+    "20261027183903",
+    "20261029162508",
+    "20261016150807",
+    "20261029211259",
+    "20261029221757",
+    "20261120193500",
+];
 
 /// Klaviyo fork: an upstream Rails data migration the fork never ran, because
 /// the fork went straight from an older Rails Console to api-rs. It only
@@ -40,7 +51,9 @@ const BACKFILLED_RAILS_VERSION: &str = "20261112120000";
 const LOCK_KEY: i64 = 0x636f_6e73_6f6c_6501; // "console" + 1
 
 /// Apply pending Console migrations to the database behind `pool`, adopting a
-/// schema the retired Rails Console migrated. The pool must allow writes.
+/// schema the retired Rails Console migrated. The pool must allow writes and
+/// hold at least two connections: adoption can backfill on a second one while
+/// the first holds the migration lock.
 pub async fn migrate(pool: &PgPool) -> Result<()> {
     let mut conn = pool.acquire().await?;
     sqlx::query("SELECT pg_advisory_lock($1)")
@@ -121,6 +134,19 @@ async fn adopt_rails_schema(pool: &PgPool, conn: &mut PgConnection) -> Result<()
         .into_iter()
         .collect();
     let expected = rails_versions();
+    // Check every version before the backfill writes anything.
+    let unknown: Vec<&str> = applied
+        .iter()
+        .map(String::as_str)
+        .filter(|version| !expected.contains(version) && !FORK_RAILS_VERSIONS.contains(version))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Error::Schema(format!(
+            "the Console database has Rails migration(s) the api-rs baseline does not \
+             include: {}",
+            unknown.join(", "),
+        )));
+    }
     let missing: Vec<&str> = expected
         .iter()
         .copied()
@@ -136,18 +162,6 @@ async fn adopt_rails_schema(pool: &PgPool, conn: &mut PgConnection) -> Result<()
              (before the Console moved to api-rs), then upgrade again",
             missing.len(),
             missing[0],
-        )));
-    }
-    let unknown: Vec<&str> = applied
-        .iter()
-        .map(String::as_str)
-        .filter(|version| !expected.contains(version) && !FORK_RAILS_VERSIONS.contains(version))
-        .collect();
-    if !unknown.is_empty() {
-        return Err(Error::Schema(format!(
-            "the Console database has Rails migration(s) the api-rs baseline does not \
-             include: {}",
-            unknown.join(", "),
         )));
     }
 
