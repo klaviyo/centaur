@@ -63,6 +63,40 @@ module Mcp
       assert_equal "mcp:tools", body.fetch("scope")
     end
 
+    test "session OAuth issues a principal-bound token for the session resource only" do
+      console_password_login(@operator.email)
+      client = create_client(scopes: McpOauthClient::SESSION_SCOPES)
+      scopes = "sessions:read sessions:write"
+      resource = "http://localhost:3000/api/session"
+      params = authorize_params(client).merge(scope: scopes, resource: resource)
+
+      get "/mcp/oauth/authorize", params: params.merge(resource: "http://localhost:3000/mcp")
+      assert_response :redirect
+      assert_equal "invalid_target", Rack::Utils.parse_nested_query(URI.parse(response.location).query).fetch("error")
+
+      get "/mcp/oauth/authorize", params: params.merge(scope: "mcp:tools")
+      assert_response :redirect
+      assert_equal "invalid_scope", Rack::Utils.parse_nested_query(URI.parse(response.location).query).fetch("error")
+
+      post "/mcp/oauth/authorize", params: params.merge(decision: "approve")
+      assert_response :redirect
+      code = Rack::Utils.parse_nested_query(URI.parse(response.location).query).fetch("code")
+      exchange_authorization_code(client, code)
+      assert_response :ok
+      body = JSON.parse(response.body)
+      claims = JWT.decode(body.fetch("access_token"), "test-secret", true, algorithm: "HS256").first
+      assert_equal resource, claims.fetch("aud")
+      assert_equal scopes, claims.fetch("scope")
+      assert_equal @operator.oid, claims.fetch("sub")
+      assert_equal @operator.id, Principal.find_by_oid!(claims.fetch("principal_id")).console_user_id
+
+      post "/mcp/oauth/token", params: { grant_type: "refresh_token", client_id: client.public_client_id, refresh_token: body.fetch("refresh_token") }
+      assert_response :ok
+      refreshed = JSON.parse(response.body)
+      jwt = JWT.decode(refreshed.fetch("access_token"), "test-secret", true, algorithm: "HS256").first
+      assert_equal claims.slice("aud", "scope", "sub", "principal_id"), jwt.slice("aud", "scope", "sub", "principal_id")
+    end
+
     test "dynamic client registration creates a hosted HTTPS client" do
       assert_difference -> { McpOauthClient.count }, 1 do
         post "/mcp/oauth/register",
@@ -732,13 +766,13 @@ module Mcp
 
     private
 
-    def create_client(redirect_uris: [ redirect_uri ])
+    def create_client(redirect_uris: [ redirect_uri ], scopes: McpOauthClient::DEFAULT_SCOPES)
       McpOauthClient.create!(
         name: "Amp",
         redirect_uris: redirect_uris,
         grant_types: McpOauthClient::DEFAULT_GRANT_TYPES,
         response_types: McpOauthClient::DEFAULT_RESPONSE_TYPES,
-        scopes: McpOauthClient::DEFAULT_SCOPES
+        scopes: scopes
       )
     end
 

@@ -103,6 +103,17 @@ pub(crate) struct ApiClientToken {
 }
 
 impl AuthenticatedCaller {
+    pub(crate) fn for_user_session(user_id: String, principal: String) -> Self {
+        Self {
+            class: CallerClass::Principal,
+            identity: user_id,
+            capabilities: BTreeSet::new(),
+            platform_prefixes: None,
+            principal_subject: Some(principal),
+            api_client_token: None,
+        }
+    }
+
     pub(crate) fn api_client_token(&self) -> Option<&ApiClientToken> {
         self.api_client_token.as_ref()
     }

@@ -111,6 +111,7 @@ struct McpToolCallOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct McpPrincipal {
     token_id: String,
+    user_id: Option<String>,
     principal_id: String,
     console_user_email: Option<String>,
     console_user_name: Option<String>,
@@ -1170,6 +1171,60 @@ struct McpJwtClaims {
 }
 
 fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipal>, ApiError> {
+    verify_user_jwt(token, &mcp_resource_url(headers))
+}
+
+/// The session resource shares Console's issuer and verifier with MCP but has
+/// its own audience, derived only from the canonical deployment URL.
+fn session_resource_url() -> Option<String> {
+    let mcp = normalize_mcp_endpoint_url(mcp_public_url_env().as_deref()?)?;
+    Some(format!("{}/api/session", mcp.strip_suffix("/mcp")?))
+}
+
+pub(crate) async fn session_oauth_resource_metadata() -> Result<Json<Value>, ApiError> {
+    let resource = session_resource_url().ok_or_else(|| {
+        ApiError::ServiceUnavailable("Session OAuth resource is not configured".to_owned())
+    })?;
+    let issuer = mcp_authorization_server_url().ok_or_else(|| {
+        ApiError::ServiceUnavailable("Session OAuth issuer is not configured".to_owned())
+    })?;
+    Ok(Json(json!({
+        "resource": resource,
+        "authorization_servers": [issuer],
+        "scopes_supported": ["sessions:read", "sessions:write"],
+        "bearer_methods_supported": ["header"]
+    })))
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionOAuth {
+    pub(crate) user_id: String,
+    pub(crate) principal_id: String,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) expires_at: OffsetDateTime,
+}
+
+pub(crate) fn authenticate_session_oauth(
+    headers: &HeaderMap,
+) -> Result<Option<SessionOAuth>, ApiError> {
+    let (Some(token), Some(resource)) = (bearer_token(headers), session_resource_url()) else {
+        return Ok(None);
+    };
+    let Some(principal) = verify_user_jwt(&token, &resource)? else {
+        return Ok(None);
+    };
+    let (Some(user_id), Some(expires_at)) = (principal.user_id, principal.expires_at) else {
+        return Ok(None);
+    };
+    Ok(Some(SessionOAuth {
+        user_id,
+        principal_id: principal.principal_id,
+        scopes: principal.scopes,
+        expires_at,
+    }))
+}
+
+fn verify_user_jwt(token: &str, resource: &str) -> Result<Option<McpPrincipal>, ApiError> {
     let secret = jwt_signing_secret()
         .filter(|secret| !secret.trim().is_empty())
         .ok_or_else(|| {
@@ -1219,7 +1274,7 @@ fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipa
     if !same_url(&claims.iss, &issuer) {
         return Ok(None);
     }
-    if !audience_contains(&claims.aud, &mcp_resource_url(headers)) {
+    if !audience_contains(&claims.aud, resource) {
         return Ok(None);
     }
     if claims.principal_id.trim().is_empty() {
@@ -1244,13 +1299,14 @@ fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipa
     let name = first_non_empty_owned([
         console_user_name.clone(),
         console_user_email.clone(),
-        claims.sub,
+        claims.sub.clone(),
         Some(claims.principal_id.clone()),
     ])
     .unwrap_or_else(|| claims.principal_id.clone());
 
     Ok(Some(McpPrincipal {
         token_id,
+        user_id: claims.sub,
         principal_id: claims.principal_id,
         console_user_email,
         console_user_name,
@@ -1471,6 +1527,7 @@ fn constant_time_eq(actual: &[u8], expected: &[u8]) -> bool {
 
 #[cfg(test)]
 mod mcp_tests {
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use futures_util::FutureExt;
@@ -1809,6 +1866,184 @@ def search(query, limit=20):
         assert_eq!(principal.name, "Test User");
         assert_eq!(principal.scopes, vec!["mcp:tools"]);
         assert!(principal.expires_at.is_some());
+    }
+
+    #[test]
+    fn user_session_and_mcp_tokens_have_separate_audiences() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
+            ("CENTAUR_MCP_PUBLIC_URL", "https://api.example.test/mcp"),
+            ("CENTAUR_CONSOLE_PUBLIC_URL", "https://console.example.test"),
+        ]);
+        let token = |audience: &str, scope: &str| {
+            test_jwt(
+                "test-secret",
+                json!({
+                    "iss": "https://console.example.test",
+                    "sub": "usr_test",
+                    "aud": audience,
+                    "exp": OffsetDateTime::now_utc().unix_timestamp() + 3600,
+                    "scope": scope,
+                    "principal_id": "prn_test"
+                }),
+            )
+        };
+        let session = mcp_auth_headers(&token(
+            "https://api.example.test/api/session",
+            "sessions:write",
+        ));
+        let tools = mcp_auth_headers(&token("https://api.example.test/mcp", "mcp:tools"));
+        let user = authenticate_session_oauth(&session).unwrap().unwrap();
+        assert_eq!(user.principal_id, "prn_test");
+        assert_eq!(user.user_id, "usr_test");
+        assert_eq!(user.scopes, ["sessions:write"]);
+        assert!(authenticate_mcp_bearer(&session).unwrap().is_none());
+        assert!(authenticate_session_oauth(&tools).unwrap().is_none());
+    }
+
+    // The opt-in fixture uses a disposable PostgreSQL database, real session
+    // persistence, and an inert sandbox backend. No deployment credentials.
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn user_session_routes_bind_and_enforce_the_persisted_owner() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use centaur_console_db::oid;
+        use centaur_sandbox_core::SandboxSpec;
+        use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
+        use sqlx::postgres::PgPoolOptions;
+        use tower::ServiceExt;
+
+        let Ok(database) = std::env::var("CENTAUR_USER_SESSION_TEST_DATABASE_URL") else {
+            eprintln!("skipping PostgreSQL-backed user session test");
+            return;
+        };
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
+            ("CENTAUR_MCP_PUBLIC_URL", "https://api.example.test/mcp"),
+            ("CENTAUR_CONSOLE_PUBLIC_URL", "https://console.example.test"),
+        ]);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database)
+            .await
+            .unwrap();
+        let store = PgSessionStore::new(pool.clone());
+        store
+            .run_migrations(TextSearchBackend::Postgres)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE users (id bigint, status text);
+             CREATE TEMP TABLE principals (id bigint, console_user_id bigint, kind text);
+             INSERT INTO users VALUES (1, 'active'), (2, 'active');
+             INSERT INTO principals VALUES (1, 1, 'console_user'), (2, 2, 'console_user');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let runtime = crate::SessionRuntime::new(
+            store.clone(),
+            crate::SandboxRuntime::backend(
+                Arc::new(crate::tests::TestBackend::default()),
+                SandboxSpec::new("test"),
+            ),
+            crate::tests::TestSessionPrincipalRegistrar,
+        );
+        let state =
+            crate::AppState::ready(runtime, None, crate::ApiAuthConfig::testing("test-secret"))
+                .with_console_db(pool.clone());
+        let app = crate::build_router_with_app_state(state);
+        let user_token = |id, scope: &str| {
+            test_jwt(
+                "test-secret",
+                json!({
+                    "iss": "https://console.example.test",
+                    "sub": oid("usr", id),
+                    "aud": "https://api.example.test/api/session",
+                    "exp": OffsetDateTime::now_utc().unix_timestamp() + 3600,
+                    "scope": scope,
+                    "principal_id": oid("prn", id),
+                }),
+            )
+        };
+        let owner = user_token(1, "sessions:read sessions:write");
+        let other = user_token(2, "sessions:read sessions:write");
+        let reader = user_token(1, "sessions:read");
+        let key = format!("t3:{}:{}", oid("prn", 1), uuid::Uuid::new_v4());
+        let path = format!("/api/session/{}", urlencoding::encode(&key));
+        let call = |method: &str, uri: &str, token: &str, body: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+        };
+        let create = r#"{"harness_type":"nanocodex"}"#;
+        assert_eq!(
+            call("POST", &path, &other, create).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("POST", &path, &reader, create).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let created = call("POST", &path, &owner, create).await.unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["iron_control_principal"], oid("prn", 1));
+        assert_eq!(
+            call("GET", &path, &reader, "").await.unwrap().status(),
+            StatusCode::OK
+        );
+        for (method, suffix) in [
+            ("GET", ""),
+            ("GET", "/events"),
+            ("POST", "/messages"),
+            ("POST", "/execute"),
+            ("POST", "/interrupt"),
+            ("DELETE", "/sandbox"),
+        ] {
+            assert_eq!(
+                call(method, &(path.clone() + suffix), &other, "{}")
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        // Check the persisted owner separately from the namespace prefix.
+        sqlx::query("UPDATE sessions SET iron_control_principal = $1 WHERE thread_key = $2")
+            .bind(oid("prn", 2))
+            .bind(&key)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            call("GET", &path, &owner, "").await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let restart = r#"{"harness_type":"codex","on_harness_conflict":"restart"}"#;
+        assert_eq!(
+            call("POST", &path, &owner, restart).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("UPDATE users SET status = 'disabled' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            call("GET", &path, &owner, "").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[test]
@@ -2221,6 +2456,7 @@ def search(query, limit=20):
     fn mcp_codemode_tools_validate_arguments_before_resolving_the_endpoint() {
         let state = AppState::unready(crate::auth::ApiAuthConfig::testing("test-secret"));
         let principal = McpPrincipal {
+            user_id: None,
             token_id: "test-token".to_owned(),
             principal_id: "prn_test".to_owned(),
             console_user_email: None,

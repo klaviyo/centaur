@@ -52,7 +52,10 @@ use crate::{
     },
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability, LINEARBOT_IDENTITY},
-    mcp::{mcp_get, mcp_post, mcp_protected_resource_metadata},
+    mcp::{
+        SessionOAuth, authenticate_session_oauth, mcp_get, mcp_post,
+        mcp_protected_resource_metadata, session_oauth_resource_metadata,
+    },
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
     types::{
@@ -315,6 +318,10 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/mcp", post(mcp_post).get(mcp_get))
         .route(
+            "/.well-known/oauth-protected-resource/api/session",
+            get(session_oauth_resource_metadata),
+        )
+        .route(
             "/.well-known/oauth-protected-resource",
             get(mcp_protected_resource_metadata),
         )
@@ -441,6 +448,32 @@ async fn authorize_api_request(
     let mut caller = match state.auth.authenticate(request.headers()) {
         Ok(caller) => caller,
         Err(error) => {
+            if let Some(scope) = user_session_scope(&method, &route) {
+                match authenticate_session_oauth(request.headers()) {
+                    Ok(Some(user)) => {
+                        let thread_key = session_thread_key_from_request(&request);
+                        let creates =
+                            method == Method::POST && route == "/api/session/{thread_key}";
+                        return match admit_user_session(&state, thread_key, creates, scope, &user)
+                            .await
+                        {
+                            Ok(()) => {
+                                request.extensions_mut().insert(
+                                    AuthenticatedCaller::for_user_session(
+                                        user.user_id.clone(),
+                                        user.principal_id.clone(),
+                                    ),
+                                );
+                                request.extensions_mut().insert(user);
+                                next.run(request).await
+                            }
+                            Err(error) => error.into_response(),
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(error) => return error.into_response(),
+                }
+            }
             record_api_authentication("unknown", "unauthorized");
             return error.into_response();
         }
@@ -545,6 +578,80 @@ async fn authorize_api_request(
         request.extensions_mut().insert(client);
     }
     next.run(request).await
+}
+
+/// Only the session operations the desktop bridge needs accept signed-in users.
+fn user_session_scope(method: &Method, route: &str) -> Option<&'static str> {
+    match (method, route) {
+        (&Method::GET, "/api/session/{thread_key}" | "/api/session/{thread_key}/events") => {
+            Some("sessions:read")
+        }
+        (
+            &Method::POST,
+            "/api/session/{thread_key}"
+            | "/api/session/{thread_key}/messages"
+            | "/api/session/{thread_key}/execute"
+            | "/api/session/{thread_key}/interrupt",
+        )
+        | (&Method::DELETE, "/api/session/{thread_key}/sandbox") => Some("sessions:write"),
+        _ => None,
+    }
+}
+
+fn user_owns_thread_key(principal: &str, key: &str) -> bool {
+    key.strip_prefix("t3:")
+        .and_then(|key| key.split_once(':'))
+        .is_some_and(|(owner, thread)| owner == principal && !thread.is_empty())
+}
+
+async fn user_session_active(pool: &PgPool, user: &SessionOAuth) -> Result<bool, ApiError> {
+    use centaur_console_db::decode_oid;
+    let (Some(user_id), Some(principal_id)) = (
+        decode_oid("usr", &user.user_id),
+        decode_oid("prn", &user.principal_id),
+    ) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM principals p JOIN users u ON u.id = p.console_user_id \
+         WHERE p.id = $1 AND u.id = $2 AND p.kind = 'console_user' AND u.status = 'active')",
+    )
+    .bind(principal_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn admit_user_session(
+    state: &AppState,
+    thread_key: Option<ThreadKey>,
+    creates: bool,
+    scope: &str,
+    user: &SessionOAuth,
+) -> Result<(), ApiError> {
+    let denied = || ApiError::Forbidden("caller is not authorized for this session".to_owned());
+    let thread_key = thread_key.ok_or_else(denied)?;
+    if !user.scopes.iter().any(|granted| granted == scope)
+        || !user_owns_thread_key(&user.principal_id, thread_key.as_str())
+    {
+        return Err(denied());
+    }
+    if !user_session_active(&state.console_db()?, user).await? {
+        return Err(ApiError::Unauthorized(
+            "Console account is no longer active".to_owned(),
+        ));
+    }
+    match state.runtime()?.session(&thread_key).await {
+        Ok(session)
+            if session.iron_control_principal.as_deref() == Some(user.principal_id.as_str()) =>
+        {
+            Ok(())
+        }
+        Ok(session) if creates && session.iron_control_principal.is_none() => Ok(()),
+        Ok(_) => Err(denied()),
+        Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) if creates => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// API clients reach only session routes, and only for thread keys in their
@@ -661,6 +768,7 @@ fn session_thread_key_from_path(path: &str) -> Option<ThreadKey> {
 async fn create_or_get_session(
     State(state): State<AppState>,
     api_client: Option<Extension<ApiClientContext>>,
+    user: Option<Extension<SessionOAuth>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
@@ -671,8 +779,27 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
-    let outcome = match api_client {
-        Some(Extension(client)) => {
+    let outcome = match (api_client, user) {
+        (_, Some(Extension(user))) => {
+            if request.principal.is_some() {
+                return Err(ApiError::BadRequest(
+                    "session principal comes from sign-in".to_owned(),
+                ));
+            }
+            runtime
+                .create_or_get_session_with_principal(
+                    &thread_key,
+                    &harness_type,
+                    request.persona_id.as_deref(),
+                    None,
+                    // A concurrent create may bind this key before it is admitted.
+                    // Only the persisted owner may mutate an existing session.
+                    HarnessConflictPolicy::Reject,
+                    Some(&user.principal_id),
+                )
+                .await?
+        }
+        (Some(Extension(client)), None) => {
             let bound = match runtime.session(&thread_key).await {
                 Ok(session) => session.iron_control_principal,
                 Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
@@ -692,12 +819,12 @@ async fn create_or_get_session(
                 )
                 .await?
         }
-        None if request.principal.is_some() => {
+        (None, None) if request.principal.is_some() => {
             return Err(ApiError::BadRequest(
                 "principal is accepted only from API clients".to_owned(),
             ));
         }
-        None => {
+        (None, None) => {
             runtime
                 .create_or_get_admitted_session(
                     &thread_key,
@@ -835,6 +962,7 @@ async fn execute_session(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
+    user: Option<Extension<SessionOAuth>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<ExecuteSessionRequest>,
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
@@ -845,6 +973,7 @@ async fn execute_session(
             admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
             Some(api_client_metadata(client.client_id(), request.metadata))
         }
+        None if user.is_some() => None,
         None => sanitize_execute_metadata(caller.class(), caller.identity(), request.metadata),
     };
     let execution = runtime
@@ -998,6 +1127,7 @@ async fn release_session_sandbox(
 async fn stream_events(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
+    user: Option<Extension<SessionOAuth>>,
     Path(raw_thread_key): Path<String>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
@@ -1035,6 +1165,23 @@ async fn stream_events(
     let stream = if caller.class() == CallerClass::ApiClient {
         let ended = api_client_read_access_ended(state.console_db()?, caller.clone());
         end_events_when(stream, ended).boxed()
+    } else if let Some(Extension(user)) = user {
+        let pool = state.console_db()?;
+        stream
+            .take_until(async move {
+                loop {
+                    let remaining = user.expires_at - OffsetDateTime::now_utc();
+                    if remaining <= TimeDuration::ZERO {
+                        break;
+                    }
+                    tokio::time::sleep(remaining.min(TimeDuration::seconds(15)).unsigned_abs())
+                        .await;
+                    if !matches!(user_session_active(&pool, &user).await, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .boxed()
     } else {
         stream.boxed()
     };
@@ -1075,7 +1222,7 @@ mod session_authorization_tests {
 
     use super::{
         CallerClass, LINEARBOT_IDENTITY, caller_may_start_workflow, principal_subject_owns_session,
-        sanitize_execute_metadata,
+        sanitize_execute_metadata, user_owns_thread_key, user_session_scope,
     };
     use serde_json::json;
 
@@ -1101,6 +1248,41 @@ mod session_authorization_tests {
             CallerClass::Console
         ));
         assert!(caller_may_start_workflow(None, CallerClass::Principal));
+    }
+
+    #[test]
+    fn user_tokens_are_scoped_to_their_own_t3_threads_and_session_operations() {
+        use axum::http::Method;
+        assert!(user_owns_thread_key("prn_owner", "t3:prn_owner:thread1"));
+        assert!(!user_owns_thread_key("prn_owner", "t3:prn_other:thread1"));
+        assert!(!user_owns_thread_key(
+            "prn_owner",
+            "t3:prn_owner_else:thread1"
+        ));
+        assert!(!user_owns_thread_key(
+            "prn_owner",
+            "api:prn_owner:t3:thread1"
+        ));
+        assert!(!user_owns_thread_key(
+            "prn_owner",
+            "slack:prn_owner:thread1"
+        ));
+        assert_eq!(
+            user_session_scope(&Method::GET, "/api/session/{thread_key}/events"),
+            Some("sessions:read")
+        );
+        assert_eq!(
+            user_session_scope(&Method::POST, "/api/session/{thread_key}/execute"),
+            Some("sessions:write")
+        );
+        assert_eq!(
+            user_session_scope(&Method::POST, "/api/session/{thread_key}/pause"),
+            None
+        );
+        assert_eq!(
+            user_session_scope(&Method::POST, "/api/workflows/runs"),
+            None
+        );
     }
 
     #[test]

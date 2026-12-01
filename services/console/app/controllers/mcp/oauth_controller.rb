@@ -32,7 +32,7 @@ module Mcp
         grant_types_supported: McpOauthClient::DEFAULT_GRANT_TYPES,
         code_challenge_methods_supported: [ "S256" ],
         token_endpoint_auth_methods_supported: [ "none" ],
-        scopes_supported: McpOauthClient::DEFAULT_SCOPES,
+        scopes_supported: McpOauthClient::SUPPORTED_SCOPES,
         resource_parameter_supported: true
       }
     end
@@ -147,8 +147,8 @@ module Mcp
         return authorization_request_error(client, :invalid_request, "code_challenge is required.")
       end
 
-      scopes = normalize_scope_param(params[:scope], McpOauthClient::DEFAULT_SCOPES)
-      unsupported = scopes - McpOauthClient::DEFAULT_SCOPES
+      scopes = normalize_scope_param(params[:scope], client.scopes)
+      unsupported = scopes - client.scopes
       if unsupported.any?
         return authorization_request_error(
           client,
@@ -157,7 +157,7 @@ module Mcp
         )
       end
 
-      resource = resolve_requested_resource
+      resource = resolve_requested_resource(scopes)
       return authorization_request_error(client, :invalid_target, "resource is required.") if resource.blank?
 
       { client: client, scopes: scopes, resource: resource }
@@ -423,13 +423,22 @@ module Mcp
       McpOauthClient.find_by_oid(client_id)
     end
 
-    def resolve_requested_resource
+    def resolve_requested_resource(scopes)
       # Fail closed: without a configured canonical resource URL we would
       # otherwise mint tokens bound to any caller-supplied audience.
       configured = normalize_mcp_resource_url(configured_mcp_resource_url)
       return nil if configured.blank?
       requested = params[:resource].presence
+      if (scopes & McpOauthClient::SESSION_SCOPES).any?
+        return nil unless (scopes - McpOauthClient::SESSION_SCOPES).empty?
+
+        sessions = configured.delete_suffix("/mcp") + "/api/session"
+        return sessions if requested == sessions
+
+        return nil
+      end
       return nil if requested.present? && normalize_mcp_resource_url(requested) != configured
+
       configured
     end
 
