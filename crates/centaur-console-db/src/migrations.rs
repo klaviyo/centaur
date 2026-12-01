@@ -71,6 +71,26 @@ pub fn rails_versions() -> BTreeSet<&'static str> {
         .collect()
 }
 
+/// Rails migrations only the Klaviyo fork ran. Fork databases record them, and
+/// their tables (`skill_readers`, `ssh_connections`) sit beside the baseline
+/// schema, so adoption accepts them instead of refusing the database.
+const FORK_RAILS_VERSIONS: &[&str] = &[
+    "20261027183903", // create_skill_readers
+    "20261029162508", // create_ssh_connections
+];
+
+/// Applied Rails versions that neither the baseline nor the fork accounts for.
+fn unknown_rails_versions<'a>(
+    applied: &'a BTreeSet<String>,
+    expected: &BTreeSet<&str>,
+) -> Vec<&'a str> {
+    applied
+        .iter()
+        .map(String::as_str)
+        .filter(|version| !expected.contains(version) && !FORK_RAILS_VERSIONS.contains(version))
+        .collect()
+}
+
 /// Record the baseline as applied when the retired Rails Console already built
 /// this schema.
 async fn adopt_rails_schema(conn: &mut PgConnection) -> Result<()> {
@@ -125,11 +145,7 @@ async fn adopt_rails_schema(conn: &mut PgConnection) -> Result<()> {
             missing[0],
         )));
     }
-    let unknown: Vec<&str> = applied
-        .iter()
-        .map(String::as_str)
-        .filter(|version| !expected.contains(version))
-        .collect();
+    let unknown = unknown_rails_versions(&applied, &expected);
     if !unknown.is_empty() {
         return Err(Error::Schema(format!(
             "the Console database has Rails migration(s) the api-rs baseline does not \
@@ -166,5 +182,31 @@ mod tests {
             MIGRATOR.iter().next().map(|migration| migration.version),
             Some(BASELINE_VERSION)
         );
+    }
+
+    #[test]
+    fn fork_rails_versions_are_not_unknown() {
+        let expected = rails_versions();
+        let mut applied: BTreeSet<String> = expected.iter().map(|v| (*v).to_owned()).collect();
+        applied.extend(FORK_RAILS_VERSIONS.iter().map(|v| (*v).to_owned()));
+        assert!(unknown_rails_versions(&applied, &expected).is_empty());
+
+        applied.insert("20990101000000".to_owned());
+        assert_eq!(
+            unknown_rails_versions(&applied, &expected),
+            vec!["20990101000000"]
+        );
+    }
+
+    #[test]
+    fn fork_rails_versions_are_not_in_the_baseline() {
+        // If upstream ever ships one of these versions, the fork entry is stale.
+        let expected = rails_versions();
+        for version in FORK_RAILS_VERSIONS {
+            assert!(
+                !expected.contains(version),
+                "{version} is now in the baseline"
+            );
+        }
     }
 }
