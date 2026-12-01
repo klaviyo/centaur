@@ -5,7 +5,7 @@ calls TypeScript connectors (`connectors/<name>/index.ts`) in QuickJS and
 returns one JSON value. One cell replaces a chain of single-tool MCP turns.
 
 Status: experimental. `serve` is the HTTP API api-rs talks to when
-`CENTAUR_MCP_V2_ENABLED=true`; the CLI is for local work and tests.
+serving `/mcp` (on unless `CENTAUR_MCP_ENABLED=false`); the CLI is for local work and tests.
 
 ## Try it
 
@@ -65,11 +65,43 @@ read a real key from the environment (`CRUNCHBASE_API_KEY`, `SLACK_BOT_TOKEN`).
 `--files-dir` (`$CENTAUR_CODEMODE_FILES_DIR`) turns on the files capability
 (below); without it connectors have no file access.
 
+## Executor
+
+`serve-executor` runs Code Mode for agent turns outside a sandbox (the
+brain's `nanocode` turns). It is one shared pool for every
+principal:
+
+```bash
+centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron-proxy-tenancy:8080
+```
+
+- Every request (`POST /v1/exec {code, cell_id, hand?}`, `/v1/search`, `/v1/load`)
+  needs `Authorization: Bearer <turn token>`, an Ed25519 JWT api-rs mints per
+  turn, verified with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`. Nothing runs
+  without one. The token's tool filter decides what a cell, search and load
+  see; its thread and the principal's Console permissions are the calling
+  context.
+- The executor holds no credentials. Every connector request goes through the
+  tenancy iron-proxy (`--egress-proxy`, `CENTAUR_CODEMODE_EGRESS_PROXY`) with
+  the turn token as the tunnel's `Proxy-Authorization`, over clients built
+  per token; iron-proxy applies that principal's credentials. `--ca-file`
+  trusts iron-proxy's MITM CA.
+- Each `/v1/exec` cell receives its own ephemeral temporary directory as
+  `ctx.files` (deleted when the cell completes), so `@requires files`
+  connectors can chain within one cell without persisting or sharing files
+  across cells or principals.
+- When `ExecRequest.hand` (`{url, token}`) is present, the cell gets a built-in
+  `tools.hand.<name>(args)` namespace implemented in the Rust host. Each call
+  POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`
+  (bypassing the egress iron-proxy, because each hand pod has its own sidecar)
+  and returns the hand's `{success, output}`. Without `hand`, `tools.hand` does
+  not exist.
+
 ## Packaging
 
 A dedicated slim image, built from `services/codemode/Dockerfile`, runs Code
 Mode sandboxes and is configured by `codemode.image` /
-`CENTAUR_CODEMODE_IMAGE` (required when `CENTAUR_MCP_V2_ENABLED=true`). It
+`CENTAUR_CODEMODE_IMAGE` (default `centaur-codemode:latest`). It
 contains only the `centaur-codemode` binary at
 `/usr/local/bin/centaur-codemode` and the repository connectors at
 `/opt/centaur/connectors`, with `CENTAUR_CODEMODE_CONNECTORS` defaulting to
@@ -85,11 +117,12 @@ A cell is the body of an async function; its return value is the result.
 | Global | Meaning |
 |---|---|
 | `tools.<connector>.<fn>(args)` | Call a connector function; the runtime passes `ctx`. |
+| `tools.hand.<name>(args)` | When a leased hand is attached to the cell, call a tool on that hand (`exec_command`, `write_stdin`, `apply_patch`, etc.) and receive `{success, output}`. Absent when no hand is attached. |
 | `context` | The calling context (sandbox context file, or Console permissions in Code Mode), as connectors see it in `ctx.context`; `null` when there is none. |
 | `console.log`, `setTimeout`, `sleep`, `TextEncoder`/`TextDecoder`, `atob`/`btoa` | As usual; logs are returned. |
 
 Cells get no `fetch` and no module loader: the network is reachable only
-through connectors.
+through connectors (and, when attached, `tools.hand.*`).
 
 ## Security invariants
 
@@ -101,19 +134,26 @@ through connectors.
    QuickJS runtime; arguments and results cross as JSON text. Cell realms
    have no module loader; connector realms can import only shared `_lib`
    modules.
-4. A connector's `fetch` is bound to its call, so each upstream request is
-   recorded against the call that made it, at the point of I/O (method, URL
-   without query string, status, duration). File operations are recorded the
+4. A connector's `fetch` and `websocket` are bound to its call, so each
+   upstream request and socket is recorded against the call that made it, at
+   the point of I/O (method, URL without query string, status, duration), and
+   every socket closes when its call ends. File operations are recorded the
    same way (operation, path, bytes).
 5. `invoke` checks every tool against the principal's allowlist; refusals are
    recorded.
 6. Time, memory, call count and call concurrency are bounded per cell,
-   including work done inside connectors.
+   including work done inside connectors and hand calls.
+7. Hand targets (`ExecRequest.hand`) are accepted only on the authenticated
+   executor route, never on unauthenticated sandbox `/exec`. The hand token
+   lives only for that cell, is never logged or exposed to JS, and tool names
+   are validated as safe path segments in Rust before posting. Dropping or
+   timing out a cell drops in-flight hand requests so the hand cancels them.
 
 Deployment invariant: the runner's environment holds no real credentials, only
 configuration (API base URLs, database proxy endpoints) and placeholders that
 iron-proxy swaps on the wire. Connectors read it as `ctx.env`; cells cannot.
-Egress is limited to the principal's iron-proxy.
+Egress is limited to the principal's iron-proxy (and, in `serve-executor` when
+hands are enabled, leased hand pods on `:7070`).
 
 ## Connectors
 
@@ -138,6 +178,22 @@ Besides `fetch`, `env`, `context` and `sleep`, `ctx` offers `base64`
 or zlib, output capped like a response body). `fetch` already decodes
 `Content-Encoding: gzip` and `deflate` responses.
 
+### WebSockets
+
+`ctx.websocket(url, { timeout_ms? })` opens a `ws://` or `wss://` socket for
+text messages with an HTTP/1.1 upgrade through the same proxy and trust roots
+as `fetch`, so iron-proxy sees the handshake. It returns `{ send, recv, close }`:
+`recv(timeout_ms?)` returns the next message, `null` when none arrives in time
+(default: the call's remaining time), and throws once the socket has closed.
+
+A socket belongs to its call: the host closes whatever the call left open when
+the call ends, so state that must outlive a call (a remote browser's tabs, for
+example) has to live upstream. A call may make 4 connection attempts; a
+message is at most 10 MiB either way. Each attempt is a `requests` entry with
+`method: "WS"` and status 101 on success. `_lib/cdp.ts` speaks the Chrome
+DevTools Protocol over it; `connectors/browser_use` uses that to drive Browser
+Use cloud browsers.
+
 ### Files
 
 With `--files-dir`, connectors get `ctx.files`, rooted at that directory: in a
@@ -160,6 +216,16 @@ Cells never get file access; they pass paths between tools.
 Connector functions that produce or consume files take paths and require the
 capability (`requireFiles`, `downloadTo`, `saveBytes` and `multipart` in
 `_lib/files.ts`). They do not return or accept file contents as base64.
+
+A function that always needs files carries `@requires files` in its JSDoc.
+When `serve` runs without `--files-dir` (as in a Code Mode sandbox behind MCP),
+its catalog leaves such functions out of search, `load`, the brief and
+`invoke`, and drops a connector left with none. The CLI commands always show
+the whole catalog; without `--files-dir` a tagged function fails when called. Functions that touch files only for some arguments
+(an optional `path`, optional attachments) stay untagged. Loading warns about an
+export whose body always calls `requireFiles`, `downloadTo` or `saveBytes` but
+lacks the tag. Helpers reached through a local function are not seen, so the
+tag stays the source of truth.
 
 Exported functions take `(args, ctx: Ctx)`, need explicit parameter and return
 types (TypeScript `isolatedDeclarations`), and a JSDoc comment, which becomes
@@ -209,6 +275,27 @@ authorizes from it.
   `connectors` summary (`tool.function:ok|err:<ms>ms[:<status>]`). Code,
   arguments, results, cell logs, bodies, headers and URLs are never logged.
 
+## Tracing
+
+A cell with a parent trace context exports OpenTelemetry spans over OTLP/HTTP
+(the standard `OTEL_EXPORTER_OTLP_*` variables; `OTEL_TRACES_EXPORTER=none`
+turns it off) as service `centaur-codemode`:
+
+- `codemode.cell`, with call counts and the cell's status;
+- a `TOOL` span per call, `codemode.tool.<connector>.<function>`;
+- a client span per upstream request or websocket, `<METHOD> <host>`, with
+  the method, the URL without its query string, and the status.
+
+`exec` parents the cell on the running turn: harness-server writes the turn's
+`traceparent`, `thread_key` and `execution_id` to `~/.centaur/turn-trace.json`
+(`CENTAUR_TURN_TRACE_FILE`) when a turn starts and removes it when the turn
+ends, so cell spans sit beside the harness's spans for that execution. Without
+the file, a `TRACEPARENT` environment variable is used. `serve` takes the
+`traceparent` header api-rs sends with the MCP tool call. With no parent,
+nothing is exported. `exec` waits up to 3 s (or `OTEL_EXPORTER_OTLP_TIMEOUT`)
+for the export before it exits. Spans never carry code, arguments, results,
+logs or query strings.
+
 ## Environment
 
 Every setting a sandbox or local run configures has a CLI flag and an
@@ -222,10 +309,12 @@ environment variable.
 | `CENTAUR_SANDBOX_CONTEXT_FILE` | `--context-file` | `~/.centaur/sandbox.json` | Sandbox context file. |
 | `CENTAUR_CONSOLE_URL` | | none | Console base URL; `serve` uses it for the calling context when there is no context file. |
 | `CENTAUR_CODEMODE_FILES_DIR` | `--files-dir` | none | Turns on the files capability, rooted here. |
+| `CENTAUR_TURN_TRACE_FILE` | | `~/.centaur/turn-trace.json` | Turn trace file `exec` parents its spans on. |
 
 ## Limits (hard-coded)
 
-Cell 120 s (busy loops are interrupted), tool call 60 s, 64 MiB heap and 1 MiB
+Cell 10 min (busy loops are interrupted), tool call 5 min (including
+`tools.hand.*`), 64 MiB heap and 1 MiB
 stack per realm (the cell and each running call), 1000 calls and 8 concurrent
 calls per cell, 10 MiB result, 10 MiB per HTTP response, 100 MiB per file
 (read, written, downloaded or sent as a request body). A request may ask for

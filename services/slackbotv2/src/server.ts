@@ -1,4 +1,6 @@
+import pg from 'pg'
 import { createSlackbotV2, type SlackbotV2Options } from './index'
+import { createBotRegistry } from './bot-registry'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
@@ -83,7 +85,7 @@ const options: SlackbotV2Options = {
   harnessDefaultModels: {
     ...(optionalEnv('CLAUDE_MODEL') ? { claudecode: optionalEnv('CLAUDE_MODEL')! } : {}),
     ...(optionalEnv('CODEX_MODEL')
-      ? { codex: optionalEnv('CODEX_MODEL')!, nanocodex: optionalEnv('CODEX_MODEL')! }
+      ? { codex: optionalEnv('CODEX_MODEL')!, nanocode: optionalEnv('CODEX_MODEL')! }
       : {}),
     ...(optionalEnv('CENTAUR_PI_MODEL') ? { pi: optionalEnv('CENTAUR_PI_MODEL')! } : {}),
     ...(optionalEnv('CENTAUR_OMP_MODEL') ? { omp: optionalEnv('CENTAUR_OMP_MODEL')! } : {})
@@ -91,7 +93,7 @@ const options: SlackbotV2Options = {
   harnessDefaultReasoning: optionalEnv('CODEX_MODEL_REASONING_EFFORT')
     ? {
         codex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!,
-        nanocodex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!
+        nanocode: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!
       }
     : {},
   idleTimeoutMs: optionalNumberEnv('SESSION_IDLE_TIMEOUT_MS'),
@@ -121,8 +123,20 @@ const options: SlackbotV2Options = {
   logger: consoleLogger
 }
 options.slackHomeTeamId = await resolveSlackHomeTeamId(options)
+if (options.postgresUrl && !options.postgresPool) {
+  const sharedPool = new pg.Pool({ connectionString: options.postgresUrl })
+  sharedPool.on('error', error => {
+    consoleLogger.warn('postgres pool error', { error: String(error) })
+  })
+  options.postgresPool = sharedPool
+}
 
 const { app, drain } = createSlackbotV2(options)
+const botRegistry = createBotRegistry({ baseOptions: options })
+botRegistry.start()
+app.post('/api/webhooks/slack/bots/:slug', c =>
+  botRegistry.handleWebhook(c.req.param('slug'), c.req.raw)
+)
 const server = Bun.serve({
   port,
   fetch: app.fetch
@@ -175,7 +189,11 @@ const shutdown = async (signal: string): Promise<void> => {
   shuttingDown = true
   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
-  const unfinished = await drain(shutdownDrainMs)
+  const [defaultUnfinished, botsUnfinished] = await Promise.all([
+    drain(shutdownDrainMs),
+    botRegistry.drain(shutdownDrainMs)
+  ])
+  const unfinished = defaultUnfinished + botsUnfinished
   // Lets requests still in progress send their responses.
   await server.stop()
   log('info', 'slackbotv2_shutdown_complete', { signal, unfinished })

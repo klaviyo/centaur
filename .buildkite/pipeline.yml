@@ -69,8 +69,3 @@ steps:
         timeout_in_minutes: 120
         command: |
           kbc docker-utils build-and-publish -f services/iron-proxy/Dockerfile -i klaviyo-centaur-iron-proxy -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
-
-      - label: "Publish console (AMD64)"
-        timeout_in_minutes: 120
-        command: |
-          kbc docker-utils build-and-publish -f services/console/Dockerfile -i klaviyo-centaur-console -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev

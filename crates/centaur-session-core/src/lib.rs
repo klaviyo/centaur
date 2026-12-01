@@ -219,7 +219,7 @@ impl ChatDestination {
                 format!(
                     "[chat surface: Discord · channel {channel_id}{thread} (guild {guild_id}). \
                      Centaur delivers your reply to this thread automatically — do not repost it with the discord tool. \
-                     Send files here with `discord upload`.]"
+                     Send files here with the `discord.upload_file` connector.]"
                 )
             }
             Self::Linear {
@@ -341,6 +341,10 @@ impl ThreadKey {
         let (channel_id, thread_ts) = match parts.as_slice() {
             ["slack", channel_id, thread_ts] => (*channel_id, *thread_ts),
             ["slack", _team_id, channel_id, thread_ts] => (*channel_id, *thread_ts),
+            ["slack", "bot", _bot_slug, channel_id, thread_ts] => (*channel_id, *thread_ts),
+            ["slack", "bot", _bot_slug, _team_id, channel_id, thread_ts] => {
+                (*channel_id, *thread_ts)
+            }
             [channel_id, thread_ts] if is_slack_conversation_id(channel_id) => {
                 (*channel_id, *thread_ts)
             }
@@ -353,6 +357,14 @@ impl ThreadKey {
             channel_id: channel_id.to_owned(),
             thread_ts: thread_ts.to_owned(),
         })
+    }
+
+    /// The named Slack bot slug when this thread key uses the `slack:bot:<slug>:...`
+    /// namespace.
+    pub fn slack_bot_slug(&self) -> Option<&str> {
+        let rest = self.as_str().strip_prefix("slack:bot:")?;
+        let slug = rest.split(':').next()?.trim();
+        (!slug.is_empty()).then_some(slug)
     }
 }
 
@@ -370,7 +382,8 @@ pub enum HarnessType {
     Codex,
     Amp,
     ClaudeCode,
-    Nanocodex,
+    /// Runs in the long-lived `centaur-brain` service instead of a sandbox.
+    Nanocode,
     Hermes,
     Pi,
     Omp,
@@ -820,7 +833,7 @@ mod tests {
             .context_line();
         assert!(discord.contains("Discord"));
         assert!(discord.contains("222"));
-        assert!(discord.contains("discord upload"));
+        assert!(discord.contains("discord.upload_file"));
 
         let linear = ThreadKey::parse("linear:ISSUE:c:CMT")
             .unwrap()
@@ -879,8 +892,8 @@ mod tests {
         assert_eq!(HarnessType::from_str("codex").unwrap(), HarnessType::Codex);
         assert_eq!(HarnessType::from_str("amp").unwrap(), HarnessType::Amp);
         assert_eq!(
-            HarnessType::from_str("nanocodex").unwrap(),
-            HarnessType::Nanocodex
+            HarnessType::from_str("nanocode").unwrap(),
+            HarnessType::Nanocode
         );
         assert_eq!(
             HarnessType::from_str("claudecode").unwrap(),
@@ -899,10 +912,21 @@ mod tests {
             serde_json::from_value::<HarnessType>(serde_json::json!("codex")).unwrap(),
             HarnessType::Codex
         );
+        assert_eq!(
+            serde_json::to_value(HarnessType::Nanocode).unwrap(),
+            serde_json::json!("nanocode")
+        );
+        assert_eq!(HarnessType::Nanocode.to_string(), "nanocode");
+        assert_eq!(HarnessType::Nanocode.as_ref(), "nanocode");
+        assert_eq!(
+            serde_json::from_value::<HarnessType>(serde_json::json!("nanocode")).unwrap(),
+            HarnessType::Nanocode
+        );
     }
 
     #[test]
     fn harness_type_rejects_unsupported_values() {
         assert!(HarnessType::from_str("claude-code").is_err());
+        assert!(HarnessType::from_str("nanocodex").is_err());
     }
 }

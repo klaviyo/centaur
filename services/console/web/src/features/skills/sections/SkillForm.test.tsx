@@ -13,7 +13,7 @@ vi.mock("../api", async (importOriginal) => ({
 const reader = { id: "usr_reader", name: "Reader", email: "reader@example.test" };
 const skill: Skill = {
   id: "skl_private", name: "private-guide", description: "Private guidance", instructions: "# Guide",
-  content_html: "<h1>Guide</h1>", visibility: "private", author: "Owner", owner: reader,
+  visibility: "private", listed_in_prompt: false, author: "Owner", owner: reader,
   updated_at: null, created_at: null, checksum: "checksum", lock_version: 3,
   editors: [], readers: [reader],
   viewer: { owner: true, can_edit: true, can_manage: true, can_unshare: false },
