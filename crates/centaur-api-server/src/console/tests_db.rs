@@ -2112,3 +2112,546 @@ async fn console_session_db_responses_have_exactly_one_data_envelope() {
     );
     assert!(permissions["data"].get("data").is_none(), "{permissions}");
 }
+
+/// The full router with sandbox tokens signed by [`JWT_SECRET`] accepted.
+fn sandbox_app(fixture: &Fixture) -> Router {
+    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+        .with_console_db(fixture.pool.clone())
+        .with_console_write_db(fixture.pool.clone())
+        .with_console_session(
+            ConsoleSessionConfig::from_settings(
+                Some(SESSION_SECRET),
+                Some("https://console.example.test"),
+            )
+            .unwrap()
+            .unwrap()
+            .with_sandbox_jwt(
+                SandboxJwtConfig::new(
+                    JWT_SECRET,
+                    crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                    crate::auth::SANDBOX_TOKEN_ISSUER,
+                )
+                .unwrap(),
+            ),
+        );
+    build_router_with_app_state(state)
+}
+
+/// A sandbox token for `principal` through `proxy`, holding `capabilities`.
+fn peer_spawn_token(proxy: &str, sandbox: &str, principal: &str, capabilities: &[&str]) -> String {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut claims = sandbox_claims(proxy, sandbox, principal, now);
+    claims["capabilities"] = json!(capabilities);
+    claims["console_delegate"] = json!(false);
+    sandbox_token(JWT_SECRET, &claims)
+}
+
+async fn spawn_peer_request(app: &Router, token: &str, body: Value) -> Response {
+    send(
+        app,
+        request(
+            Method::POST,
+            "/api/v1/sandbox/peers",
+            &[
+                ("authorization", &format!("Bearer {token}")),
+                ("content-type", "application/json"),
+            ],
+            Body::from(body.to_string()),
+        ),
+    )
+    .await
+}
+
+/// A proxy with its own sandbox name; `Fixture::proxy` reuses one name per
+/// fixture, which would bind several sessions to the same sandbox.
+async fn named_proxy(fixture: &Fixture, principal_id: i64, label: &str) -> (i64, String) {
+    let name = fixture.name(&format!("sandbox-{label}"));
+    let id = sqlx::query_scalar(
+        "INSERT INTO proxies \
+            (name, bearer_token_hash, principal_id, principal_assigned_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, now(), now(), now()) RETURNING id",
+    )
+    .bind(&name)
+    .bind(hex::encode(Sha256::digest(name.as_bytes())))
+    .bind(principal_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    (id, name)
+}
+
+async fn enable_peer_spawns(fixture: &Fixture, principal: i64) {
+    sqlx::query("UPDATE principals SET sandbox_peer_spawns_enabled = true WHERE id = $1")
+        .bind(principal)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sandbox_peer_spawn_is_refused_while_the_principal_has_it_disabled() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = sandbox_app(&fixture);
+    let (user, _) = fixture.user("peer-off", "active", false).await;
+    let principal = fixture.principal("slack_dm", None, user).await;
+    let (proxy_id, sandbox) = fixture.proxy(principal).await;
+    // A token minted while spawning was on still carries the capability; the
+    // live setting decides.
+    let token = peer_spawn_token(
+        &oid("prx", proxy_id),
+        &sandbox,
+        &oid("prn", principal),
+        &["sessions.spawn_peer", "sandbox.permissions"],
+    );
+    let response =
+        spawn_peer_request(&app, &token, json!({"idempotency_key": "k", "brief": "b"})).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = json_body(response).await;
+    assert_eq!(
+        body["error"]["details"]["reason"], "spawn_peers_disabled",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_peer_spawn_requires_the_capability() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = sandbox_app(&fixture);
+    let (user, _) = fixture.user("peer-nocap", "active", false).await;
+    let principal = fixture.principal("slack_dm", None, user).await;
+    enable_peer_spawns(&fixture, principal).await;
+    let (proxy_id, sandbox) = fixture.proxy(principal).await;
+    let token = peer_spawn_token(
+        &oid("prx", proxy_id),
+        &sandbox,
+        &oid("prn", principal),
+        &["sandbox.permissions"],
+    );
+    let response =
+        spawn_peer_request(&app, &token, json!({"idempotency_key": "k", "brief": "b"})).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn sandbox_peer_spawn_takes_no_principal_or_parent_from_the_body() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = sandbox_app(&fixture);
+    let (user, _) = fixture.user("peer-body", "active", false).await;
+    let principal = fixture.principal("slack_dm", None, user).await;
+    enable_peer_spawns(&fixture, principal).await;
+    let (proxy_id, sandbox) = fixture.proxy(principal).await;
+    let token = peer_spawn_token(
+        &oid("prx", proxy_id),
+        &sandbox,
+        &oid("prn", principal),
+        &["sessions.spawn_peer"],
+    );
+    for smuggled in [
+        json!({"idempotency_key": "k", "brief": "b", "principal": "prn_someone_else"}),
+        json!({"idempotency_key": "k", "brief": "b", "parent_thread_key": "slack:C1:1.2"}),
+    ] {
+        let response = spawn_peer_request(&app, &token, smuggled.clone()).await;
+        assert!(
+            response.status().is_client_error() && response.status() != StatusCode::FORBIDDEN,
+            "{smuggled} -> {}",
+            response.status()
+        );
+    }
+}
+
+#[tokio::test]
+async fn sandbox_peer_spawn_refuses_a_code_mode_token_without_a_sandbox() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = sandbox_app(&fixture);
+    let (user, _) = fixture.user("peer-codemode", "active", false).await;
+    let principal = fixture.principal("slack_dm", None, user).await;
+    enable_peer_spawns(&fixture, principal).await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut claims = sandbox_claims("", "", &oid("prn", principal), now);
+    claims["binding"] = json!("codemode");
+    claims["exp"] = json!(now + 600);
+    claims["capabilities"] = json!(["sessions.spawn_peer"]);
+    claims["console_delegate"] = json!(false);
+    let token = sandbox_token(JWT_SECRET, &claims);
+    let response =
+        spawn_peer_request(&app, &token, json!({"idempotency_key": "k", "brief": "b"})).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = json_body(response).await;
+    assert_eq!(
+        body["error"]["details"]["reason"], "no_parent_session",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn principal_peer_spawn_settings_persist_and_are_validated() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = sandbox_app(&fixture);
+    let (user, _) = fixture.user("peer-settings", "active", false).await;
+    let principal = fixture.principal("slack_dm", None, user).await;
+    let token = fixture.name("peer-settings-key");
+    fixture.api_key(fixture.admin, &token, false).await;
+    let auth = format!("Bearer {token}");
+    let path = format!("/api/v1/principals/{}", oid("prn", principal));
+
+    let shown = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &path,
+                &[("authorization", &auth)],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        shown["data"]["sandbox_peer_spawns_enabled"], false,
+        "{shown}"
+    );
+    assert_eq!(
+        shown["data"]["sandbox_peer_spawns_max_active"], 4,
+        "{shown}"
+    );
+    assert_eq!(
+        shown["data"]["sandbox_peer_spawns_max_per_parent"], 10,
+        "{shown}"
+    );
+
+    let put = |body: Value| {
+        request(
+            Method::PUT,
+            &path,
+            &[
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+            ],
+            Body::from(json!({ "data": body }).to_string()),
+        )
+    };
+    let response = send(
+        &app,
+        put(json!({
+            "sandbox_peer_spawns_enabled": true,
+            "sandbox_peer_spawns_max_active": 6,
+            "sandbox_peer_spawns_max_per_parent": 25,
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored: (bool, i32, i32, i64) = sqlx::query_as(
+        "SELECT sandbox_peer_spawns_enabled, sandbox_peer_spawns_max_active, \
+                sandbox_peer_spawns_max_per_parent, sync_config_cache_version \
+         FROM principals WHERE id = $1",
+    )
+    .bind(principal)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!((stored.0, stored.1, stored.2), (true, 6, 25));
+    assert!(stored.3 > 0, "enabling spawns must re-sync the proxy token");
+
+    for (attribute, value) in [
+        ("sandbox_peer_spawns_max_active", 0),
+        ("sandbox_peer_spawns_max_active", 101),
+        ("sandbox_peer_spawns_max_per_parent", 1001),
+    ] {
+        let response = send(&app, put(json!({ attribute: value }))).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{attribute}={value}"
+        );
+        let body = json_body(response).await;
+        assert!(body["error"]["details"].get(attribute).is_some(), "{body}");
+    }
+}
+
+/// The route end to end against a real session runtime: the parent and the
+/// principal come from the sandbox, replays reuse the peer, and the denials
+/// name their reason. Needs `SESSION_SQLX_TEST_DATABASE_URL` for the session
+/// tables as well as the Console database.
+#[tokio::test]
+async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use centaur_iron_control::{IronControlError, Principal};
+    use centaur_sandbox_core::{
+        ObservedSandbox, SandboxBackend, SandboxError, SandboxHandle, SandboxId, SandboxIo,
+        SandboxResult, SandboxSpec, SandboxStatus,
+    };
+    use centaur_session_core::{HarnessType, ThreadKey};
+    use centaur_session_runtime::{SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime};
+    use centaur_session_sqlx::PgSessionStore;
+
+    struct IdleBackend;
+    #[async_trait]
+    impl SandboxBackend for IdleBackend {
+        fn name(&self) -> &'static str {
+            "idle"
+        }
+        async fn create(&self, _spec: SandboxSpec) -> SandboxResult<SandboxHandle> {
+            Err(SandboxError::Unsupported {
+                backend: "idle",
+                operation: "create",
+            })
+        }
+        async fn open_io(&self, _id: &SandboxId) -> SandboxResult<SandboxIo> {
+            Err(SandboxError::Unsupported {
+                backend: "idle",
+                operation: "open_io",
+            })
+        }
+        async fn status(&self, _id: &SandboxId) -> SandboxResult<SandboxStatus> {
+            Ok(SandboxStatus::Running)
+        }
+        async fn observe(&self, id: &SandboxId) -> SandboxResult<ObservedSandbox> {
+            Ok(ObservedSandbox::new(
+                id.clone(),
+                "idle",
+                SandboxStatus::Running,
+            ))
+        }
+        async fn list_observed(&self) -> SandboxResult<Vec<ObservedSandbox>> {
+            Ok(Vec::new())
+        }
+        async fn stop(&self, _id: &SandboxId) -> SandboxResult<()> {
+            Ok(())
+        }
+        async fn pause(&self, _id: &SandboxId) -> SandboxResult<()> {
+            Err(SandboxError::Unsupported {
+                backend: "idle",
+                operation: "pause",
+            })
+        }
+        async fn resume(&self, _id: &SandboxId) -> SandboxResult<()> {
+            Err(SandboxError::Unsupported {
+                backend: "idle",
+                operation: "resume",
+            })
+        }
+    }
+
+    struct AcceptingRegistrar;
+    #[async_trait]
+    impl SessionPrincipalRegistrar for AcceptingRegistrar {
+        async fn register_session(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Principal, IronControlError> {
+            Err(IronControlError::NotFound {
+                resource: "test principal",
+                ident: "derived".to_owned(),
+            })
+        }
+        async fn register_requester(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Option<Principal>, IronControlError> {
+            Ok(None)
+        }
+        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+            Ok(Principal {
+                id: principal.to_owned(),
+                foreign_id: None,
+                name: "Test".to_owned(),
+                labels: Default::default(),
+                sandbox_observability_enabled: true,
+            })
+        }
+    }
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let Ok(session_url) = env::var("SESSION_SQLX_TEST_DATABASE_URL") else {
+        eprintln!("skipping: set SESSION_SQLX_TEST_DATABASE_URL for the session tables");
+        return;
+    };
+    let store = PgSessionStore::connect(&session_url)
+        .await
+        .expect("connect session db");
+    store
+        .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+        .await
+        .expect("migrate session db");
+
+    let (user, _) = fixture.user("peer-e2e", "active", false).await;
+    let principal = fixture.principal("slack_dm", None, user).await;
+    enable_peer_spawns(&fixture, principal).await;
+    let principal_oid = oid("prn", principal);
+    let (proxy_id, sandbox) = named_proxy(&fixture, principal, "parent").await;
+
+    let bind = |thread_key: String, sandbox: String, bound_principal: String| {
+        let store = store.clone();
+        async move {
+            let key = ThreadKey::parse(thread_key).unwrap();
+            store
+                .create_or_get_session(
+                    &key,
+                    &HarnessType::ClaudeCode,
+                    None,
+                    json!({}),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            sqlx::query(
+                "update sessions set sandbox_id = $2, iron_control_principal = $3 where thread_key = $1",
+            )
+            .bind(key.as_str())
+            .bind(sandbox)
+            .bind(bound_principal)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            key
+        }
+    };
+    let parent = bind(
+        format!("slack:C1:{}", fixture.unique),
+        sandbox.clone(),
+        principal_oid.clone(),
+    )
+    .await;
+
+    let pool = store.pool().clone();
+    let state = AppState::ready_with_pool(
+        SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(Arc::new(IdleBackend), SandboxSpec::new("idle")),
+            AcceptingRegistrar,
+        ),
+        None,
+        Some(pool),
+        ApiAuthConfig::testing("test-secret"),
+    )
+    .with_console_db(fixture.pool.clone())
+    .with_console_write_db(fixture.pool.clone())
+    .with_console_session(
+        ConsoleSessionConfig::from_settings(
+            Some(SESSION_SECRET),
+            Some("https://console.example.test"),
+        )
+        .unwrap()
+        .unwrap()
+        .with_sandbox_jwt(
+            SandboxJwtConfig::new(
+                JWT_SECRET,
+                crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                crate::auth::SANDBOX_TOKEN_ISSUER,
+            )
+            .unwrap(),
+        ),
+    );
+    let app = build_router_with_app_state(state);
+    let token = |proxy: i64, sandbox: &str| {
+        peer_spawn_token(
+            &oid("prx", proxy),
+            sandbox,
+            &principal_oid,
+            &["sessions.spawn_peer"],
+        )
+    };
+    let parent_token = token(proxy_id, &sandbox);
+    let body =
+        |key: &str| json!({"idempotency_key": key, "name": "verify", "brief": "Run the tests."});
+
+    let response = spawn_peer_request(&app, &parent_token, body("one")).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let first = json_body(response).await;
+    let child = first["data"]["thread_key"].as_str().unwrap().to_owned();
+    assert!(child.starts_with("peer:"), "{first}");
+    assert_eq!(first["data"]["principal_id"], principal_oid);
+    assert_eq!(first["data"]["parent_thread_key"], parent.as_str());
+    assert_eq!(first["data"]["replayed"], false);
+
+    let response = spawn_peer_request(&app, &parent_token, body("one")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let replay = json_body(response).await;
+    assert_eq!(replay["data"]["thread_key"], child.as_str());
+    assert_eq!(
+        replay["data"]["execution_id"],
+        first["data"]["execution_id"]
+    );
+    assert_eq!(replay["data"]["replayed"], true);
+
+    // The per-parent lifetime limit, which finished peers still count.
+    sqlx::query("UPDATE principals SET sandbox_peer_spawns_max_per_parent = 2 WHERE id = $1")
+        .bind(principal)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        spawn_peer_request(&app, &parent_token, body("two"))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let response = spawn_peer_request(&app, &parent_token, body("three")).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let limited = json_body(response).await;
+    assert_eq!(
+        limited["error"]["details"]["reason"], "limit_reached",
+        "{limited}"
+    );
+    assert_eq!(
+        limited["error"]["details"]["limit"], "max_peers_per_parent",
+        "{limited}"
+    );
+    assert_eq!(limited["error"]["details"]["max"], 2, "{limited}");
+
+    // The peer's own sandbox may not spawn.
+    let (peer_proxy, peer_sandbox) = named_proxy(&fixture, principal, "peer").await;
+    bind(child.clone(), peer_sandbox.clone(), principal_oid.clone()).await;
+    let response =
+        spawn_peer_request(&app, &token(peer_proxy, &peer_sandbox), body("nested")).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "peer_of_peer"
+    );
+
+    // A sandbox no session claims has no parent.
+    let (lonely_proxy, lonely_sandbox) = named_proxy(&fixture, principal, "lonely").await;
+    let response =
+        spawn_peer_request(&app, &token(lonely_proxy, &lonely_sandbox), body("lonely")).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "no_parent_session"
+    );
+
+    // A session running as someone else is not this principal's parent.
+    let (other_proxy, other_sandbox) = named_proxy(&fixture, principal, "other").await;
+    bind(
+        format!("slack:C2:{}", fixture.unique),
+        other_sandbox.clone(),
+        "prn_someoneelse".to_owned(),
+    )
+    .await;
+    let response =
+        spawn_peer_request(&app, &token(other_proxy, &other_sandbox), body("other")).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "parent_principal_mismatch"
+    );
+}

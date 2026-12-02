@@ -374,3 +374,422 @@ async fn count_active(
     .fetch_one(&mut **tx)
     .await?)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use centaur_session_core::{HarnessType, ThreadKey};
+    use futures_util::future::join_all;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+
+    async fn test_store() -> Option<PgSessionStore> {
+        let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
+            eprintln!("skipping: SESSION_RUNTIME_TEST_DATABASE_URL not set");
+            return None;
+        };
+        // Concurrent migration runs on a fresh database deadlock on the
+        // migrator's lock, so the tests in this process migrate once.
+        static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        let store = PgSessionStore::connect(&url)
+            .await
+            .expect("connect test db");
+        MIGRATED
+            .get_or_init(|| async {
+                store
+                    .run_migrations(crate::TextSearchBackend::Postgres)
+                    .await
+                    .expect("run migrations");
+            })
+            .await;
+        Some(store)
+    }
+
+    fn unique(prefix: &str) -> String {
+        format!("{prefix}{}", Uuid::new_v4().simple())
+    }
+
+    fn limits(max_active: i64, max_per_parent: i64) -> PeerSpawnLimits {
+        PeerSpawnLimits {
+            max_active_per_principal: max_active,
+            max_per_parent,
+        }
+    }
+
+    struct Spawn {
+        principal: String,
+        parent: String,
+        key: String,
+        child: String,
+        digest: String,
+    }
+
+    impl Spawn {
+        fn new(principal: &str, parent: &str, key: &str) -> Self {
+            Self {
+                principal: principal.to_owned(),
+                parent: parent.to_owned(),
+                key: key.to_owned(),
+                child: format!("peer:{}", Uuid::new_v4().simple()),
+                digest: "digest".to_owned(),
+            }
+        }
+
+        fn request(&self) -> PeerSpawnRequest<'_> {
+            PeerSpawnRequest {
+                principal: &self.principal,
+                parent_thread_key: &self.parent,
+                child_thread_key: &self.child,
+                idempotency_key: &self.key,
+                request_digest: &self.digest,
+            }
+        }
+    }
+
+    fn admitted(admission: PeerSpawnAdmission) -> PeerSpawn {
+        match admission {
+            PeerSpawnAdmission::Admitted(spawn) => spawn,
+            other => panic!("expected Admitted, got {other:?}"),
+        }
+    }
+
+    /// Creates the child session and a queued execution, then marks the spawn
+    /// started, as the runtime does once the peer's turn is enqueued.
+    async fn start(store: &PgSessionStore, spawn: &PeerSpawn) -> String {
+        let child = ThreadKey::parse(spawn.child_thread_key.clone()).unwrap();
+        store
+            .create_or_get_session(
+                &child,
+                &HarnessType::ClaudeCode,
+                None,
+                json!({}),
+                BTreeMap::new(),
+            )
+            .await
+            .expect("create child session");
+        let execution = store
+            .create_execution(&child, Some("peer-spawn"), json!({}))
+            .await
+            .expect("create execution")
+            .execution;
+        store
+            .mark_peer_spawn_started(spawn.id, &execution.execution_id)
+            .await
+            .expect("mark started");
+        execution.execution_id
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_spawn_peers() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let first = Spawn::new(&principal, &unique("slack:parent-"), "one");
+        let peer = admitted(
+            store
+                .admit_peer_spawn(&first.request(), limits(4, 10))
+                .await
+                .unwrap(),
+        );
+        start(&store, &peer).await;
+
+        let from_peer = Spawn::new(&principal, &peer.child_thread_key, "two");
+        assert_eq!(
+            store
+                .admit_peer_spawn(&from_peer.request(), limits(4, 10))
+                .await
+                .unwrap(),
+            PeerSpawnAdmission::PeerOfPeer
+        );
+        assert!(store.is_peer_session(&peer.child_thread_key).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn concurrent_spawns_admit_exactly_the_active_limit() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        // Twelve parents race for three concurrency slots.
+        let spawns: Vec<Spawn> = (0..12)
+            .map(|index| Spawn::new(&principal, &unique(&format!("slack:p{index}-")), "k"))
+            .collect();
+        let outcomes = join_all(
+            spawns
+                .iter()
+                .map(|spawn| store.admit_peer_spawn_owned(spawn.request(), limits(3, 10))),
+        )
+        .await;
+        let admitted = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Ok(PeerSpawnAdmission::Admitted(_))))
+            .count();
+        let denied = outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    Ok(PeerSpawnAdmission::Denied {
+                        limit: PeerSpawnLimit::ActivePerPrincipal,
+                        max: 3,
+                        current: 3,
+                    })
+                )
+            })
+            .count();
+        assert_eq!((admitted, denied), (3, 9), "{outcomes:?}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_spawns_from_one_parent_admit_exactly_the_parent_limit() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let parent = unique("slack:parent-");
+        let spawns: Vec<Spawn> = (0..12)
+            .map(|index| Spawn::new(&principal, &parent, &format!("key-{index}")))
+            .collect();
+        let outcomes = join_all(
+            spawns
+                .iter()
+                .map(|spawn| store.admit_peer_spawn_owned(spawn.request(), limits(100, 5))),
+        )
+        .await;
+        let admitted = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Ok(PeerSpawnAdmission::Admitted(_))))
+            .count();
+        let denied = outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    Ok(PeerSpawnAdmission::Denied {
+                        limit: PeerSpawnLimit::PerParent,
+                        max: 5,
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert_eq!((admitted, denied), (5, 7), "{outcomes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_replay_returns_the_same_peer_without_taking_a_slot() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let parent = unique("slack:parent-");
+        let first = Spawn::new(&principal, &parent, "same");
+        let peer = admitted(
+            store
+                .admit_peer_spawn(&first.request(), limits(1, 10))
+                .await
+                .unwrap(),
+        );
+        let execution_id = start(&store, &peer).await;
+
+        for _ in 0..3 {
+            match store
+                .admit_peer_spawn(&first.request(), limits(1, 10))
+                .await
+                .unwrap()
+            {
+                PeerSpawnAdmission::Replayed(replayed) => {
+                    assert_eq!(replayed.id, peer.id);
+                    assert_eq!(replayed.child_thread_key, peer.child_thread_key);
+                    assert_eq!(replayed.state, PeerSpawnState::Started);
+                    assert_eq!(
+                        replayed.execution_id.as_deref(),
+                        Some(execution_id.as_str())
+                    );
+                }
+                other => panic!("expected Replayed, got {other:?}"),
+            }
+        }
+        // The only slot is still held by the one peer, not by the replays.
+        let other = Spawn::new(&principal, &parent, "other");
+        assert_eq!(
+            store
+                .admit_peer_spawn(&other.request(), limits(1, 10))
+                .await
+                .unwrap(),
+            PeerSpawnAdmission::Denied {
+                limit: PeerSpawnLimit::ActivePerPrincipal,
+                max: 1,
+                current: 1,
+            }
+        );
+        // The same key for a different request is refused.
+        let changed = Spawn {
+            digest: "different".to_owned(),
+            child: first.child.clone(),
+            ..Spawn::new(&principal, &parent, "same")
+        };
+        assert_eq!(
+            store
+                .admit_peer_spawn(&changed.request(), limits(1, 10))
+                .await
+                .unwrap(),
+            PeerSpawnAdmission::KeyConflict
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_or_failed_peer_frees_its_slot() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let parent = unique("slack:parent-");
+        let first = admitted(
+            store
+                .admit_peer_spawn(
+                    &Spawn::new(&principal, &parent, "a").request(),
+                    limits(1, 10),
+                )
+                .await
+                .unwrap(),
+        );
+        let execution_id = start(&store, &first).await;
+        let waiting = Spawn::new(&principal, &parent, "b");
+        assert!(matches!(
+            store
+                .admit_peer_spawn(&waiting.request(), limits(1, 10))
+                .await
+                .unwrap(),
+            PeerSpawnAdmission::Denied { .. }
+        ));
+
+        store.complete_execution(&execution_id).await.unwrap();
+        let second = admitted(
+            store
+                .admit_peer_spawn(&waiting.request(), limits(1, 10))
+                .await
+                .unwrap(),
+        );
+        let second_execution = start(&store, &second).await;
+
+        // A failed execution frees the slot the same way.
+        sqlx::query("update session_executions set status = 'failed' where execution_id = $1")
+            .bind(&second_execution)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        admitted(
+            store
+                .admit_peer_spawn(
+                    &Spawn::new(&principal, &parent, "c").request(),
+                    limits(1, 10),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_releases_its_reservation_and_can_be_retried() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let parent = unique("slack:parent-");
+        let first = Spawn::new(&principal, &parent, "retry");
+        let reserved = admitted(
+            store
+                .admit_peer_spawn(&first.request(), limits(1, 1))
+                .await
+                .unwrap(),
+        );
+        store
+            .mark_peer_spawn_failed(reserved.id, "sandbox unavailable")
+            .await
+            .unwrap();
+
+        // Neither limit still counts the failed attempt: a retry with the same
+        // key takes the same row back.
+        let retried = admitted(
+            store
+                .admit_peer_spawn(&first.request(), limits(1, 1))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(retried.id, reserved.id);
+        assert_eq!(retried.child_thread_key, reserved.child_thread_key);
+        assert_eq!(retried.state, PeerSpawnState::Reserved);
+
+        // While the retry holds its reservation, the parent's one lifetime slot
+        // is taken.
+        assert!(matches!(
+            store
+                .admit_peer_spawn(
+                    &Spawn::new(&principal, &parent, "another").request(),
+                    limits(5, 1)
+                )
+                .await
+                .unwrap(),
+            PeerSpawnAdmission::Denied {
+                limit: PeerSpawnLimit::PerParent,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_reservation_stops_holding_a_slot() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let parent = unique("slack:parent-");
+        let stuck = admitted(
+            store
+                .admit_peer_spawn(
+                    &Spawn::new(&principal, &parent, "stuck").request(),
+                    limits(1, 10),
+                )
+                .await
+                .unwrap(),
+        );
+        let next = Spawn::new(&principal, &unique("slack:other-"), "next");
+        assert!(matches!(
+            store
+                .admit_peer_spawn(&next.request(), limits(1, 10))
+                .await
+                .unwrap(),
+            PeerSpawnAdmission::Denied { .. }
+        ));
+        sqlx::query(
+            "update session_peer_spawns set updated_at = now() - make_interval(secs => $2) where id = $1",
+        )
+        .bind(stuck.id)
+        .bind((PEER_SPAWN_RESERVATION_TTL_SECONDS + 60) as f64)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        admitted(
+            store
+                .admit_peer_spawn(&next.request(), limits(1, 10))
+                .await
+                .unwrap(),
+        );
+    }
+
+    impl PgSessionStore {
+        /// `admit_peer_spawn` with an owned request, for `join_all` in tests.
+        async fn admit_peer_spawn_owned(
+            &self,
+            request: PeerSpawnRequest<'_>,
+            limits: PeerSpawnLimits,
+        ) -> Result<PeerSpawnAdmission, SessionStoreError> {
+            self.admit_peer_spawn(&request, limits).await
+        }
+    }
+}
