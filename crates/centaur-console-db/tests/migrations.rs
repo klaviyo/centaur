@@ -106,6 +106,108 @@ async fn adopts_a_schema_rails_migrated() {
     db.drop().await;
 }
 
+/// The indexes and foreign keys of `skill_readers`, by name.
+async fn skill_readers_schema(pool: &PgPool) -> (Vec<String>, Vec<String>) {
+    let indexes = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes WHERE tablename = 'skill_readers' ORDER BY indexname",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let constraints = sqlx::query_scalar(
+        "SELECT conname FROM pg_constraint \
+         WHERE conrelid = 'public.skill_readers'::regclass AND contype = 'f' ORDER BY conname",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (indexes, constraints)
+}
+
+#[tokio::test]
+async fn creates_skill_readers_on_a_fresh_database() {
+    let Some(db) = Scratch::new().await else {
+        return;
+    };
+    migrate(&db.pool).await.unwrap();
+    let (indexes, constraints) = skill_readers_schema(&db.pool).await;
+    assert_eq!(
+        indexes,
+        [
+            "index_skill_readers_on_skill_id",
+            "index_skill_readers_on_skill_id_and_user_id",
+            "index_skill_readers_on_user_id",
+            "skill_readers_pkey",
+        ]
+    );
+    assert_eq!(constraints, ["fk_rails_18b8386bf8", "fk_rails_b8d6e088c1"]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn adopts_the_fork_skill_readers_table_keeping_its_rows() {
+    let Some(db) = Scratch::new().await else {
+        return;
+    };
+    db.load_rails_schema().await;
+    // What the fork's Rails migration 20261027183903 built in production.
+    db.pool
+        .execute(
+            "CREATE TABLE skill_readers (id bigserial PRIMARY KEY, \
+                 created_at timestamp(6) NOT NULL, skill_id bigint NOT NULL, \
+                 updated_at timestamp(6) NOT NULL, user_id bigint NOT NULL); \
+             CREATE INDEX index_skill_readers_on_skill_id ON skill_readers (skill_id); \
+             CREATE UNIQUE INDEX index_skill_readers_on_skill_id_and_user_id \
+                 ON skill_readers (skill_id, user_id); \
+             CREATE INDEX index_skill_readers_on_user_id ON skill_readers (user_id); \
+             ALTER TABLE skill_readers ADD CONSTRAINT fk_rails_18b8386bf8 \
+                 FOREIGN KEY (skill_id) REFERENCES skills(id) ON DELETE CASCADE; \
+             ALTER TABLE skill_readers ADD CONSTRAINT fk_rails_b8d6e088c1 \
+                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE; \
+             INSERT INTO schema_migrations (version) VALUES ('20261027183903');",
+        )
+        .await
+        .unwrap();
+    let user: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, status, created_at, updated_at) \
+         VALUES ('owner@example.com', 'active', now(), now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let skill: i64 = sqlx::query_scalar(
+        "INSERT INTO skills (user_id, name, description, content, visibility, lock_version, \
+             created_at, updated_at) \
+         VALUES ($1, 'kept', 'd', 'c', 'private', 0, now(), now()) RETURNING id",
+    )
+    .bind(user)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO skill_readers (skill_id, user_id, created_at, updated_at) \
+         VALUES ($1, $2, now(), now())",
+    )
+    .bind(skill)
+    .bind(user)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    migrate(&db.pool).await.unwrap();
+    migrate(&db.pool).await.unwrap();
+    assert!(baseline_recorded(&db.pool).await);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM skill_readers")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    let (indexes, constraints) = skill_readers_schema(&db.pool).await;
+    assert_eq!(indexes.len(), 4);
+    assert_eq!(constraints.len(), 2);
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn refuses_a_schema_rails_left_behind() {
     let Some(db) = Scratch::new().await else {

@@ -150,6 +150,13 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
                 .delete(sandbox_skills_remove_editor),
             Capability::SandboxSkills,
         )
+        .sandbox(
+            "/skills/{id}/readers",
+            get(sandbox_skills_readers)
+                .post(sandbox_skills_add_reader)
+                .delete(sandbox_skills_remove_reader),
+            Capability::SandboxSkills,
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,6 +1774,8 @@ struct SkillDetailPayload<'a> {
     checksum: String,
     created_at: &'a str,
     editors: Vec<UserPayload<'a>>,
+    /// Only the owner sees who reads the skill; everyone else gets none.
+    readers: Vec<UserPayload<'a>>,
     viewer: SkillDetailViewer,
 }
 
@@ -1775,6 +1784,7 @@ fn skill_detail<'a>(
     viewer_id: i64,
     viewer_is_admin: bool,
     editors: &'a [db::SkillUser],
+    readers: &'a [db::SkillUser],
 ) -> SkillDetailPayload<'a> {
     let owner = skill.user_id == viewer_id;
     SkillDetailPayload {
@@ -1784,6 +1794,11 @@ fn skill_detail<'a>(
         checksum: db::skill_checksum(&skill.name, &skill.description, &skill.content),
         created_at: skill.created_at.as_str(),
         editors: editors.iter().map(UserPayload::new).collect(),
+        readers: if owner {
+            readers.iter().map(UserPayload::new).collect()
+        } else {
+            Vec::new()
+        },
         viewer: SkillDetailViewer {
             owner,
             can_edit: owner || editors.iter().any(|editor| editor.id == viewer_id),
@@ -1795,7 +1810,7 @@ fn skill_detail<'a>(
 
 /// The writable skill fields (`name`, `description`, `instructions`,
 /// `listed_in_prompt`, `lock_version`) plus the sandbox create action's
-/// `visibility` and the owner's `editor_ids`. Each handler reads only the
+/// `visibility` and the owner's `editor_ids` and `reader_ids`. Each handler reads only the
 /// fields it permits.
 #[derive(Debug, Default, serde::Deserialize)]
 struct SkillData {
@@ -1816,6 +1831,9 @@ struct SkillData {
     /// Absent keeps the current editors.
     #[serde(default)]
     editor_ids: Option<Vec<String>>,
+    /// Absent keeps the current readers.
+    #[serde(default)]
+    reader_ids: Option<Vec<String>>,
 }
 
 /// A skill write's `data` attributes. Only the sandbox's create action permits
@@ -1886,7 +1904,13 @@ async fn skill_detail_response(
     status: StatusCode,
 ) -> Result<Response, ApiError> {
     let editors = db::skill_editors(pool, skill.id).await.map_err(internal)?;
-    let payload = skill_detail(skill, user.id, user.admin, &editors);
+    // Only the owner sees readers, so nobody else's request reads them.
+    let readers = if skill.user_id == user.id {
+        db::skill_readers(pool, skill.id).await.map_err(internal)?
+    } else {
+        Vec::new()
+    };
+    let payload = skill_detail(skill, user.id, user.admin, &editors, &readers);
     Ok((status, Json(DataPayload { data: payload })).into_response())
 }
 
@@ -1933,7 +1957,8 @@ async fn skills_create(
     ConsoleData(data): ConsoleData<SkillData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let draft = skill_draft(&data, false, false);
+    let mut draft = skill_draft(&data, false, false);
+    draft.reader_oids = data.reader_ids.clone();
     let editor_oids = data.editor_ids.clone().unwrap_or_default();
     match db::create_skill(&pool, user.id, draft, &editor_oids).await {
         Ok(skill) => skill_detail_response(&pool, &skill, &user, StatusCode::CREATED).await,
@@ -1954,9 +1979,10 @@ async fn skills_update(
     let Some(skill) = skill else {
         return Ok(record_not_found(SkillModel::not_found()));
     };
-    let draft = skill_draft(&data, true, false);
-    // Only the owner manages editors; an editor's write keeps them.
+    let mut draft = skill_draft(&data, true, false);
+    // Only the owner manages editors and readers; an editor's write keeps both.
     let editor_oids = if skill.user_id == user.id {
+        draft.reader_oids = data.reader_ids.clone();
         data.editor_ids.clone()
     } else {
         None
@@ -2525,6 +2551,117 @@ async fn sandbox_skills_remove_editor(
     .into_response())
 }
 
+/// `reader_management_payload`: the same shape as the editors', for readers.
+#[derive(Serialize)]
+struct ReaderManagementPayload {
+    id: String,
+    visibility: String,
+    readers: Vec<EditorPayload>,
+    lock_version: i32,
+}
+
+async fn sandbox_reader_payload(
+    pool: &sqlx::PgPool,
+    skill: &db::Skill,
+) -> Result<ReaderManagementPayload, ApiError> {
+    let readers = db::skill_readers(pool, skill.id).await.map_err(internal)?;
+    Ok(ReaderManagementPayload {
+        id: skill.oid(),
+        visibility: skill.visibility.clone(),
+        readers: readers
+            .into_iter()
+            .map(|reader| EditorPayload {
+                id: reader.oid(),
+                email: reader.email,
+                name: reader.name,
+                status: reader.status,
+            })
+            .collect(),
+        lock_version: skill.lock_version,
+    })
+}
+
+/// The skill after a reader write, as the owner's reader list.
+async fn sandbox_readers_response(
+    pool: &sqlx::PgPool,
+    skill_id: i64,
+) -> Result<Response, ApiError> {
+    let Some(skill) = db::skill_by_id(pool, skill_id).await.map_err(internal)? else {
+        return Ok(record_not_found(SkillModel::not_found()));
+    };
+    Ok(no_store(
+        Json(DataPayload {
+            data: sandbox_reader_payload(pool, &skill).await?,
+        })
+        .into_response(),
+    ))
+}
+
+/// Only the owner lists readers; anyone else, readers included, gets a 404.
+async fn sandbox_skills_readers(
+    State(state): State<AppState>,
+    context: SandboxContext,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let pool = pool(&state)?;
+    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
+        Ok(found) => found,
+        Err(response) => return Ok(response),
+    };
+    sandbox_readers_response(&pool, skill.id).await
+}
+
+async fn sandbox_skills_add_reader(
+    State(state): State<AppState>,
+    context: SandboxContext,
+    Path(id): Path<String>,
+    ConsoleData(data): ConsoleData<SkillEditorData>,
+) -> Result<Response, ApiError> {
+    let pool = pool(&state)?;
+    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
+        Ok(found) => found,
+        Err(response) => return Ok(response),
+    };
+    let reference = match data.validate_fields() {
+        Ok(()) => data.user.trim(),
+        Err(errors) => return Ok(invalid(errors)),
+    };
+    let reader = match sandbox_resolve_editor(&pool, reference, true).await? {
+        Ok(reader) => reader,
+        Err(response) => return Ok(response),
+    };
+    if let Err(error) = db::add_skill_reader(&pool, skill.id, reader.id).await {
+        return Ok(sandbox_skill_write_error(error));
+    }
+    sandbox_readers_response(&pool, skill.id).await
+}
+
+/// Revoking is idempotent, and a disabled user's grant can still be removed.
+async fn sandbox_skills_remove_reader(
+    State(state): State<AppState>,
+    context: SandboxContext,
+    Path(id): Path<String>,
+    ConsoleData(data): ConsoleData<SkillEditorData>,
+) -> Result<Response, ApiError> {
+    let pool = pool(&state)?;
+    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
+        Ok(found) => found,
+        Err(response) => return Ok(response),
+    };
+    let reference = match data.validate_fields() {
+        Ok(()) => data.user.trim(),
+        Err(errors) => return Ok(invalid(errors)),
+    };
+    let reader = match sandbox_resolve_editor(&pool, reference, false).await? {
+        Ok(reader) => reader,
+        Err(response) => return Ok(response),
+    };
+    db::remove_skill_reader(&pool, skill.id, reader.id)
+        .await
+        .map_err(internal)?;
+    sandbox_readers_response(&pool, skill.id).await
+}
+
 // ---------------------------------------------------------------------------
 // Console: /api/v1/console/me/ssh_key
 // ---------------------------------------------------------------------------
@@ -2888,7 +3025,7 @@ mod tests {
     #[test]
     fn a_skill_detail_replaces_the_summary_viewer_flags() {
         let skill = skill();
-        let detail = serde_json::to_value(skill_detail(&skill, 3, false, &[])).unwrap();
+        let detail = serde_json::to_value(skill_detail(&skill, 3, false, &[], &[])).unwrap();
         assert_eq!(
             detail,
             json!({
@@ -2919,6 +3056,7 @@ mod tests {
                 ),
                 "created_at": "2026-01-10T12:00:00Z",
                 "editors": [],
+                "readers": [],
             })
         );
 
@@ -2940,6 +3078,95 @@ mod tests {
                 },
                 "updated_at": "2026-01-10T12:01:00Z",
                 "viewer": { "owner": false },
+            })
+        );
+    }
+
+    fn skill_user(id: i64, email: &str, status: &str) -> db::SkillUser {
+        db::SkillUser {
+            id,
+            email: email.to_owned(),
+            name: None,
+            status: status.to_owned(),
+        }
+    }
+
+    #[test]
+    fn only_the_owner_sees_readers_and_a_reader_cannot_edit() {
+        let skill = skill();
+        let readers = [
+            skill_user(11, "a@example.test", "active"),
+            skill_user(12, "b@example.test", "disabled"),
+        ];
+        // The owner sees every reader, a disabled one included.
+        let owner = serde_json::to_value(skill_detail(&skill, 3, false, &[], &readers)).unwrap();
+        let ids: Vec<_> = owner["readers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reader| reader["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!(UserModel::oid(11)), json!(UserModel::oid(12))]);
+
+        // A reader sees no one and has no management or edit flags.
+        let reader = serde_json::to_value(skill_detail(&skill, 11, false, &[], &readers)).unwrap();
+        assert_eq!(reader["readers"], json!([]));
+        assert_eq!(
+            reader["viewer"],
+            json!({
+                "owner": false,
+                "can_edit": false,
+                "can_manage": false,
+                "can_unshare": false,
+            })
+        );
+
+        // An editor keeps edit access without learning who reads.
+        let editors = [skill_user(21, "e@example.test", "active")];
+        let editor =
+            serde_json::to_value(skill_detail(&skill, 21, false, &editors, &readers)).unwrap();
+        assert_eq!(editor["readers"], json!([]));
+        assert_eq!(editor["viewer"]["can_edit"], json!(true));
+        assert_eq!(editor["viewer"]["can_manage"], json!(false));
+    }
+
+    #[test]
+    fn reader_ids_stay_absent_apart_from_empty() {
+        let absent: SkillData = serde_json::from_value(json!({ "instructions": "x" })).unwrap();
+        assert_eq!(absent.reader_ids, None);
+        let empty: SkillData = serde_json::from_value(json!({ "reader_ids": [] })).unwrap();
+        assert_eq!(empty.reader_ids, Some(Vec::new()));
+        // A draft never carries readers unless a handler sets them: the sandbox
+        // create and update actions leave them alone.
+        let named: SkillData = serde_json::from_value(json!({ "reader_ids": ["usr_1"] })).unwrap();
+        assert_eq!(skill_draft(&named, true, true).reader_oids, None);
+    }
+
+    #[test]
+    fn reader_management_lists_readers_with_visibility_and_lock_version() {
+        let payload = ReaderManagementPayload {
+            id: SkillModel::oid(7),
+            visibility: "private".to_owned(),
+            readers: vec![EditorPayload {
+                id: UserModel::oid(11),
+                email: "a@example.test".to_owned(),
+                name: None,
+                status: "active".to_owned(),
+            }],
+            lock_version: 4,
+        };
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            json!({
+                "id": SkillModel::oid(7),
+                "visibility": "private",
+                "readers": [{
+                    "id": UserModel::oid(11),
+                    "email": "a@example.test",
+                    "name": Value::Null,
+                    "status": "active",
+                }],
+                "lock_version": 4,
             })
         );
     }

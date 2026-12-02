@@ -1785,7 +1785,7 @@ fn workflow_scope(status: Option<&str>, queue: Option<&str>) -> String {
 // Skills
 // ---------------------------------------------------------------------------
 //
-// Skills, skill editors, authoring, and the catalog scopes.
+// Skills, skill editors and readers, authoring, and the catalog scopes.
 
 /// The largest skill document, in bytes.
 pub const SKILL_MAX_DOCUMENT_BYTES: usize = 64 * 1024;
@@ -1796,7 +1796,7 @@ pub const SKILL_RESERVED_NAMES: [&str; 1] = ["search"];
 /// The message for a skill write based on stale content.
 pub const SKILL_STALE_MESSAGE: &str =
     "This skill changed since you opened it. Review the latest content before saving.";
-/// The error for an editor selection naming an unavailable user.
+/// The error for an editor or reader selection naming an unavailable user.
 pub const SKILL_EDITORS_UNAVAILABLE: &str = "include an unavailable user";
 
 /// A skill row with its author, as the catalog returns it.
@@ -1856,7 +1856,7 @@ impl SkillUser {
 pub enum SkillsTab {
     /// The directory tab: every shared active skill.
     Directory,
-    /// The caller's own and edited skills.
+    /// The caller's own, edited, and read skills.
     Mine,
     /// Shared skills plus the caller's own.
     Catalog,
@@ -1882,11 +1882,25 @@ fn editable_scope(bind: &str) -> String {
     )
 }
 
-/// `Skill.catalog_visible_to(user)`: shared active skills plus the caller's.
+/// Active skills the caller reads through an explicit grant. A disabled
+/// reader reads nothing. Readers see a skill but never edit it, so this scope
+/// feeds the catalog and the "mine" tab, not [`editable_scope`].
+fn readable_scope(bind: &str) -> String {
+    format!(
+        "(skills.archived_at IS NULL AND skills.id IN (SELECT skill_readers.skill_id \
+           FROM skill_readers JOIN users reader ON reader.id = skill_readers.user_id \
+           WHERE skill_readers.user_id = {bind} AND reader.status = 'active'))"
+    )
+}
+
+/// `Skill.catalog_visible_to(user)`: shared active skills plus the caller's own,
+/// edited, and read ones.
 fn catalog_scope(bind: &str) -> String {
     format!(
-        "(skills.archived_at IS NULL AND (skills.visibility = 'shared' OR {editable}))",
-        editable = editable_scope(bind)
+        "((skills.archived_at IS NULL AND (skills.visibility = 'shared' OR {editable})) \
+          OR {readable})",
+        editable = editable_scope(bind),
+        readable = readable_scope(bind),
     )
 }
 
@@ -1906,7 +1920,11 @@ pub async fn list_skills(
     query: Option<&str>,
 ) -> Result<Vec<Skill>> {
     let scope = match (tab, viewer_id) {
-        (SkillsTab::Mine, Some(viewer_id)) => editable_scope(&format!("{viewer_id}")),
+        (SkillsTab::Mine, Some(viewer_id)) => format!(
+            "({} OR {})",
+            editable_scope(&format!("{viewer_id}")),
+            readable_scope(&format!("{viewer_id}"))
+        ),
         (SkillsTab::Mine, None) => "false".to_owned(),
         // The directory tab is the shared active scope, not the wider catalog
         // scope the show action uses.
@@ -2063,6 +2081,31 @@ pub async fn skill_editors(pool: &PgPool, skill_id: i64) -> Result<Vec<SkillUser
     .await?)
 }
 
+/// `skill.readers.order(:email)`: every explicit reader, disabled ones included
+/// so the owner can still see and remove a grant.
+pub async fn skill_readers(pool: &PgPool, skill_id: i64) -> Result<Vec<SkillUser>> {
+    Ok(sqlx::query_as(
+        "SELECT users.id, users.email, users.name, users.status \
+         FROM skill_readers JOIN users ON users.id = skill_readers.user_id \
+         WHERE skill_readers.skill_id = $1 ORDER BY users.email ASC",
+    )
+    .bind(skill_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Whether `user` holds an explicit read grant on the skill.
+pub async fn skill_read_by(pool: &PgPool, skill_id: i64, user_id: i64) -> Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM skill_readers WHERE skill_id = $1 AND user_id = $2)",
+    )
+    .bind(skill_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
 /// Whether `user` is an editor of the skill.
 pub async fn skill_edited_by(pool: &PgPool, skill_id: i64, user_id: i64) -> Result<bool> {
     let exists: bool = sqlx::query_scalar(
@@ -2170,6 +2213,9 @@ pub struct SkillDraft {
     pub lock_version: Option<i32>,
     /// Whether the body named `lock_version` (an explicit stale check).
     pub lock_version_supplied: bool,
+    /// The owner's reader selection. `None` keeps the current readers (none,
+    /// for a new skill); only the owner's write may set it.
+    pub reader_oids: Option<Vec<String>>,
 }
 
 /// A failed skill write, in the shape a route renders.
@@ -2312,9 +2358,9 @@ pub fn skill_visibility(value: &str) -> Option<&str> {
     matches!(value, "private" | "shared").then_some(value)
 }
 
-/// The active users named by `oids`, and
-/// whether the selection was fully resolvable.
-async fn resolve_editors(
+/// The active users named by `oids` other than the owner, and whether the
+/// selection was fully resolvable. Editors and readers resolve the same way.
+async fn resolve_skill_users(
     executor: &mut PgConnection,
     owner_id: i64,
     oids: &[String],
@@ -2371,14 +2417,18 @@ pub async fn create_skill(
     editor_oids: &[String],
 ) -> SkillWriteResult<Skill> {
     let mut tx = begin_write(pool).await?;
-    let (editors, invalid) = resolve_editors(&mut tx, owner_id, editor_oids).await?;
+    let (editors, editors_invalid) = resolve_skill_users(&mut tx, owner_id, editor_oids).await?;
+    let (readers, readers_invalid) = match &draft.reader_oids {
+        Some(oids) => resolve_skill_users(&mut tx, owner_id, oids).await?,
+        None => (Vec::new(), false),
+    };
     let (name, description, content) = merged(None, &draft);
     validated(
         &mut tx,
         None,
         &draft,
         (&name, &description, &content),
-        invalid,
+        (editors_invalid, readers_invalid),
     )
     .await?;
     let visibility = draft
@@ -2413,13 +2463,21 @@ pub async fn create_skill(
             .execute(&mut *tx)
             .await?;
     }
+    replace_skill_users(&mut tx, "skill_readers", id, &readers).await?;
     tx.commit().await?;
     skill_by_id(pool, id).await?.ok_or(SkillWriteError::Missing)
 }
 
-fn errors_with_editors(mut errors: FieldErrors, invalid: bool) -> FieldErrors {
-    if invalid {
+/// Adds the unavailable-user error for each selection that failed to resolve.
+fn errors_with_selections(
+    mut errors: FieldErrors,
+    (editors_invalid, readers_invalid): (bool, bool),
+) -> FieldErrors {
+    if editors_invalid {
         errors.add("editors", SKILL_EDITORS_UNAVAILABLE);
+    }
+    if readers_invalid {
+        errors.add("readers", SKILL_EDITORS_UNAVAILABLE);
     }
     errors
 }
@@ -2442,13 +2500,13 @@ fn merged(skill: Option<&Skill>, draft: &SkillDraft) -> (String, String, String)
 }
 
 /// The shared skill-write guard: validate the merged attributes and refuse the
-/// write when either the validation or the editor selection failed.
+/// write when the validation or either user selection failed.
 async fn validated(
     executor: &mut PgConnection,
     skill_id: Option<i64>,
     draft: &SkillDraft,
     (name, description, content): (&str, &str, &str),
-    invalid: bool,
+    invalid: (bool, bool),
 ) -> SkillWriteResult<()> {
     let errors = validate_skill(
         executor,
@@ -2461,15 +2519,16 @@ async fn validated(
         },
     )
     .await?;
-    if !errors.is_empty() || invalid {
-        return Err(SkillWriteError::Invalid(errors_with_editors(
+    if !errors.is_empty() || invalid.0 || invalid.1 {
+        return Err(SkillWriteError::Invalid(errors_with_selections(
             errors, invalid,
         )));
     }
     Ok(())
 }
 
-/// Updates an existing skill. `editor_oids` of `None` keeps the current editors.
+/// Updates an existing skill. `editor_oids` of `None` keeps the current editors,
+/// and so does a draft without `reader_oids` keep the current readers.
 pub async fn update_skill(
     pool: &PgPool,
     skill: &Skill,
@@ -2477,8 +2536,12 @@ pub async fn update_skill(
     editor_oids: Option<&[String]>,
 ) -> SkillWriteResult<Skill> {
     let mut tx = begin_write(pool).await?;
-    let (editors, invalid) = match editor_oids {
-        Some(oids) => resolve_editors(&mut tx, skill.user_id, oids).await?,
+    let (editors, editors_invalid) = match editor_oids {
+        Some(oids) => resolve_skill_users(&mut tx, skill.user_id, oids).await?,
+        None => (Vec::new(), false),
+    };
+    let (readers, readers_invalid) = match &draft.reader_oids {
+        Some(oids) => resolve_skill_users(&mut tx, skill.user_id, oids).await?,
         None => (Vec::new(), false),
     };
     let (name, description, content) = merged(Some(skill), &draft);
@@ -2487,7 +2550,7 @@ pub async fn update_skill(
         Some(skill.id),
         &draft,
         (&name, &description, &content),
-        invalid,
+        (editors_invalid, readers_invalid),
     )
     .await?;
     let expected = draft.lock_version.unwrap_or(skill.lock_version);
@@ -2515,7 +2578,10 @@ pub async fn update_skill(
         return Err(SkillWriteError::Stale);
     }
     if editor_oids.is_some() {
-        replace_skill_editors(&mut tx, skill.id, &editors).await?;
+        replace_skill_users(&mut tx, "skill_editors", skill.id, &editors).await?;
+    }
+    if draft.reader_oids.is_some() {
+        replace_skill_users(&mut tx, "skill_readers", skill.id, &readers).await?;
     }
     tx.commit().await?;
     skill_by_id(pool, skill.id)
@@ -2523,24 +2589,29 @@ pub async fn update_skill(
         .ok_or(SkillWriteError::Missing)
 }
 
-async fn replace_skill_editors(
+/// Replace the users in `table` (`skill_editors` or `skill_readers`) with
+/// `users`.
+async fn replace_skill_users(
     executor: &mut PgConnection,
+    table: &'static str,
     skill_id: i64,
-    editors: &[SkillUser],
+    users: &[SkillUser],
 ) -> Result<()> {
-    let ids: Vec<i64> = editors.iter().map(|editor| editor.id).collect();
-    sqlx::query("DELETE FROM skill_editors WHERE skill_id = $1 AND NOT (user_id = ANY($2))")
+    let ids: Vec<i64> = users.iter().map(|user| user.id).collect();
+    sqlx::query(&format!(
+        "DELETE FROM {table} WHERE skill_id = $1 AND NOT (user_id = ANY($2))"
+    ))
+    .bind(skill_id)
+    .bind(&ids)
+    .execute(&mut *executor)
+    .await?;
+    for user in users {
+        sqlx::query(&format!(
+            "INSERT INTO {table} (skill_id, user_id, created_at, updated_at) \
+             VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING"
+        ))
         .bind(skill_id)
-        .bind(&ids)
-        .execute(&mut *executor)
-        .await?;
-    for editor in editors {
-        sqlx::query(
-            "INSERT INTO skill_editors (skill_id, user_id, created_at, updated_at) \
-             VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING",
-        )
-        .bind(skill_id)
-        .bind(editor.id)
+        .bind(user.id)
         .execute(&mut *executor)
         .await?;
     }
@@ -2608,6 +2679,56 @@ pub async fn add_skill_editor(pool: &PgPool, skill_id: i64, user_id: i64) -> Res
 pub async fn remove_skill_editor(pool: &PgPool, skill_id: i64, user_id: i64) -> Result<bool> {
     let mut tx = begin_write(pool).await?;
     let deleted = sqlx::query("DELETE FROM skill_editors WHERE skill_id = $1 AND user_id = $2")
+        .bind(skill_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    if deleted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    touch_skill(&mut tx, skill_id).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Grant an active user read access to the skill and touch it. Granting twice
+/// changes nothing. The owner cannot be a reader.
+pub async fn add_skill_reader(pool: &PgPool, skill_id: i64, user_id: i64) -> SkillWriteResult<()> {
+    let mut tx = begin_write(pool).await?;
+    let owner: Option<i64> =
+        sqlx::query_scalar("SELECT user_id FROM skills WHERE id = $1 FOR UPDATE")
+            .bind(skill_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match owner {
+        None => return Err(SkillWriteError::Missing),
+        Some(owner) if owner == user_id => {
+            let mut errors = FieldErrors::default();
+            errors.add("user", "is already the skill owner");
+            return Err(SkillWriteError::Invalid(errors));
+        }
+        Some(_) => {}
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO skill_readers (skill_id, user_id, created_at, updated_at) \
+         VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING",
+    )
+    .bind(skill_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() > 0 {
+        touch_skill(&mut tx, skill_id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Revoke a read grant and touch the skill, returning whether one was removed.
+/// Revoking a grant that does not exist changes nothing.
+pub async fn remove_skill_reader(pool: &PgPool, skill_id: i64, user_id: i64) -> Result<bool> {
+    let mut tx = begin_write(pool).await?;
+    let deleted = sqlx::query("DELETE FROM skill_readers WHERE skill_id = $1 AND user_id = $2")
         .bind(skill_id)
         .bind(user_id)
         .execute(&mut *tx)
