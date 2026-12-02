@@ -64,6 +64,18 @@ impl IronControlClient {
         database::principal(&self.pool, principal).await
     }
 
+    /// Resolve the principal of the Console user who linked the ``provider``
+    /// account ``subject`` (for Linear, the Linear user id) through Console's
+    /// OAuth consent flow, provisioning that user's ``console-user-*``
+    /// principal when needed. ``None`` when no unique eligible user linked it.
+    pub async fn resolve_linked_requester(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<Principal>> {
+        in_process::resolve_linked_requester(&self.pool, provider, subject).await
+    }
+
     /// Assign a role (by OID) to a principal (by OID).
     pub async fn assign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
         in_process::assign_role(&self.pool, principal_id, role_id).await

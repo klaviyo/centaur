@@ -61,6 +61,26 @@ pub(crate) async fn upsert_principal(pool: &PgPool, input: &PrincipalInput) -> R
     database::principal(pool, &input.foreign_id).await
 }
 
+/// The console-user principal of the Console user who linked the `provider`
+/// account `subject`, provisioned if needed; `None` when no unique eligible
+/// user did. A database failure is an error, never "unlinked".
+pub(crate) async fn resolve_linked_requester(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+) -> Result<Option<Principal>> {
+    let Some(principal) =
+        centaur_console_db::linked_requester::resolve_linked_requester(pool, provider, subject)
+            .await
+            .map_err(IronControlError::ConsoleDb)?
+    else {
+        return Ok(None);
+    };
+    database::principal(pool, &principal.foreign_id)
+        .await
+        .map(Some)
+}
+
 pub(crate) async fn upsert_slack_channel_permission(
     pool: &PgPool,
     principal: &str,

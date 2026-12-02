@@ -14,6 +14,7 @@ pub mod cron;
 mod error;
 pub mod errors;
 pub mod invalidate;
+pub mod linked_requester;
 mod migrations;
 /// Table descriptors and the generic lookups/deletes (`ConsoleModel`).
 pub mod model;
