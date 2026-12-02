@@ -16,7 +16,7 @@
     "@chat-adapter/state-pg": "4.31.0",
     "chat": "4.31.0",
     "discord.js": "^14.28.1",
-    "hono": "^4.13.17",
+    "hono": "^4.13.23",
     "pg": "^8.23.1"
   },
   "devDependencies": {
