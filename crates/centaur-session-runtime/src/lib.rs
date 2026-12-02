@@ -15965,15 +15965,31 @@ mod adoption_tests {
         .unwrap();
         assert_eq!(state, "failed");
 
-        // The failed attempt holds no slot: the retry fits a one-peer limit and
-        // finishes the same peer, with one brief and one execution.
+        // The failed attempt holds no slot: another peer fits a one-peer limit
+        // right away. (A retry alone would not show this, since a retry reuses
+        // its own row and is never counted against itself.)
+        let other = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "other",
+                    peer_limits(1, 10),
+                ))
+                .await
+                .expect("the released slot is free"),
+        );
+        assert_ne!(other.thread_key, peer_thread_key(&parent, "flaky"));
+
+        // A retry with the failed key finishes the same peer, with one brief and
+        // one execution.
         let peer = spawned_peer(
             runtime
                 .spawn_peer(spawn_input(
                     &principal,
                     &parent,
                     "flaky",
-                    peer_limits(1, 10),
+                    peer_limits(10, 10),
                 ))
                 .await
                 .expect("retry spawns"),
@@ -15981,24 +15997,16 @@ mod adoption_tests {
         assert!(!peer.replayed);
         assert_eq!(peer.thread_key, peer_thread_key(&parent, "flaky"));
         assert_eq!(peer_execution_count(&store, &peer.thread_key).await, 1);
-
-        // With the retried peer queued, the one slot is taken.
-        assert!(matches!(
-            runtime
-                .spawn_peer(spawn_input(
-                    &principal,
-                    &parent,
-                    "second",
-                    peer_limits(1, 10)
-                ))
+        let messages: i64 =
+            sqlx::query_scalar("select count(*) from session_messages where thread_key = $1")
+                .bind(peer.thread_key.as_str())
+                .fetch_one(store.pool())
                 .await
-                .unwrap(),
-            SpawnPeerOutcome::Denied(SpawnPeerDenial::Limit {
-                limit: centaur_session_sqlx::PeerSpawnLimit::ActivePerPrincipal,
-                max: 1,
-                current: 1,
-            })
-        ));
+                .unwrap();
+        assert_eq!(
+            messages, 1,
+            "the retry reuses the brief the failed attempt appended"
+        );
         reset_test_store(&store).await;
     }
 }
