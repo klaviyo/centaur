@@ -1026,6 +1026,36 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     );
 }
 
+#[tokio::test]
+async fn the_sandbox_token_carries_spawn_peer_only_while_the_principal_allows_it() {
+    let Some(mut f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    f.state.api_hosts.push("console.internal".to_owned());
+    let principal = f.principal("peer-spawner").await;
+    let token = f.proxy(Some(principal), None, json!({})).await;
+    let capabilities = |body: &Value| {
+        decode_sandbox_token(&body["secrets"][0])["capabilities"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    let body = f.sync(&token).await;
+    assert!(!capabilities(&body).contains(&json!("sessions.spawn_peer")));
+
+    sqlx::query(
+        "UPDATE principals SET sandbox_peer_spawns_enabled = true, \
+             sync_config_cache_version = sync_config_cache_version + 1 WHERE id = $1",
+    )
+    .bind(principal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let body = f.sync(&token).await;
+    assert!(capabilities(&body).contains(&json!("sessions.spawn_peer")));
+}
+
 const CODEMODE_ENDPOINT: &str = "/api/v1/proxy/tenant_config";
 
 fn now() -> i64 {

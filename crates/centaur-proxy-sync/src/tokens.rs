@@ -186,6 +186,13 @@ async fn sandbox_secret(
     {
         capabilities.push("workflows.write");
     }
+    if proxy
+        .principal_field("sandbox_peer_spawns_enabled")
+        .as_bool()
+        .unwrap_or(false)
+    {
+        capabilities.push("sessions.spawn_peer");
+    }
     capabilities.extend(SANDBOX_API_CAPABILITIES);
     if proxy.console_delegate() {
         capabilities.push("console.delegate");

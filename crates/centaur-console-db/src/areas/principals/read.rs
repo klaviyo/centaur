@@ -175,6 +175,9 @@ pub struct PrincipalPayload {
     pub sandbox_sessions_read_enabled: bool,
     pub sandbox_workflows_read_enabled: bool,
     pub sandbox_workflows_write_enabled: bool,
+    pub sandbox_peer_spawns_enabled: bool,
+    pub sandbox_peer_spawns_max_active: i32,
+    pub sandbox_peer_spawns_max_per_parent: i32,
     #[serde(with = "crate::timestamp::primitive")]
     pub created_at: PrimitiveDateTime,
     #[serde(with = "crate::timestamp::primitive")]
@@ -197,6 +200,9 @@ impl From<&PrincipalView> for PrincipalPayload {
             sandbox_sessions_read_enabled: view.row.sandbox_sessions_read_enabled,
             sandbox_workflows_read_enabled: view.row.sandbox_workflows_read_enabled,
             sandbox_workflows_write_enabled: view.row.sandbox_workflows_write_enabled,
+            sandbox_peer_spawns_enabled: view.row.sandbox_peer_spawns_enabled,
+            sandbox_peer_spawns_max_active: view.row.sandbox_peer_spawns_max_active,
+            sandbox_peer_spawns_max_per_parent: view.row.sandbox_peer_spawns_max_per_parent,
             created_at: view.row.created_at,
             updated_at: view.row.updated_at,
         }

@@ -39,6 +39,9 @@ struct PrincipalDraft {
     sandbox_sessions_read_enabled: Option<bool>,
     sandbox_workflows_read_enabled: Option<bool>,
     sandbox_workflows_write_enabled: Option<bool>,
+    sandbox_peer_spawns_enabled: Option<bool>,
+    sandbox_peer_spawns_max_active: Option<i32>,
+    sandbox_peer_spawns_max_per_parent: Option<i32>,
     created_by_id: i64,
     provided: BTreeSet<&'static str>,
 }
@@ -62,6 +65,9 @@ impl PrincipalDraft {
             sandbox_sessions_read_enabled: Some(false),
             sandbox_workflows_read_enabled: Some(false),
             sandbox_workflows_write_enabled: Some(false),
+            sandbox_peer_spawns_enabled: Some(false),
+            sandbox_peer_spawns_max_active: Some(DEFAULT_PEER_SPAWNS_MAX_ACTIVE),
+            sandbox_peer_spawns_max_per_parent: Some(DEFAULT_PEER_SPAWNS_MAX_PER_PARENT),
             created_by_id,
             provided: BTreeSet::new(),
         }
@@ -85,6 +91,9 @@ impl PrincipalDraft {
             sandbox_sessions_read_enabled: Some(row.sandbox_sessions_read_enabled),
             sandbox_workflows_read_enabled: Some(row.sandbox_workflows_read_enabled),
             sandbox_workflows_write_enabled: Some(row.sandbox_workflows_write_enabled),
+            sandbox_peer_spawns_enabled: Some(row.sandbox_peer_spawns_enabled),
+            sandbox_peer_spawns_max_active: Some(row.sandbox_peer_spawns_max_active),
+            sandbox_peer_spawns_max_per_parent: Some(row.sandbox_peer_spawns_max_per_parent),
             created_by_id: row.created_by_id,
             provided: BTreeSet::new(),
         }
@@ -146,6 +155,18 @@ impl PrincipalDraft {
         if let Some(value) = &write.sandbox_workflows_write_enabled {
             self.sandbox_workflows_write_enabled = *value;
             self.provided.insert("sandbox_workflows_write_enabled");
+        }
+        if let Some(value) = &write.sandbox_peer_spawns_enabled {
+            self.sandbox_peer_spawns_enabled = *value;
+            self.provided.insert("sandbox_peer_spawns_enabled");
+        }
+        if let Some(value) = &write.sandbox_peer_spawns_max_active {
+            self.sandbox_peer_spawns_max_active = *value;
+            self.provided.insert("sandbox_peer_spawns_max_active");
+        }
+        if let Some(value) = &write.sandbox_peer_spawns_max_per_parent {
+            self.sandbox_peer_spawns_max_per_parent = *value;
+            self.provided.insert("sandbox_peer_spawns_max_per_parent");
         }
     }
 
@@ -223,6 +244,7 @@ impl PrincipalDraft {
             || self.sandbox_workflows_read_enabled != Some(original.sandbox_workflows_read_enabled)
             || self.sandbox_workflows_write_enabled
                 != Some(original.sandbox_workflows_write_enabled)
+            || self.sandbox_peer_spawns_enabled != Some(original.sandbox_peer_spawns_enabled)
     }
 
     /// The `foreign_id` a write validates: a blank one is no foreign id at all.
@@ -308,12 +330,32 @@ async fn validate_principal(conn: &mut PgConnection, draft: &PrincipalDraft) -> 
     }
 
     validation.check(&draft.validation_write());
+    for (attribute, value, max) in [
+        (
+            "sandbox_peer_spawns_max_active",
+            draft.sandbox_peer_spawns_max_active,
+            MAX_PEER_SPAWNS_ACTIVE,
+        ),
+        (
+            "sandbox_peer_spawns_max_per_parent",
+            draft.sandbox_peer_spawns_max_per_parent,
+            MAX_PEER_SPAWNS_PER_PARENT,
+        ),
+    ] {
+        match value {
+            None => validation.add(attribute, "can't be blank"),
+            Some(value) if !(1..=max).contains(&value) => {
+                validation.add(attribute, format!("must be between 1 and {max}"))
+            }
+            Some(_) => {}
+        }
+    }
     validation.into_result()?;
     Ok(())
 }
 
 /// The principal columns a write binds, in bind order.
-const PRINCIPAL_WRITE_COLUMNS: [&str; 13] = [
+const PRINCIPAL_WRITE_COLUMNS: [&str; 16] = [
     "name",
     "kind",
     "labels",
@@ -327,6 +369,9 @@ const PRINCIPAL_WRITE_COLUMNS: [&str; 13] = [
     "sandbox_sessions_read_enabled",
     "sandbox_workflows_read_enabled",
     "sandbox_workflows_write_enabled",
+    "sandbox_peer_spawns_enabled",
+    "sandbox_peer_spawns_max_active",
+    "sandbox_peer_spawns_max_per_parent",
 ];
 
 /// Inserts a new principal or updates the stored one, from the same column
@@ -365,6 +410,9 @@ async fn persist_principal_row(
         .bind(draft.sandbox_sessions_read_enabled)
         .bind(draft.sandbox_workflows_read_enabled)
         .bind(draft.sandbox_workflows_write_enabled)
+        .bind(draft.sandbox_peer_spawns_enabled)
+        .bind(draft.sandbox_peer_spawns_max_active)
+        .bind(draft.sandbox_peer_spawns_max_per_parent)
         .bind(draft.id.unwrap_or(draft.created_by_id));
     Ok(query.fetch_one(&mut *conn).await?)
 }
@@ -696,6 +744,14 @@ pub async fn upsert_role(
 }
 
 const FOREIGN_ID_TAKEN: &str = "has already been taken";
+
+/// The peer-spawn limits a new principal starts with, and that the Console
+/// pre-fills when an operator enables spawning.
+pub(crate) const DEFAULT_PEER_SPAWNS_MAX_ACTIVE: i32 = 4;
+pub(crate) const DEFAULT_PEER_SPAWNS_MAX_PER_PARENT: i32 = 10;
+/// The ceilings the principals table's check constraints enforce.
+const MAX_PEER_SPAWNS_ACTIVE: i32 = 100;
+const MAX_PEER_SPAWNS_PER_PARENT: i32 = 1000;
 
 /// An upsert addressed by foreign id (not by oid) that lost a first-insert race:
 /// another request created the same record after our read. Depending on timing
@@ -1251,6 +1307,9 @@ mod tests {
             sandbox_sessions_read_enabled: false,
             sandbox_workflows_read_enabled: false,
             sandbox_workflows_write_enabled: false,
+            sandbox_peer_spawns_enabled: false,
+            sandbox_peer_spawns_max_active: 4,
+            sandbox_peer_spawns_max_per_parent: 10,
             sync_config_cache_version: 1,
             created_by_id: 1,
             created_at: time::PrimitiveDateTime::MIN,
