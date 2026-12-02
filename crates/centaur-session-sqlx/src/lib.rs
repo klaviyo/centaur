@@ -25,8 +25,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 mod migrations;
+mod peers;
 
 pub use migrations::{TextSearchBackend, migrate, migration_list};
+pub use peers::{
+    PEER_SPAWN_RESERVATION_TTL_SECONDS, PeerSpawn, PeerSpawnAdmission, PeerSpawnLimit,
+    PeerSpawnLimits, PeerSpawnRequest, PeerSpawnState,
+};
 
 pub const SESSION_EVENTS_CHANNEL: &str = "centaur_session_events";
 const DEFAULT_MAX_CONNECTIONS: u32 = 500;

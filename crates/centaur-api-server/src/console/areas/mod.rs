@@ -6,6 +6,7 @@ pub(crate) mod auth_pages;
 pub(crate) mod automation;
 pub(crate) mod bots;
 pub(crate) mod oauth;
+pub(crate) mod peers;
 pub(crate) mod principals;
 pub(crate) mod secrets;
 
@@ -35,6 +36,7 @@ pub(crate) fn bearer(routes: GuardedRoutes) -> GuardedRoutes {
 pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = oauth::sandbox(routes);
     let routes = automation::sandbox(routes);
+    let routes = peers::sandbox(routes);
     auth_pages::sandbox(routes)
 }
 

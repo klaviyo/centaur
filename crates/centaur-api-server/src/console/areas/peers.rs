@@ -1,0 +1,218 @@
+//! `POST /api/v1/sandbox/peers`: a sandboxed turn starts one peer session.
+//!
+//! Everything that decides who the peer runs as comes from the authenticated
+//! sandbox, never from the body: the principal is the token's live proxy
+//! binding, and the parent is the session bound to the token's sandbox. The
+//! principal's peer-spawn setting and limits are re-read on every request, so
+//! turning spawning off takes effect immediately even though the token's
+//! `sessions.spawn_peer` capability lasts until proxy-sync re-mints it.
+
+use axum::{
+    Json,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use centaur_console_db::{
+    areas::automation as db,
+    model::{self, ConsoleModel},
+};
+use centaur_session_core::HarnessType;
+use centaur_session_runtime::{SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome};
+use centaur_session_sqlx::PeerSpawnLimits;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::{
+    ApiError, AppState,
+    auth::Capability,
+    console::{
+        guard::GuardedRoutes,
+        http::{ConsoleError, DataPayload},
+        sandbox::SandboxContext,
+    },
+};
+
+/// Routes under `/api/v1/sandbox`.
+pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
+    routes.sandbox(
+        "/peers",
+        post(sandbox_spawn_peer),
+        Capability::SessionsSpawnPeer,
+    )
+}
+
+/// A spawn request. It carries only the peer's content and the caller's
+/// idempotency key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpawnPeerBody {
+    idempotency_key: String,
+    brief: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    harness_type: Option<HarnessType>,
+}
+
+#[derive(Debug, Serialize)]
+struct SpawnedPeerPayload {
+    thread_key: String,
+    execution_id: String,
+    principal_id: String,
+    parent_thread_key: String,
+    replayed: bool,
+}
+
+/// Console marks sandbox responses `no-store`, as the other sandbox routes do.
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// A refusal in Console's error envelope, with a stable `reason` (and, for a
+/// limit, which one and its value) the overlay CLI reports.
+fn denied(status: StatusCode, reason: &str, message: &str) -> Response {
+    no_store(
+        ConsoleError::new(status, message)
+            .with_reason(reason)
+            .into_response(),
+    )
+}
+
+async fn sandbox_spawn_peer(
+    State(state): State<AppState>,
+    context: SandboxContext,
+    Json(body): Json<SpawnPeerBody>,
+) -> Result<Response, ApiError> {
+    // A Code Mode tool-host token serves every principal and has no sandbox of
+    // its own, so it has no parent session to spawn from.
+    if context.proxy.is_none() || context.claims.sandbox_id.trim().is_empty() {
+        return Ok(denied(
+            StatusCode::FORBIDDEN,
+            "no_parent_session",
+            "peer spawning requires a session sandbox",
+        ));
+    }
+    let console = state.console_session_db()?;
+    let permissions = match context.principal_id() {
+        Some(principal_id) => db::sandbox_permissions(&console, principal_id)
+            .await
+            .map_err(|error| ApiError::Internal(format!("failed to read principal: {error}")))?,
+        None => None,
+    };
+    let Some(permissions) = permissions else {
+        return Ok(no_store(
+            ConsoleError::new(
+                StatusCode::UNAUTHORIZED,
+                "sandbox token is no longer assigned",
+            )
+            .into_response(),
+        ));
+    };
+    let principal = &permissions.principal;
+    if !principal.sandbox_peer_spawns_enabled {
+        return Ok(denied(
+            StatusCode::FORBIDDEN,
+            "spawn_peers_disabled",
+            "peer spawning is disabled for this principal",
+        ));
+    }
+    let principal_oid = model::Principal::oid(principal.id);
+
+    let runtime = state.runtime()?;
+    let Some(parent) = runtime
+        .session_for_sandbox(&context.claims.sandbox_id)
+        .await?
+    else {
+        return Ok(denied(
+            StatusCode::FORBIDDEN,
+            "no_parent_session",
+            "no session is bound to this sandbox",
+        ));
+    };
+    // The parent must run as the same principal the token acts for.
+    let bound = parent.iron_control_principal.as_deref();
+    let same_principal = bound.is_some_and(|bound| {
+        bound == principal_oid || principal.foreign_id.as_deref() == Some(bound)
+    });
+    if !same_principal {
+        return Ok(denied(
+            StatusCode::FORBIDDEN,
+            "parent_principal_mismatch",
+            "the sandbox's session does not run as this principal",
+        ));
+    }
+
+    let outcome = runtime
+        .spawn_peer(SpawnPeerInput {
+            principal: &principal_oid,
+            parent_thread_key: &parent.thread_key,
+            idempotency_key: body.idempotency_key.trim(),
+            name: body
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty()),
+            brief: &body.brief,
+            harness_type: body.harness_type,
+            limits: PeerSpawnLimits {
+                max_active_per_principal: i64::from(principal.sandbox_peer_spawns_max_active),
+                max_per_parent: i64::from(principal.sandbox_peer_spawns_max_per_parent),
+            },
+            sandbox_id: &context.claims.sandbox_id,
+        })
+        .await?;
+    Ok(match outcome {
+        SpawnPeerOutcome::Spawned(peer) => {
+            let status = if peer.replayed {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            };
+            let data = serde_json::to_value(SpawnedPeerPayload {
+                thread_key: peer.thread_key.into_string(),
+                execution_id: peer.execution_id,
+                principal_id: peer.principal,
+                parent_thread_key: peer.parent_thread_key,
+                replayed: peer.replayed,
+            })
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+            no_store((status, Json(DataPayload { data })).into_response())
+        }
+        SpawnPeerOutcome::Denied(SpawnPeerDenial::PeerOfPeer) => denied(
+            StatusCode::FORBIDDEN,
+            "peer_of_peer",
+            "a peer cannot spawn peers",
+        ),
+        SpawnPeerOutcome::Denied(SpawnPeerDenial::IdempotencyKeyConflict) => denied(
+            StatusCode::CONFLICT,
+            "idempotency_key_conflict",
+            "this idempotency key was already used for a different peer",
+        ),
+        SpawnPeerOutcome::Denied(SpawnPeerDenial::Limit {
+            limit,
+            max,
+            current,
+        }) => no_store(
+            ConsoleError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "peer limit reached: {} ({current} of {max})",
+                    limit.as_str()
+                ),
+            )
+            .with_details(json!({
+                "reason": "limit_reached",
+                "limit": limit.as_str(),
+                "max": max,
+                "current": current,
+            }))
+            .into_response(),
+        ),
+    })
+}

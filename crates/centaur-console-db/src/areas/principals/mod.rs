@@ -96,7 +96,8 @@ pub type Result<T> = std::result::Result<T, PrincipalError>;
 pub const PRINCIPAL_COLUMNS: &str = "id, foreign_id, name, kind, labels, slack_user_id, \
      slack_channel_id, slack_team_id, slack_email, console_user_id, sandbox_repo_cache, \
      sandbox_observability_enabled, sandbox_sessions_read_enabled, \
-     sandbox_workflows_read_enabled, sandbox_workflows_write_enabled, sync_config_cache_version, \
+     sandbox_workflows_read_enabled, sandbox_workflows_write_enabled, sandbox_peer_spawns_enabled, \
+     sandbox_peer_spawns_max_active, sandbox_peer_spawns_max_per_parent, sync_config_cache_version, \
      created_by_id, created_at, updated_at";
 
 pub const ROLE_COLUMNS: &str = "id, foreign_id, name, labels, assign_by_default, \
@@ -153,6 +154,9 @@ pub struct PrincipalRow {
     pub sandbox_sessions_read_enabled: bool,
     pub sandbox_workflows_read_enabled: bool,
     pub sandbox_workflows_write_enabled: bool,
+    pub sandbox_peer_spawns_enabled: bool,
+    pub sandbox_peer_spawns_max_active: i32,
+    pub sandbox_peer_spawns_max_per_parent: i32,
     pub sync_config_cache_version: i64,
     pub created_by_id: i64,
     pub created_at: PrimitiveDateTime,

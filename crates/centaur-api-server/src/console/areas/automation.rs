@@ -2884,6 +2884,9 @@ struct CapabilitiesPayload<'a> {
     sandbox_sessions_read_enabled: bool,
     sandbox_workflows_read_enabled: bool,
     sandbox_workflows_write_enabled: bool,
+    sandbox_peer_spawns_enabled: bool,
+    sandbox_peer_spawns_max_active: i32,
+    sandbox_peer_spawns_max_per_parent: i32,
 }
 
 #[derive(serde::Serialize)]
@@ -2938,6 +2941,9 @@ async fn sandbox_permissions_show(
             sandbox_sessions_read_enabled: record.sandbox_sessions_read_enabled,
             sandbox_workflows_read_enabled: record.sandbox_workflows_read_enabled,
             sandbox_workflows_write_enabled: record.sandbox_workflows_write_enabled,
+            sandbox_peer_spawns_enabled: record.sandbox_peer_spawns_enabled,
+            sandbox_peer_spawns_max_active: record.sandbox_peer_spawns_max_active,
+            sandbox_peer_spawns_max_per_parent: record.sandbox_peer_spawns_max_per_parent,
         },
         slack_channel_permissions: &permissions.slack_channel_permissions,
         oauth_credentials: &permissions.oauth_credentials,

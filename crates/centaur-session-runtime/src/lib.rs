@@ -3,6 +3,7 @@ mod cleanup;
 mod codemode;
 #[cfg(test)]
 mod fake_brain;
+mod peers;
 mod retention;
 mod title_generator;
 
@@ -63,6 +64,10 @@ pub use brain::{
 };
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
+pub use peers::{
+    PEER_THREAD_KEY_PREFIX, SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome, SpawnedPeer,
+    peer_thread_key,
+};
 pub use retention::SessionEventRetentionConfig;
 pub use title_generator::SessionTitleGenerationError;
 use title_generator::{

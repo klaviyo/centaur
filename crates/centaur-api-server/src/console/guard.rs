@@ -731,6 +731,7 @@ mod tests {
             Capability::SandboxSkills,
             Capability::SandboxTasks,
             Capability::SandboxOauthApps,
+            Capability::SessionsSpawnPeer,
             Capability::ConsoleDelegate,
         ];
         for capability in catalog {

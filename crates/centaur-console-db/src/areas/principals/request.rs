@@ -103,6 +103,12 @@ pub struct PrincipalWrite {
     pub sandbox_workflows_read_enabled: Option<Option<bool>>,
     #[serde(default, deserialize_with = "present")]
     pub sandbox_workflows_write_enabled: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    pub sandbox_peer_spawns_enabled: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    pub sandbox_peer_spawns_max_active: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "present")]
+    pub sandbox_peer_spawns_max_per_parent: Option<Option<i32>>,
     /// Present (even as `null`) replaces the permission set; absent leaves it.
     #[serde(default, deserialize_with = "present")]
     pub slack_channel_permissions: Option<Option<Vec<PermissionWrite>>>,

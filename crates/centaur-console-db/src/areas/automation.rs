@@ -3310,6 +3310,9 @@ pub struct SandboxPrincipal {
     pub sandbox_sessions_read_enabled: bool,
     pub sandbox_workflows_read_enabled: bool,
     pub sandbox_workflows_write_enabled: bool,
+    pub sandbox_peer_spawns_enabled: bool,
+    pub sandbox_peer_spawns_max_active: i32,
+    pub sandbox_peer_spawns_max_per_parent: i32,
 }
 
 /// The effective state of a sandbox principal.
@@ -3366,7 +3369,9 @@ pub async fn sandbox_permissions(
     let Some(principal) = sqlx::query_as(
         "SELECT id, foreign_id, name, kind, sandbox_repo_cache, \
                 sandbox_observability_enabled, sandbox_sessions_read_enabled, \
-                sandbox_workflows_read_enabled, sandbox_workflows_write_enabled \
+                sandbox_workflows_read_enabled, sandbox_workflows_write_enabled, \
+                sandbox_peer_spawns_enabled, sandbox_peer_spawns_max_active, \
+                sandbox_peer_spawns_max_per_parent \
          FROM principals WHERE id = $1",
     )
     .bind(principal_id)
