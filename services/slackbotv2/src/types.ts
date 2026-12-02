@@ -371,6 +371,13 @@ export type SlackbotV2ThreadState = {
   provider?: string | null
   renderObligation?: SlackbotV2RenderObligation | null
   /**
+   * When the message that started this thread was deleted (ms). Its pending
+   * reply then goes to the requester's DM instead of the channel, because
+   * Slack would otherwise post it as a new top-level message. Null clears
+   * persisted state.
+   */
+  rootDeletedAt?: number | null
+  /**
    * When a user last stopped this thread (ms). An execution still being
    * handed off for a message sent before then must not run.
    */

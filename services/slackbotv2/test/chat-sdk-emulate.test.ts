@@ -1824,6 +1824,91 @@ describe('slackbotv2', () => {
     })
   })
 
+  /**
+   * Mentions the bot, deletes the mention while the turn runs, then finishes
+   * the turn. Returns the Slack calls made after the deletion.
+   */
+  async function answerAfterDeletedMention(logs: CapturedLog[], userId: string) {
+    bot = createTestBot({ logger: captureLogger(logs) })
+    codexApi.autoRespond = false
+    const text = `<@${BOT_USER_ID}> look at this callout`
+    const mention = await sendMessage(text, { event: { user: userId } })
+    expect(mention.response.status).toBe(200)
+    await waitFor(() => codexApi.streamCount === 1)
+
+    const deleted = await slack.chat.delete({ channel: CHANNEL_ID, ts: mention.ts })
+    expect(deleted.ok).toBe(true)
+    const deletion = await deliverEvent({
+      type: 'message',
+      subtype: 'message_deleted',
+      hidden: true,
+      channel: CHANNEL_ID,
+      channel_type: 'channel',
+      deleted_ts: mention.ts,
+      ts: `${Math.floor(Date.now() / 1000)}.000100`,
+      previous_message: { type: 'message', user: userId, text, ts: mention.ts }
+    })
+    expect(deletion.response.status).toBe(200)
+    await deletion.finished()
+    expect(logs.filter(log => log.event === 'slackbotv2_thread_root_deleted')).toHaveLength(1)
+    const callsBeforeAnswer = slackApi.calls.length
+
+    codexApi.emitOutputLines(threadKey(mention.ts), sampleCodexOutputLines('Private answer.'))
+    await mention.finished()
+    const posts = slackApi.calls.slice(callsBeforeAnswer).filter(call =>
+      call.method === 'chat.postMessage' || call.method === 'chat.startStream')
+    expect(posts.filter(call => stringField(call.body.channel) === CHANNEL_ID)).toEqual([])
+    return posts
+  }
+
+  it('replies in a DM, not the channel, when the mention is deleted before the answer', async () => {
+    const members = await slackBot.users.list({})
+    const testerId = members.members?.find(member => member.name === 'tester')?.id
+    expect(testerId).toBeDefined()
+    const logs: CapturedLog[] = []
+    const posts = await answerAfterDeletedMention(logs, testerId!)
+
+    expect(logs.find(log => log.event === 'slackbotv2_render_root_deleted')?.data)
+      .toMatchObject({ delivery: 'dm' })
+    const dmTexts = posts
+      .filter(call => stringField(call.body.channel)?.startsWith('D'))
+      .map(call => [
+        stringField(call.body.text) ?? '',
+        stringField(call.body.markdown_text) ?? '',
+        JSON.stringify(call.body.blocks ?? '')
+      ].join('\n'))
+      .join('\n')
+    expect(dmTexts).toContain(`Your message in <#${CHANNEL_ID}> was deleted before I finished`)
+    expect(dmTexts).toContain('Private answer.')
+  })
+
+  it('posts nothing when the mention is deleted and no DM can be opened', async () => {
+    const logs: CapturedLog[] = []
+    const posts = await answerAfterDeletedMention(logs, USER_ID)
+
+    expect(posts).toEqual([])
+    expect(logs.find(log => log.event === 'slackbotv2_render_root_deleted')?.data)
+      .toMatchObject({ delivery: 'dropped' })
+  })
+
+  it('ignores the deletion of a message the bot never handled', async () => {
+    const posted = await postUserMessage('just a regular message')
+    const deletion = await deliverEvent({
+      type: 'message',
+      subtype: 'message_deleted',
+      hidden: true,
+      channel: CHANNEL_ID,
+      channel_type: 'channel',
+      deleted_ts: posted.ts,
+      ts: `${Math.floor(Date.now() / 1000)}.000200`,
+      previous_message: { type: 'message', user: USER_ID, text: 'just a regular message', ts: posted.ts }
+    })
+    expect(deletion.response.status).toBe(200)
+    await deletion.finished()
+    expect(await bot.chat.thread(threadKey(posted.ts)).state).toBeNull()
+    expect(codexApi.creates).toHaveLength(0)
+  })
+
   it('ignores plain-text @centaur that is not a Slack mention', async () => {
     const message = await sendMessage('To mute it, send "@centaur stop".')
     await message.finished()

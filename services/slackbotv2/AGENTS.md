@@ -26,6 +26,11 @@ lifecycle, harness formatting, and durable execution state belong in `api-rs`.
 - Postgres-backed Chat SDK state and render obligations are crash-recovery
   state. A terminal execution without a delivered terminal render still needs
   recovery.
+- Never post a reply into a thread whose root message was deleted: Slack
+  posts it as a new top-level message. A `message_deleted` event for a root
+  the bot holds state for sets `rootDeletedAt`, and every reply path checks
+  it before its first visible post. The reply then goes to the requester's DM
+  with a note, or nowhere when no DM can be opened.
 - Keep Slack API side effects bounded by the existing timeout helpers. Respect
   message, block, attachment, and rate limits, including fallback text.
 - Avoid serializing raw webhook bodies on the hot path or in normal logs. Never

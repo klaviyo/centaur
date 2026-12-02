@@ -34,6 +34,13 @@ import {
 } from '@centaur/rendering'
 import { conflateChatSdkStream } from './conflate'
 import {
+  deletedRootNotice,
+  deletedThreadRoot,
+  isThreadRootDeleted,
+  privateReplyThread,
+  recordDeletedThreadRoot
+} from './deleted-root'
+import {
   buildGenerativeUiCard,
   extractGenerativeUiBlocks,
   generativeUiBlockAsCode,
@@ -786,6 +793,8 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
       }
       const lateFileTask = response.ok ? lateSlackFiles.repairFromWebhook(rawBody) : null
       if (lateFileTask) keepAlive(lateFileTask)
+      const deletedRootTask = response.ok ? recordDeletedRootFromWebhook(chat, rawBody, options) : null
+      if (deletedRootTask) keepAlive(deletedRootTask)
       outcome = response.ok ? 'success' : 'error'
       return new globalThis.Response(await response.text(), {
         headers: response.headers,
@@ -1382,6 +1391,25 @@ function slackChannelCreatedJoinInput(rawBody: string): {
     eventId: stringValue(payload.event_id),
     teamId: slackEventTeamId(payload, event) || undefined
   }
+}
+
+function recordDeletedRootFromWebhook(
+  chat: Chat<Record<string, Adapter>, SlackbotV2ThreadState>,
+  rawBody: string,
+  options: SlackbotV2Options
+): Promise<void> | null {
+  const payload = slackWebhookPayload(rawBody)
+  const root = payload ? deletedThreadRoot(slackWebhookEvent(payload)) : null
+  if (!root) return null
+  return recordDeletedThreadRoot(chat.thread(root.threadId), root, options).then(
+    () => undefined,
+    error => {
+      traceWarn(options, 'slackbotv2_thread_root_deleted_record_failed', undefined, {
+        error: errorMessage(error),
+        thread_id: root.threadId
+      })
+    }
+  )
 }
 
 function joinSlackChannelCreatedEvent(
@@ -2865,6 +2893,20 @@ async function renderExecutionAttempt(
       stopBlocks,
       generativeUi
     )
+    if (streamResult.rootDeleted) {
+      const privateReply = await deliverReplyAfterRootDeleted(
+        thread,
+        message,
+        runner.state,
+        options,
+        { afterEventId: input.afterEventId, executionId: input.executionId, threadId: input.threadId },
+        trace
+      )
+      rendered = true
+      outcome = `root_deleted_${privateReply.delivery}`
+      fallbackLastEventId = privateReply.lastEventId
+      return 'complete'
+    }
     rendered = true
     outcome = 'complete'
     let divergenceReconciled = false
@@ -2972,6 +3014,20 @@ async function renderExecutionAttempt(
       )
       return 'complete'
     }
+    if (!replaceMessageId && await isThreadRootDeleted(thread)) {
+      const privateReply = await deliverReplyAfterRootDeleted(
+        thread,
+        message,
+        runner.state,
+        options,
+        { afterEventId: input.afterEventId, executionId: input.executionId, threadId: input.threadId },
+        trace
+      )
+      rendered = true
+      outcome = `root_deleted_${privateReply.delivery}`
+      fallbackLastEventId = privateReply.lastEventId
+      return 'complete'
+    }
     const fallback = await renderFallbackFinalAnswer(
       thread,
       options,
@@ -3018,6 +3074,48 @@ async function renderExecutionAttempt(
     })
     recordRenderAttempt('live', outcome, renderStartedAtMs)
   }
+}
+
+/**
+ * Delivers a reply whose thread root was deleted. Slack would post it as a new
+ * top-level message, and a deleted message was not meant for the channel, so
+ * the person who sent it gets the answer in a DM. When no DM can be opened or
+ * written, nothing is posted.
+ */
+async function deliverReplyAfterRootDeleted(
+  thread: Thread,
+  message: SlackbotV2ApiMessage,
+  state: StateAdapter,
+  options: SlackbotV2Options,
+  source: { afterEventId: number; executionId?: string; threadId: string },
+  trace?: SlackbotV2Trace
+): Promise<{ delivery: 'dm' | 'dropped'; lastEventId: number }> {
+  let failure: string | undefined
+  try {
+    const dm = await withSlackApiTimeout(options, 'open private reply DM', () =>
+      privateReplyThread(thread, state, message.author.userId))
+    if (dm) {
+      await withSlackApiTimeout(options, 'post private reply notice', () =>
+        dm.post({ markdown: deletedRootNotice(thread.id) }))
+      const delivered = await renderFallbackFinalAnswer(
+        dm,
+        options,
+        { ...source, plainTextOnly: isPlainTextOnlyRequest(slackMessagePromptText(message)) },
+        trace
+      )
+      if (delivered) {
+        traceLog(options, 'slackbotv2_render_root_deleted', trace, { delivery: 'dm' })
+        return { delivery: 'dm', lastEventId: delivered.lastEventId }
+      }
+      failure = 'no final answer'
+    } else {
+      failure = 'adapter cannot open DMs'
+    }
+  } catch (error) {
+    failure = errorMessage(error)
+  }
+  traceWarn(options, 'slackbotv2_render_root_deleted', trace, { delivery: 'dropped', error: failure })
+  return { delivery: 'dropped', lastEventId: source.afterEventId }
 }
 
 async function* clearRejectedStickyModel(
@@ -3616,6 +3714,20 @@ async function recoverRenderObligation(
       trace,
       generativeUi
     )
+    if (streamResult.rootDeleted) {
+      const privateReply = await deliverReplyAfterRootDeleted(
+        thread,
+        obligation.message,
+        runner.state,
+        options,
+        { afterEventId: obligation.afterEventId, executionId: obligation.executionId, threadId },
+        trace
+      )
+      rendered = true
+      renderOutcome = `root_deleted_${privateReply.delivery}`
+      lastEventId = Math.max(lastEventId, privateReply.lastEventId)
+      return false
+    }
     rendered = true
     renderOutcome = 'complete'
     let divergenceReconciled = false
@@ -3688,6 +3800,20 @@ async function recoverRenderObligation(
           },
           'warn'
         )
+        return false
+      }
+      if (!replaceMessageId && await isThreadRootDeleted(thread)) {
+        const privateReply = await deliverReplyAfterRootDeleted(
+          thread,
+          obligation.message,
+          runner.state,
+          options,
+          { afterEventId: obligation.afterEventId, executionId: obligation.executionId, threadId },
+          trace
+        )
+        rendered = true
+        renderOutcome = `root_deleted_${privateReply.delivery}`
+        lastEventId = Math.max(lastEventId, privateReply.lastEventId)
         return false
       }
       const fallback = await renderFallbackFinalAnswer(
@@ -3886,6 +4012,12 @@ function renewRenderLease(
   }
 }
 
+/**
+ * How a stream render ended. `rootDeleted` means nothing was posted because
+ * the thread's root message is gone; the caller delivers the reply instead.
+ */
+type RenderStreamResult = { diverged: boolean; messageId?: string; rootDeleted?: boolean }
+
 async function renderExecutionStream(
   thread: Thread,
   stream: AsyncIterable<SlackbotV2RendererSource>,
@@ -3900,10 +4032,10 @@ async function renderExecutionStream(
    * reconcile or a failed stream neither duplicates nor drops the card.
    */
   generativeUi?: GenerativeUiCapture
-): Promise<{ diverged: boolean; messageId?: string }> {
+): Promise<RenderStreamResult> {
   const promptText = slackMessagePromptText(message)
   if (isPlainTextOnlyRequest(promptText)) {
-    await renderPlainTextExecutionStream(
+    return renderPlainTextExecutionStream(
       thread,
       stream,
       message,
@@ -3911,7 +4043,6 @@ async function renderExecutionStream(
       trace,
       assistantStatusVisible
     )
-    return { diverged: false }
   }
   const titleStartedAtMs = nowMs()
   await setAssistantTitle(thread, titleFromMessage(promptText, options.userName), options, trace)
@@ -3954,7 +4085,10 @@ async function renderExecutionStream(
     )
     // An answer that was only a json-render block leaves nothing to stream;
     // the caller still delivers the captured card.
-    if (!visibleStream) return { diverged: false }
+    if (!visibleStream) return { diverged: false, rootDeleted: await isThreadRootDeleted(thread) }
+    // Slack posts a reply to a deleted root as a new top-level message, so
+    // leave delivery to the caller once the root is gone.
+    if (await isThreadRootDeleted(thread)) return { diverged: false, rootDeleted: true }
     // Stream via the adapter (as renderRecoveredExecutionStream does) so the
     // posted message id is available for divergence reconciliation. For Slack
     // this matches thread.post(StreamingPlan): updateIntervalMs is a no-op
@@ -3985,11 +4119,10 @@ async function renderRecoveredExecutionStream(
   trace?: SlackbotV2Trace,
   /** See renderExecutionStream: the caller delivers the captured card. */
   generativeUi?: GenerativeUiCapture
-): Promise<{ diverged: boolean; messageId?: string }> {
+): Promise<RenderStreamResult> {
   const promptText = slackMessagePromptText(message)
   if (isPlainTextOnlyRequest(promptText)) {
-    await renderPlainTextExecutionStream(thread, stream, message, options, trace)
-    return { diverged: false }
+    return renderPlainTextExecutionStream(thread, stream, message, options, trace)
   }
   const titleStartedAtMs = nowMs()
   await setAssistantTitle(thread, titleFromMessage(promptText, options.userName), options, trace)
@@ -4027,7 +4160,8 @@ async function renderRecoveredExecutionStream(
         )
       )
     )
-    if (!visibleStream) return { diverged: false }
+    if (!visibleStream) return { diverged: false, rootDeleted: await isThreadRootDeleted(thread) }
+    if (await isThreadRootDeleted(thread)) return { diverged: false, rootDeleted: true }
     const sent = await thread.adapter.stream!(
       thread.id,
       visibleStream,
@@ -4206,7 +4340,7 @@ async function renderPlainTextExecutionStream(
   options: SlackbotV2Options,
   trace?: SlackbotV2Trace,
   assistantStatusVisible = false
-): Promise<void> {
+): Promise<RenderStreamResult> {
   const fallback = new SlackRenderFallback()
   const titleStartedAtMs = nowMs()
   await setAssistantTitle(
@@ -4248,7 +4382,10 @@ async function renderPlainTextExecutionStream(
       chars: text.length
     })
     // A stop that ended the turn before any answer posts nothing.
-    if (text) await thread.post(text)
+    if (!text) return { diverged: false }
+    if (await isThreadRootDeleted(thread)) return { diverged: false, rootDeleted: true }
+    await thread.post(text)
+    return { diverged: false }
   } finally {
     await closeAssistantStatus(thread, statusTracker, options, trace)
   }
