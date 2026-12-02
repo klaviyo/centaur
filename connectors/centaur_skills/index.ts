@@ -19,7 +19,7 @@ export interface Skill {
   name: string;
   /** When to use the skill, as shown in the catalog. */
   description: string;
-  /** `private`: only the author and editors see it. `shared`: every Console user sees it. */
+  /** `private`: only the author, editors and readers see it. `shared`: every Console user sees it. */
   visibility: "private" | "shared";
   /** Whether agents see the name and description in their system prompt; unlisted skills are found by search. */
   listed_in_prompt: boolean;
@@ -47,6 +47,16 @@ export interface SkillEditor {
 export interface EditorList {
   id: string;
   editors: SkillEditor[];
+  /** Pass this to `edit` as `lock_version` to reject a concurrent change. */
+  lock_version: number;
+}
+
+/** The read-access state of one skill, visible only to its owner. */
+export interface ReaderList {
+  id: string;
+  visibility: "private" | "shared";
+  /** Console users granted read access; disabled users keep their grant until removed. */
+  readers: SkillEditor[];
   /** Pass this to `edit` as `lock_version` to reject a concurrent change. */
   lock_version: number;
 }
@@ -212,7 +222,7 @@ export async function share(args: { identifier: string }, ctx: Ctx): Promise<{ s
   };
 }
 
-/** Make a skill the caller owns private again, by OID: only its author and editors keep access. */
+/** Make a skill the caller owns private again, by OID: only its author, editors and readers keep access. */
 export async function unshare(args: { identifier: string }, ctx: Ctx): Promise<{ skill: Skill }> {
   return {
     skill: dataObject(
@@ -259,6 +269,53 @@ export async function remove_editor(
   if (!user) throw new Error("user email or OID must not be empty");
   return dataObject(
     await request(ctx, `${skillPath(args.identifier)}/editors`, {
+      method: "DELETE",
+      data: { data: { user } },
+    }),
+  );
+}
+
+/**
+ * List the readers of a skill the caller owns, by OID. Readers can find and read a private skill
+ * but cannot edit it; only the owner sees this list.
+ */
+export async function list_readers(
+  args: { identifier: string },
+  ctx: Ctx,
+): Promise<ReaderList> {
+  return dataObject(await request(ctx, `${skillPath(args.identifier)}/readers`));
+}
+
+/**
+ * Grant read access to a skill the caller owns: an exact Console user email or a `usr_...` OID of an
+ * active user. Idempotent. Returns the skill's reader list.
+ */
+export async function add_reader(
+  args: { identifier: string; user: string },
+  ctx: Ctx,
+): Promise<ReaderList> {
+  const user = args.user.trim();
+  if (!user) throw new Error("user email or OID must not be empty");
+  return dataObject(
+    await request(ctx, `${skillPath(args.identifier)}/readers`, {
+      method: "POST",
+      data: { data: { user } },
+    }),
+  );
+}
+
+/**
+ * Revoke a user's read access to a skill the caller owns: an exact Console user email or a
+ * `usr_...` OID. Idempotent, and also removes a disabled user's grant. Returns the reader list.
+ */
+export async function remove_reader(
+  args: { identifier: string; user: string },
+  ctx: Ctx,
+): Promise<ReaderList> {
+  const user = args.user.trim();
+  if (!user) throw new Error("user email or OID must not be empty");
+  return dataObject(
+    await request(ctx, `${skillPath(args.identifier)}/readers`, {
       method: "DELETE",
       data: { data: { user } },
     }),

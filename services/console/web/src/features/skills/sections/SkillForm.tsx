@@ -21,6 +21,7 @@ const schema = z.object({
   instructions: z.string().trim().min(1, "can't be blank"),
   listed_in_prompt: z.boolean(),
   editor_ids: z.array(z.string()),
+  reader_ids: z.array(z.string()),
 });
 
 type SkillFormValues = z.infer<typeof schema>;
@@ -35,6 +36,7 @@ function skillFormValues(skill: Skill): SkillFormValues {
     instructions: skill.instructions,
     listed_in_prompt: skill.listed_in_prompt,
     editor_ids: skill.editors.map((editor) => editor.id),
+    reader_ids: skill.readers.map((reader) => reader.id),
   };
 }
 
@@ -53,7 +55,7 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
     resolver: zodResolver(schema),
     defaultValues: skill
       ? skillFormValues(skill)
-      : { name: "", description: "", instructions: NEW_SKILL_INSTRUCTIONS, listed_in_prompt: false, editor_ids: [] },
+      : { name: "", description: "", instructions: NEW_SKILL_INSTRUCTIONS, listed_in_prompt: false, editor_ids: [], reader_ids: [] },
   });
   const errors = form.formState.errors;
   const serverError = errors.root?.server?.message;
@@ -66,7 +68,15 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
       listed_in_prompt: values.listed_in_prompt,
     };
     if (skill) input.lock_version = skill.lock_version;
-    if (canManageEditors) input.editor_ids = values.editor_ids;
+    if (canManageEditors) {
+      input.editor_ids = values.editor_ids;
+      const currentReaderIds = new Set(skill?.readers.map((reader) => reader.id) ?? []);
+      const readersChanged = values.reader_ids.length !== currentReaderIds.size
+        || values.reader_ids.some((id) => !currentReaderIds.has(id));
+      // An unchanged grant may now belong to a disabled account. Leaving the
+      // field out preserves it without treating a content edit as a new grant.
+      if (!skill || readersChanged) input.reader_ids = values.reader_ids;
+    }
     try {
       await onSubmit(input);
     } catch (error) {
@@ -136,6 +146,16 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
         </div>
       )}
 
+      {canManageEditors && (
+        <Controller
+          control={form.control}
+          name="reader_ids"
+          render={({ field }) => (
+            <EditorPicker value={field.value} onChange={field.onChange} current={skill?.readers ?? []} readers />
+          )}
+        />
+      )}
+
       <Controller
         control={form.control}
         name="instructions"
@@ -174,10 +194,12 @@ function EditorPicker({
   value,
   onChange,
   current,
+  readers = false,
 }: {
   value: string[];
   onChange: (ids: string[]) => void;
   current: SkillUser[];
+  readers?: boolean;
 }) {
   const candidates = useEditorCandidates(true);
   const options = useMemo<UserOption[]>(() => {
@@ -190,7 +212,7 @@ function EditorPicker({
 
   return (
     <div>
-      <p className="mb-2 block text-sm font-medium">Editors</p>
+      <p className="mb-2 block text-sm font-medium">{readers ? "Readers" : "Editors"}</p>
       {candidates.isError && (
         <ErrorAlert className="mb-2 max-w-xl">Could not load console users: {errorMessage(candidates.error)}</ErrorAlert>
       )}
@@ -199,14 +221,15 @@ function EditorPicker({
           options={options}
           value={value}
           onChange={onChange}
-          label="Editors"
+          label={readers ? "Readers" : "Editors"}
           placeholder="Search console users by name or email"
-          emptyText="No additional editors."
+          emptyText={readers ? "No additional readers." : "No additional editors."}
         />
       </div>
       <p className="mt-2 text-xs text-muted-foreground">
-        Editors can read and update this skill. Their names and emails are visible to anyone who can view the skill.
-        Only you can manage editors, visibility, or archiving.
+        {readers
+          ? "Readers can view private skills but cannot edit them. Only you can see and manage the reader list."
+          : "Editors can read and update this skill. Their names and emails are visible to anyone who can view the skill. Only you can manage editors, visibility, or archiving."}
       </p>
     </div>
   );

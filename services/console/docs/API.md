@@ -1585,7 +1585,7 @@ Console stores and validates `name`, `description`, and Markdown `instructions` 
 
 ### Sandbox Operations
 
-These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as an editor, and every public skill. Other principals can see public skills only. Mutations require an active Console user linked to the sandbox principal. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, or archive the skill.
+These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as a reader or editor, and every public skill. Other principals can see public skills only. Mutations require an active Console user linked to the sandbox principal. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, or archive the skill.
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
@@ -1600,8 +1600,18 @@ These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy
 | `GET` | `/api/v1/sandbox/skills/:id/editors` | List editors for any visible skill by exact name or OID. |
 | `POST` | `/api/v1/sandbox/skills/:id/editors` | Add an editor to an owned skill OID using an exact email or `usr_...` OID in `data.user`. |
 | `DELETE` | `/api/v1/sandbox/skills/:id/editors` | Remove an editor from an owned skill OID using an exact email or `usr_...` OID in `data.user`. |
+| `GET` | `/api/v1/sandbox/skills/:id/readers` | Owner-only list of explicit readers, using a skill OID. |
+| `POST` | `/api/v1/sandbox/skills/:id/readers` | Owner-only, idempotent read grant for an active user; exact email or `usr_...` OID in `data.user`. |
+| `DELETE` | `/api/v1/sandbox/skills/:id/readers` | Owner-only, idempotent removal of a read grant using `data.user`; disabled users can also be removed. |
 
-Editor responses include each editor's OID, email, name, and account status, plus the skill's current `lock_version`. The editor list follows skill visibility: every principal that can read a shared skill can also read its editor list, while a private skill's list remains visible only to its owner and editors. Adding an editor is idempotent. Catalog responses include the skill ID and a checksum over the generated document. Read responses set `Cache-Control: no-store`.
+Readers can list, search, and read private skills, but cannot edit, archive,
+change visibility, or manage access. Read grants and editor assignments are
+additive; removing a reader grant does not remove edit access. Public skills
+remain globally readable. Reader membership is visible only to the owner.
+ACL changes take effect on the next catalog request; already-read content is
+not recalled. The same permissions apply to Console detail pages and My Skills.
+
+Editor responses include each editor's OID, email, name, and account status, plus the skill's current `lock_version`. The editor list follows skill visibility: every principal that can read a shared skill can also read its editor list, while a private skill's list remains visible only to its owner, readers, and editors. Adding an editor is idempotent. Catalog responses include the skill ID and a checksum over the generated document. Read responses set `Cache-Control: no-store`.
 
 ## Proxies
 
@@ -2389,17 +2399,17 @@ admin-only.
 ### Console skills
 
 Any active user. Visibility matches the agent catalog:
-every public skill plus the caller's own and edited skills; any other skill is
-a `404`. Owners and editors can update content. Only the owner can manage
-editors, share, or archive; an admin can also make any public skill private
+every public skill plus the caller's own, edited, and read skills; any other
+skill is a `404`. Owners and editors can update content; readers can only read.
+Only the owner can manage readers, editors, share, or archive; an admin can also make any public skill private
 (moderation).
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
-| `GET` | `/api/v1/console/skills` | List. `tab=directory` (default, active public skills) or `tab=mine` (skills the caller owns or edits). Optional `q` does a full-text search within the tab. Ordered by `updated_at` desc. No pagination. |
+| `GET` | `/api/v1/console/skills` | List. `tab=directory` (default, active public skills) or `tab=mine` (skills the caller owns, edits, or reads). Optional `q` does a full-text search within the tab. Ordered by `updated_at` desc. No pagination. |
 | `GET` | `/api/v1/console/skills/:id` | Read a visible skill by `skl_...` OID. |
-| `POST` | `/api/v1/console/skills` | Create from `data.name`, `data.description`, `data.instructions`, optional `data.listed_in_prompt` (default `false`), and optional `data.editor_ids` (user OIDs). New skills are public. Returns `201`. |
-| `PUT`/`PATCH` | `/api/v1/console/skills/:id` | Update an owned or editable skill, including `data.listed_in_prompt` (omitted keeps it). Send `data.lock_version` from the last read; a stale version returns `409` with `details.reason = "stale"`. `data.editor_ids` replaces the editor list for owners (ignored for editors; omitted keeps it). |
+| `POST` | `/api/v1/console/skills` | Create from `data.name`, `data.description`, `data.instructions`, optional `data.listed_in_prompt` (default `false`), optional `data.editor_ids` (user OIDs), and optional `data.reader_ids` (user OIDs). New skills are public. Returns `201`. |
+| `PUT`/`PATCH` | `/api/v1/console/skills/:id` | Update an owned or editable skill, including `data.listed_in_prompt` (omitted keeps it). Send `data.lock_version` from the last read; a stale version returns `409` with `details.reason = "stale"`. `data.editor_ids` replaces the editor list for owners (ignored for editors; omitted keeps it). `data.reader_ids` does the same for readers: owner-only, and omitting it keeps the existing grants. |
 | `DELETE` | `/api/v1/console/skills/:id` | Archive an owned skill. Returns `204`. The name becomes reusable. |
 | `POST` | `/api/v1/console/skills/:id/share` | Make an owned skill public. |
 | `POST` | `/api/v1/console/skills/:id/unshare` | Make an owned skill private. An admin can do this to any public skill. |
@@ -2411,9 +2421,10 @@ List rows contain `id`, `name`, `description`, `visibility` (`private` or `share
 - `content_html`: the instructions rendered as a sanitized GitHub-flavoured subset. Every source character is HTML-escaped, only `http(s)` links are kept, and only the tags `a blockquote br code del div em h1-h4 li ol p pre strong table tbody td th thead tr ul` and the attributes `class href rel target` survive.
 - `lock_version`, `checksum`, and `created_at`.
 - `editors`: active editors, ordered by email.
+- `readers`: explicit readers, ordered by email (disabled users included so the owner can remove them). Only the owner receives it; everyone else gets `[]`.
 - `viewer`: `{owner, can_edit, can_manage, can_unshare}`.
 
-Validation failures return `422` with per-field `details` (`name`, `description`, `instructions`, `editors`), e.g. `editors: ["include an unavailable user"]` for an unknown, inactive, or owner OID.
+Validation failures return `422` with per-field `details` (`name`, `description`, `instructions`, `editors`, `readers`), e.g. `editors: ["include an unavailable user"]` or `readers: ["include an unavailable user"]` for an unknown, inactive, malformed, or owner OID. The whole save is rejected.
 
 ### Personal SSH key
 
