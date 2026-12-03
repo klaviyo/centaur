@@ -2083,14 +2083,20 @@ impl SessionRuntime {
                     .await;
                 return Err(error);
             }
-            let requester_principal_id = match self
-                .resolve_requester_principal(
+            let requester = if is_peer_thread_key(thread_key) {
+                self.store
+                    .peer_execution_requester(thread_key.as_str(), &execution.execution_id)
+                    .await
+                    .map_err(SessionRuntimeError::Store)
+            } else {
+                self.resolve_requester_principal(
                     thread_key,
                     Some(&execution.execution_id),
                     requester_metadata.as_ref(),
                 )
                 .await
-            {
+            };
+            let requester_principal_id = match requester {
                 Ok(requester_principal_id) => requester_principal_id,
                 Err(error) => {
                     self.record_execution_failure(thread_key, &execution.execution_id, &error)
@@ -6515,7 +6521,7 @@ async fn record_max_duration_failure(
     Ok(())
 }
 
-/// Unbind the turn's requester from a Linear thread's proxy once the turn
+/// Unbind the turn's requester from a Linear or peer thread's proxy once the turn
 /// ends, however it ends: every path that records a terminal execution calls
 /// this. Everyone who comments on an issue shares its sandbox, so a process one
 /// person's turn left running must not keep making proxied calls with that
@@ -6565,7 +6571,7 @@ fn spawn_turn_requester_release(ctx: RuntimeContext, thread_key: ThreadKey) {
 }
 
 fn unbinds_requester_at_turn_end(thread_key: &ThreadKey) -> bool {
-    thread_key.as_str().starts_with("linear:")
+    is_peer_thread_key(thread_key) || thread_key.as_str().starts_with("linear:")
 }
 
 /// The thread's proxy-binding lock, for threads whose requester is unbound at
@@ -16127,6 +16133,54 @@ mod adoption_tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_ne!(status, "queued", "the replay dispatched the queued turn");
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_releases_inherited_requester_at_turn_end() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with(&store, backend.clone());
+        let parent = peer_parent(&runtime, "prn_channel").await;
+        let limits = peer_limits(4, 10);
+        let input = spawn_input("prn_channel", &parent, "once", limits);
+        let PeerSpawnPreparation::Ready(prepared) =
+            runtime.prepare_peer_spawn(input).await.unwrap()
+        else {
+            panic!("expected a new peer");
+        };
+        let outcome = runtime
+            .admit_peer_spawn(&prepared, Some("prn_requester"), limits)
+            .await
+            .unwrap();
+        runtime.dispatch_peer_spawn(&prepared, &outcome).await;
+        let peer = spawned_peer(outcome);
+        wait_for_event(&store, &peer.thread_key, "session.execution_started").await;
+        stdout
+            .write_all(&completed_output_bytes("Done."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &peer.thread_key, "session.execution_completed").await;
+        assert_eq!(
+            backend.created_specs()[0]
+                .iron_control_requester_principal
+                .as_deref(),
+            Some("prn_requester")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.proxy_ensures().is_empty() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("turn end unbinds the peer requester");
+        let ensures = backend.proxy_ensures();
+        assert_eq!(ensures.last().unwrap().2, None);
         reset_test_store(&store).await;
     }
 

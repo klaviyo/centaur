@@ -204,7 +204,7 @@ impl SessionRuntime {
             PeerSpawnPreparation::Ready(prepared) => prepared,
             PeerSpawnPreparation::Decided(outcome) => return Ok(outcome),
         };
-        let outcome = self.admit_peer_spawn(&prepared, limits).await?;
+        let outcome = self.admit_peer_spawn(&prepared, None, limits).await?;
         self.dispatch_peer_spawn(&prepared, &outcome).await;
         Ok(outcome)
     }
@@ -350,6 +350,7 @@ impl SessionRuntime {
     pub async fn admit_peer_spawn(
         &self,
         prepared: &PreparedPeerSpawn,
+        requester_principal: Option<&str>,
         limits: PeerSpawnLimits,
     ) -> Result<SpawnPeerOutcome, SessionRuntimeError> {
         let request = PeerSpawnRequest {
@@ -367,6 +368,7 @@ impl SessionRuntime {
                 &request,
                 limits,
                 PeerExecutionSeed {
+                    requester_principal,
                     brief: &prepared.brief,
                     brief_message_id: &prepared.brief_message_id,
                     peer_metadata: prepared.peer_metadata.clone(),

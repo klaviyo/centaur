@@ -271,9 +271,16 @@ async fn sandbox_spawn_peer(
             }
             return replay_or_disabled(&runtime, input.clone()).await;
         }
+        // Bind the delegated identity to both the signed token and the current
+        // proxy assignment. An earlier turn's token cannot borrow a new requester.
+        let requester = policy.requester_principal_id.map(model::Principal::oid);
+        if requester != context.claims.requester {
+            return Ok(unassigned());
+        }
         let outcome: Result<SpawnPeerOutcome, Option<ApiError>> = runtime
             .admit_peer_spawn(
                 &prepared,
+                requester.as_deref(),
                 PeerSpawnLimits {
                     max_active_per_principal: i64::from(policy.sandbox_peer_spawns_max_active),
                     max_per_parent: i64::from(policy.sandbox_peer_spawns_max_per_parent),

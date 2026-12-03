@@ -73,6 +73,8 @@ impl PeerSpawnRequest<'_> {
 /// The peer's brief and first execution, written with the spawn row.
 #[derive(Clone, Debug)]
 pub struct PeerExecutionSeed<'a> {
+    /// Authenticated requester bound to the parent proxy at admission.
+    pub requester_principal: Option<&'a str>,
     /// The brief, stored under this message ID. Nothing has run on the peer
     /// before admission, so a brief an earlier refused attempt left is
     /// replaced, and the peer always starts on the admitted request's brief.
@@ -291,7 +293,9 @@ impl PgSessionStore {
             }
             Err(error) => return Err(error.into()),
         };
-        let Some(row) = record_started(&mut tx, request, &execution_id).await? else {
+        let Some(row) =
+            record_started(&mut tx, request, &execution_id, seed.requester_principal).await?
+        else {
             return Ok(PeerSpawnAdmission::KeyConflict);
         };
         tx.commit().await?;
@@ -313,6 +317,24 @@ impl PgSessionStore {
         .bind(execution_id)
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    /// The requester of this exact admitted execution, including after recovery.
+    /// Legacy and requester-less admissions carry no delegated authority.
+    pub async fn peer_execution_requester(
+        &self,
+        child_thread_key: &str,
+        execution_id: &str,
+    ) -> Result<Option<String>, SessionStoreError> {
+        Ok(sqlx::query_scalar(
+            "select requester_principal from session_peer_spawns \
+             where child_thread_key = $1 and execution_id = $2 and state = 'started'",
+        )
+        .bind(child_thread_key)
+        .bind(execution_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
     }
 
     async fn begin_admission(&self) -> Result<Transaction<'static, Postgres>, SessionStoreError> {
@@ -354,15 +376,17 @@ async fn record_started(
     tx: &mut Transaction<'_, Postgres>,
     request: &PeerSpawnRequest<'_>,
     execution_id: &str,
+    requester_principal: Option<&str>,
 ) -> Result<Option<PeerSpawnRow>, SessionStoreError> {
     Ok(sqlx::query_as::<_, PeerSpawnRow>(&format!(
         "insert into session_peer_spawns \
              (principal, parent_thread_key, child_thread_key, idempotency_key, \
-              request_digest, state, execution_id) \
-         values ($1, $2, $3, $4, $5, 'started', $6) \
+              request_digest, state, execution_id, requester_principal) \
+         values ($1, $2, $3, $4, $5, 'started', $6, $7) \
          on conflict (parent_thread_key, idempotency_key) do update set \
              principal = excluded.principal, child_thread_key = excluded.child_thread_key, \
              request_digest = excluded.request_digest, state = 'started', \
+             requester_principal = excluded.requester_principal, \
              execution_id = excluded.execution_id, error = null, updated_at = now() \
          where session_peer_spawns.state <> 'started' \
          returning {SPAWN_COLUMNS}"
@@ -373,6 +397,7 @@ async fn record_started(
     .bind(request.idempotency_key)
     .bind(request.request_digest)
     .bind(execution_id)
+    .bind(requester_principal)
     .fetch_optional(&mut **tx)
     .await?)
 }
@@ -642,6 +667,7 @@ mod tests {
                 &spawn.request(),
                 limits,
                 PeerExecutionSeed {
+                    requester_principal: None,
                     brief: &brief,
                     brief_message_id: &message_id,
                     peer_metadata: json!({ "name": text }),

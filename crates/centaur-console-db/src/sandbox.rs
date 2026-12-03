@@ -34,6 +34,7 @@ pub async fn find_console_proxy(pool: &PgPool, oid: &str) -> Result<Option<Conso
 /// A principal's peer-spawn setting, as admission must see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct PeerSpawnPolicy {
+    pub requester_principal_id: Option<i64>,
     pub sandbox_peer_spawns_enabled: bool,
     pub sandbox_peer_spawns_max_active: i32,
     pub sandbox_peer_spawns_max_per_parent: i32,
@@ -56,7 +57,7 @@ pub async fn lock_peer_spawn_policy(
         return Ok(None);
     };
     Ok(sqlx::query_as(
-        "SELECT p.sandbox_peer_spawns_enabled, p.sandbox_peer_spawns_max_active, \
+        "SELECT x.requester_principal_id, p.sandbox_peer_spawns_enabled, p.sandbox_peer_spawns_max_active, \
                 p.sandbox_peer_spawns_max_per_parent \
          FROM proxies x JOIN principals p ON p.id = x.principal_id \
          WHERE x.id = $1 AND p.id = $2 \

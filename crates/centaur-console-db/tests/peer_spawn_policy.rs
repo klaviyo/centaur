@@ -90,6 +90,7 @@ async fn a_disable_waits_for_the_spawn_being_admitted_and_later_spawns_see_it() 
     assert_eq!(
         policy,
         Some(PeerSpawnPolicy {
+            requester_principal_id: None,
             sandbox_peer_spawns_enabled: true,
             sandbox_peer_spawns_max_active: 4,
             sandbox_peer_spawns_max_per_parent: 10,
