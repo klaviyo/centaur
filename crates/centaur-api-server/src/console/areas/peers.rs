@@ -45,11 +45,71 @@ use crate::{
 
 /// Routes under `/api/v1/sandbox`.
 pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
-    routes.sandbox(
-        "/peers",
-        post(sandbox_spawn_peer),
-        Capability::SessionsSpawnPeer,
-    )
+    routes
+        .sandbox(
+            "/peers",
+            post(sandbox_spawn_peer),
+            Capability::SessionsSpawnPeer,
+        )
+        .sandbox(
+            "/peers/stop",
+            post(sandbox_stop_peers),
+            Capability::SessionsStopPeer,
+        )
+}
+
+/// Require an explicit selection. An empty body must never stop every peer.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StopPeersBody {
+    One { execution_id: String },
+    All { all: bool },
+}
+
+async fn sandbox_stop_peers(
+    State(state): State<AppState>,
+    context: SandboxContext,
+    Json(body): Json<StopPeersBody>,
+) -> Result<Response, ApiError> {
+    let execution = match &body {
+        StopPeersBody::All { all: true } => None,
+        StopPeersBody::One { execution_id } if !execution_id.trim().is_empty() => {
+            Some(execution_id.as_str())
+        }
+        _ => {
+            return Err(ApiError::BadRequest(
+                "select an execution_id or all=true".into(),
+            ));
+        }
+    };
+    let Some(proxy) = &context.proxy else {
+        return Ok(unassigned());
+    };
+    let Some(principal_id) = proxy.principal_id else {
+        return Ok(unassigned());
+    };
+    let runtime = state.runtime()?;
+    let sandbox = &context.claims.sandbox_id;
+    let Some(parent) = runtime.session_for_sandbox(sandbox).await? else {
+        return Ok(unassigned());
+    };
+    let principal = model::Principal::oid(principal_id);
+    let peers = runtime
+        .stop_peers(&parent.thread_key, sandbox, &principal, execution)
+        .await?;
+    if execution.is_some() && peers.is_empty() {
+        return Ok(denied(
+            StatusCode::NOT_FOUND,
+            "peer_not_found",
+            "no such peer for this parent",
+        ));
+    }
+    Ok(no_store(
+        Json(DataPayload {
+            data: json!({ "peers": peers }),
+        })
+        .into_response(),
+    ))
 }
 
 /// A spawn request. It carries only the peer's content and the caller's

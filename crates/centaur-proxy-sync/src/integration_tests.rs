@@ -943,6 +943,7 @@ async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
     assert_eq!(
         claims["capabilities"],
         json!([
+            "sessions.stop_peer",
             "slack.proxy",
             "sandbox.permissions",
             "sandbox.skills",

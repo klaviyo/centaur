@@ -964,7 +964,11 @@ impl SessionRuntime {
         })
     }
 
-    async fn claim_stdout_owner(&self, execution_id: &str) -> Result<(), SessionRuntimeError> {
+    async fn claim_stdout_owner(
+        &self,
+        thread_key: &ThreadKey,
+        execution_id: &str,
+    ) -> Result<(), SessionRuntimeError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
@@ -977,12 +981,13 @@ impl SessionRuntime {
                 "execution {execution_id} stdout is owned by another control plane process"
             )));
         }
-        spawn_stdout_owner_renewer(self.context(), execution_id.to_owned());
+        spawn_stdout_owner_renewer(self.context(), thread_key.clone(), execution_id.to_owned());
         Ok(())
     }
 
     async fn claim_expired_stdout_owner(
         &self,
+        thread_key: &ThreadKey,
         execution_id: &str,
     ) -> Result<bool, SessionRuntimeError> {
         let claimed = self
@@ -990,7 +995,7 @@ impl SessionRuntime {
             .claim_expired_stdout_owner(execution_id, &self.stdout_owner_id, STDOUT_OWNER_LEASE)
             .await?;
         if claimed {
-            spawn_stdout_owner_renewer(self.context(), execution_id.to_owned());
+            spawn_stdout_owner_renewer(self.context(), thread_key.clone(), execution_id.to_owned());
         }
         Ok(claimed)
     }
@@ -2001,7 +2006,7 @@ impl SessionRuntime {
             // this execution's failure, which requires that ownership. An
             // unrecorded error would leave the row running with no sandbox
             // until the orphan scan's grace expires.
-            if let Err(error) = self.claim_stdout_owner(&execution.execution_id).await {
+            if let Err(error) = self.claim_stdout_owner(thread_key, &execution.execution_id).await {
                 self.handle_stdout_claim_failure(thread_key, &execution.execution_id, &error)
                     .await;
                 return Err(error);
@@ -4331,7 +4336,10 @@ impl SessionRuntime {
             .await;
             return Ok(OrphanAdoption::Failed);
         }
-        if !self.claim_expired_stdout_owner(execution_id).await? {
+        if !self
+            .claim_expired_stdout_owner(thread_key, execution_id)
+            .await?
+        {
             // Deferrals repeat on every periodic scan while another control
             // plane pumps the execution; only the first observation is worth
             // an info log and a durable event.
@@ -6428,7 +6436,7 @@ fn spawn_max_duration_failure(
     });
 }
 
-fn spawn_stdout_owner_renewer(ctx: RuntimeContext, execution_id: String) {
+fn spawn_stdout_owner_renewer(ctx: RuntimeContext, thread_key: ThreadKey, execution_id: String) {
     tokio::spawn(async move {
         loop {
             sleep(STDOUT_OWNER_RENEW_INTERVAL).await;
@@ -6437,7 +6445,15 @@ fn spawn_stdout_owner_renewer(ctx: RuntimeContext, execution_id: String) {
                 .renew_stdout_owner(&execution_id, &ctx.stdout_owner_id, STDOUT_OWNER_LEASE)
                 .await
             {
-                Ok(true) => {}
+                Ok(true) => {
+                    if is_peer_thread_key(&thread_key)
+                        && !ctx.dispatching_executions.contains(&execution_id)
+                        && let Err(error) =
+                            deliver_peer_stop(&ctx, &thread_key, &execution_id).await
+                    {
+                        warn!(%thread_key, %execution_id, %error, "peer stop delivery will retry");
+                    }
+                }
                 Ok(false) => break,
                 Err(error) => {
                     warn!(
@@ -6453,6 +6469,35 @@ fn spawn_stdout_owner_renewer(ctx: RuntimeContext, execution_id: String) {
             }
         }
     });
+}
+
+/// Only the current stdout owner sends the interrupt, after the initial input
+/// was delivered. Recovery picks up the durable request on its next renewal.
+async fn deliver_peer_stop(
+    ctx: &RuntimeContext,
+    thread_key: &ThreadKey,
+    execution_id: &str,
+) -> Result<(), SessionRuntimeError> {
+    if let Some(sandbox) = ctx
+        .store
+        .stopping_peer_sandbox(thread_key, execution_id)
+        .await?
+    {
+        let pipe = ctx
+            .sandbox_pipes
+            .get(&sandbox)
+            .map(|entry| entry.value().clone());
+        if let Some(pipe) = pipe {
+            let lines = [interrupt_input_line(thread_key, "Stopped by parent")];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                write_input_lines(&pipe, &lines, thread_key, execution_id, Some(&sandbox)),
+            )
+            .await
+            .map_err(|_| SessionRuntimeError::BadRequest("peer interrupt timed out".into()))??;
+        }
+    }
+    Ok(())
 }
 
 async fn record_max_duration_failure(
@@ -11211,9 +11256,13 @@ mod adoption_tests {
         .expect("timed out waiting for sandbox IO opens");
     }
 
-    async fn claim_test_stdout_owner(runtime: &SessionRuntime, execution_id: &str) {
+    async fn claim_test_stdout_owner(
+        runtime: &SessionRuntime,
+        thread_key: &ThreadKey,
+        execution_id: &str,
+    ) {
         runtime
-            .claim_stdout_owner(execution_id)
+            .claim_stdout_owner(thread_key, execution_id)
             .await
             .expect("claim test stdout owner");
     }
@@ -14473,7 +14522,7 @@ mod adoption_tests {
         backend.push_io(io).await;
 
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-recorded")
             .await
@@ -14528,7 +14577,7 @@ mod adoption_tests {
         backend.push_io(second_io).await;
 
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-reattach")
             .await
@@ -14661,7 +14710,7 @@ mod adoption_tests {
         backend.push_io(first_io).await;
 
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-created")
             .await
@@ -14706,7 +14755,7 @@ mod adoption_tests {
         let (io, stdout, _stdin) = mock_io();
         backend.push_io(io).await;
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-created-dead")
             .await
@@ -14746,7 +14795,7 @@ mod adoption_tests {
         let (io, stdout, _stdin) = mock_io();
         backend.push_io(io).await;
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-replaced")
             .await
@@ -14804,7 +14853,7 @@ mod adoption_tests {
             .then(|| DispatchingExecution::new(&runtime.dispatching_executions, &execution_id));
         // The dispatch holds stdout ownership by the time the pump would fail
         // the execution, even when the pump found it still queued.
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-undelivered")
             .await
@@ -14921,7 +14970,7 @@ mod adoption_tests {
         backend.push_io(io).await;
 
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-gone")
             .await
@@ -15776,7 +15825,7 @@ mod adoption_tests {
             ThreadKey::parse(format!("test:handoff-fence-{}", uuid::Uuid::new_v4())).unwrap();
         let execution_id = orphaned_execution(&store, &thread_key, Some("sbx-mock"), true).await;
         let error = runtime
-            .claim_stdout_owner(&execution_id)
+            .claim_stdout_owner(&thread_key, &execution_id)
             .await
             .expect_err("claims after shutdown must be rejected");
         assert!(
@@ -16181,6 +16230,63 @@ mod adoption_tests {
         .expect("turn end unbinds the peer requester");
         let ensures = backend.proxy_ensures();
         assert_eq!(ensures.last().unwrap().2, None);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parent_stop_interrupts_a_running_peer_and_waits_for_terminal_output() {
+        use tokio::io::AsyncBufReadExt;
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with(&store, backend);
+        let parent = peer_parent(&runtime, "prn_parent").await;
+        let peer = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input("prn_parent", &parent, "one", peer_limits(2, 2)))
+                .await
+                .unwrap(),
+        );
+        let mut lines = tokio::io::BufReader::new(stdin).lines();
+        let _brief = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let result = runtime
+            .stop_peers(&parent, "asbx-parent", "prn_parent", None)
+            .await
+            .unwrap();
+        assert_eq!(result[0].status, "stop_requested");
+        // Drive the owner tick directly; the mock pump has a short idle deadline.
+        deliver_peer_stop(&runtime.context(), &peer.thread_key, &peer.execution_id)
+            .await
+            .unwrap();
+        let line = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["type"],
+            "interrupt"
+        );
+        stdout.write_all(b"{\"type\":\"turn.completed\",\"turn\":{\"id\":\"turn-1\",\"status\":\"interrupted\"}}\n").await.unwrap();
+        wait_for_event(&store, &peer.thread_key, "session.execution_cancelled").await;
+        let status = runtime
+            .stop_peers(
+                &parent,
+                "asbx-parent",
+                "prn_parent",
+                Some(&peer.execution_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status[0].status, "cancelled");
         reset_test_store(&store).await;
     }
 

@@ -195,6 +195,9 @@ async fn sandbox_secret(
     {
         capabilities.push("sessions.spawn_peer");
     }
+    if token.binding.is_none() {
+        capabilities.push("sessions.stop_peer");
+    }
     capabilities.extend(SANDBOX_API_CAPABILITIES);
     if proxy.console_delegate() {
         capabilities.push("console.delegate");

@@ -73,6 +73,7 @@ pub(crate) enum Capability {
     /// proxy-sync grants it while the principal allows peer spawns; the
     /// handler re-checks that setting and the limits on every request.
     SessionsSpawnPeer,
+    SessionsStopPeer,
     // A sandbox credential that may act as the linked active Console admin.
     ConsoleDelegate,
 }
@@ -127,6 +128,7 @@ impl Capability {
             Self::SandboxTasks => "sandbox.tasks",
             Self::SandboxOauthApps => "sandbox.oauth_apps",
             Self::SessionsSpawnPeer => "sessions.spawn_peer",
+            Self::SessionsStopPeer => "sessions.stop_peer",
             Self::ConsoleDelegate => "console.delegate",
         }
     }
@@ -134,7 +136,7 @@ impl Capability {
     /// Parses a sandbox token capability name. Unknown names are ignored so a
     /// newer proxy-sync can add one without breaking an older api-rs.
     pub(crate) fn from_str(name: &str) -> Option<Self> {
-        const ALL: [Capability; 23] = [
+        const ALL: [Capability; 24] = [
             Capability::SessionsRead,
             Capability::SessionsWrite,
             Capability::SessionsSandboxRelease,
@@ -157,6 +159,7 @@ impl Capability {
             Capability::SandboxTasks,
             Capability::SandboxOauthApps,
             Capability::SessionsSpawnPeer,
+            Capability::SessionsStopPeer,
             Capability::ConsoleDelegate,
         ];
         ALL.into_iter()
@@ -201,7 +204,8 @@ impl Capability {
             | Self::SandboxSkills
             | Self::SandboxTasks
             | Self::SandboxOauthApps
-            | Self::SessionsSpawnPeer => Surface::Sandbox,
+            | Self::SessionsSpawnPeer
+            | Self::SessionsStopPeer => Surface::Sandbox,
             Self::SessionsRead
             | Self::SessionsWrite
             | Self::SessionsSandboxRelease

@@ -2578,6 +2578,51 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     let body =
         |key: &str| json!({"idempotency_key": key, "name": "verify", "brief": "Run the tests."});
 
+    let stop = |bearer: &str, body: Value| {
+        request(
+            Method::POST,
+            "/api/v1/sandbox/peers/stop",
+            &[
+                ("authorization", &format!("Bearer {bearer}")),
+                ("content-type", "application/json"),
+            ],
+            Body::from(body.to_string()),
+        )
+    };
+    let stop_token = peer_spawn_token(
+        &oid("prx", proxy_id),
+        &sandbox,
+        &principal_oid,
+        &["sessions.stop_peer"],
+    );
+    assert_eq!(
+        send(&app, stop(&parent_token, json!({"all":true})))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, stop(&stop_token, json!({}))).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(
+            &app,
+            stop(&stop_token, json!({"all":true,"execution_id":"other"}))
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(&app, stop(&stop_token, json!({"execution_id":"unrelated"})))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let empty = send(&app, stop(&stop_token, json!({"all":true}))).await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(json_body(empty).await["data"]["peers"], json!([]));
     let response = spawn_peer_request(&app, &parent_token, body("one")).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let first = json_body(response).await;
