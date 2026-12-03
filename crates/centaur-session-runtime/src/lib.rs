@@ -2858,6 +2858,22 @@ impl SessionRuntime {
         if input_lines.is_empty() {
             return None;
         }
+        // A peer runs only its admitted turn. A harness runs a steer that
+        // lands as the turn ends as a new turn, which would hold no slot, so a
+        // message to a peer is stored and never forwarded.
+        if is_peer_thread_key(thread_key) {
+            info!(
+                component = COMPONENT_SESSION_RUNTIME,
+                event = "session_peer_steer_stored_only",
+                thread_key = %thread_key,
+                message_count = input_lines.len(),
+                "peer sessions take no steers; appended messages were stored only"
+            );
+            return Some(SteeringOutcome {
+                status: SteeringStatus::NotDelivered,
+                execution_id: None,
+            });
+        }
 
         // A steer that lands after the turn ends starts a new turn, which must
         // run the pinned model too.
@@ -4159,6 +4175,24 @@ impl SessionRuntime {
         let thread_key = &execution.thread_key;
         let execution_id = execution.execution_id.as_str();
         if execution.status == ExecutionStatus::Queued {
+            // A peer runs only the execution its spawn admitted. Anything else
+            // queued on a peer thread (an older release's generic execute)
+            // would run outside the peer limits.
+            if is_peer_thread_key(thread_key)
+                && !self
+                    .store
+                    .is_admitted_peer_execution(thread_key.as_str(), execution_id)
+                    .await?
+            {
+                self.fail_orphaned_execution(
+                    thread_key,
+                    execution_id,
+                    "",
+                    "peer sessions run only their admitted turn",
+                )
+                .await;
+                return Ok(OrphanAdoption::Failed);
+            }
             // A queued request from the removed MCP v1 tool host carries a
             // tool-host protocol line that no harness understands.
             if is_legacy_mcp_tool_host_execution(execution) {
@@ -16065,6 +16099,34 @@ mod adoption_tests {
             })
         ));
         runtime.shutting_down.store(false, Ordering::SeqCst);
+
+        // A replay retries the dispatch, without waiting for orphan adoption.
+        let replay = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "deferred",
+                    peer_limits(1, 10),
+                ))
+                .await
+                .unwrap(),
+        );
+        assert!(replay.replayed);
+        let mut status = String::new();
+        for _ in 0..50 {
+            status =
+                sqlx::query_scalar("select status from session_executions where execution_id = $1")
+                    .bind(&peer.execution_id)
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+            if status != "queued" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_ne!(status, "queued", "the replay dispatched the queued turn");
         reset_test_store(&store).await;
     }
 
@@ -16145,6 +16207,48 @@ mod adoption_tests {
         assert_generic_executes_refused(&runtime, &handmade).await;
         assert_eq!(peer_execution_count(&store, &handmade).await, 0);
 
+        // A message to a peer is stored, never forwarded as a steer: a steer
+        // landing as the turn ends would run as an unadmitted turn.
+        let appended = runtime
+            .append_messages_with_steering(
+                &peer.thread_key,
+                &[SessionMessageInput {
+                    client_message_id: None,
+                    role: MessageRole::User,
+                    parts: vec![json!({ "type": "text", "text": "one more thing" })],
+                    metadata: json!({}),
+                }],
+            )
+            .await
+            .expect("the message is stored");
+        assert_eq!(appended.message_ids.len(), 1);
+        assert_eq!(
+            appended.steering.map(|steering| steering.status),
+            Some(SteeringStatus::NotDelivered)
+        );
+
+        // Orphan adoption fails a queued peer execution no spawn admitted
+        // (an older release's generic execute) instead of running it.
+        let stray = store
+            .create_execution_with_request(
+                &handmade,
+                Some("peer-spawn"),
+                json!({}),
+                persisted_execute_request(&peer_turn("peer-spawn")).unwrap(),
+            )
+            .await
+            .unwrap()
+            .execution
+            .execution_id;
+        runtime.adopt_orphaned_executions().await;
+        let status: String =
+            sqlx::query_scalar("select status from session_executions where execution_id = $1")
+                .bind(&stray)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "failed");
+
         // The parent switching harness does not turn the replay into a conflict.
         sqlx::query("update sessions set harness_type = 'codex' where thread_key = $1")
             .bind(parent.as_str())
@@ -16203,6 +16307,25 @@ mod adoption_tests {
         let replay = spawned_peer(runtime.spawn_peer(input).await.unwrap());
         assert!(replay.replayed);
         assert_eq!(replay.execution_id, peer.execution_id);
+
+        // A peer started with an explicit harness is not a replay of a request
+        // that leaves the harness to the parent, though the first release's
+        // digest of that request would match.
+        let mut explicit = spawn_input(&principal, &parent, "explicit", peer_limits(4, 10));
+        explicit.harness_type = Some(HarnessType::Codex);
+        spawned_peer(runtime.spawn_peer(explicit).await.unwrap());
+        assert_eq!(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "explicit",
+                    peer_limits(4, 10)
+                ))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::IdempotencyKeyConflict)
+        );
 
         // A key whose child already exists on another harness, from a rival
         // or an earlier refused request, is a key conflict.

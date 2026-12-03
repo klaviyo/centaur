@@ -30,6 +30,7 @@ use centaur_session_runtime::{
 use centaur_session_sqlx::PeerSpawnLimits;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::warn;
 
 use crate::{
     ApiError, AppState,
@@ -116,21 +117,32 @@ async fn sandbox_spawn_peer(
         return Ok(unassigned());
     };
     let principal = &permissions.principal;
-    if !principal.sandbox_peer_spawns_enabled {
-        return Ok(spawning_disabled());
-    }
     let principal_oid = model::Principal::oid(principal.id);
+    // With spawning off, only a replay is answered; every other outcome is
+    // the disabled refusal.
+    let enabled = principal.sandbox_peer_spawns_enabled;
+    let refuse = |response: Response| {
+        if enabled {
+            response
+        } else {
+            spawning_disabled()
+        }
+    };
 
-    let runtime = state.runtime()?;
+    let runtime = match state.runtime() {
+        Ok(runtime) => runtime,
+        Err(_) if !enabled => return Ok(spawning_disabled()),
+        Err(error) => return Err(error),
+    };
     let Some(parent) = runtime
         .session_for_sandbox(&context.claims.sandbox_id)
         .await?
     else {
-        return Ok(denied(
+        return Ok(refuse(denied(
             StatusCode::FORBIDDEN,
             "no_parent_session",
             "no session is bound to this sandbox",
-        ));
+        )));
     };
     // The parent must run as the same principal the token acts for.
     let bound = parent.iron_control_principal.as_deref();
@@ -138,11 +150,11 @@ async fn sandbox_spawn_peer(
         bound == principal_oid || principal.foreign_id.as_deref() == Some(bound)
     });
     if !same_principal {
-        return Ok(denied(
+        return Ok(refuse(denied(
             StatusCode::FORBIDDEN,
             "parent_principal_mismatch",
             "the sandbox's session does not run as this principal",
-        ));
+        )));
     }
 
     // Re-read the proxy binding before creating anything: a reassignment
@@ -157,53 +169,67 @@ async fn sandbox_spawn_peer(
         return Ok(unassigned());
     }
 
-    let preparation = runtime
-        .prepare_peer_spawn(SpawnPeerInput {
-            principal: &principal_oid,
-            parent_thread_key: &parent.thread_key,
-            idempotency_key: body.idempotency_key.trim(),
-            name: body
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty()),
-            brief: &body.brief,
-            harness_type: body.harness_type,
-            limits: PeerSpawnLimits {
-                max_active_per_principal: i64::from(principal.sandbox_peer_spawns_max_active),
-                max_per_parent: i64::from(principal.sandbox_peer_spawns_max_per_parent),
-            },
-            sandbox_id: &context.claims.sandbox_id,
-        })
-        .await?;
-    let prepared = match preparation {
+    let input = SpawnPeerInput {
+        principal: &principal_oid,
+        parent_thread_key: &parent.thread_key,
+        idempotency_key: body.idempotency_key.trim(),
+        name: body
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty()),
+        brief: &body.brief,
+        harness_type: body.harness_type,
+        limits: PeerSpawnLimits {
+            max_active_per_principal: i64::from(principal.sandbox_peer_spawns_max_active),
+            max_per_parent: i64::from(principal.sandbox_peer_spawns_max_per_parent),
+        },
+        sandbox_id: &context.claims.sandbox_id,
+    };
+    // A replay starts nothing, so it is answered even after spawning is
+    // turned off; a new spawn is refused.
+    if !enabled {
+        return match runtime.replay_peer_spawn(input.clone()).await? {
+            Some(outcome @ SpawnPeerOutcome::Spawned(_)) => spawn_response(outcome),
+            _ => Ok(spawning_disabled()),
+        };
+    }
+    let prepared = match runtime.prepare_peer_spawn(input).await? {
         PeerSpawnPreparation::Ready(prepared) => prepared,
         PeerSpawnPreparation::Decided(outcome) => return spawn_response(outcome),
     };
 
     // Admission, with the principal's policy and the proxy binding held
     // steady. The Console transaction only reads; it ends right after.
-    let console_error = |error: sqlx::Error| {
-        ApiError::Internal(format!("failed to lock the peer-spawn policy: {error}"))
+    let mut policy_tx = match console.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return policy_lock_failed(&error),
     };
-    let mut policy_tx = console.begin().await.map_err(console_error)?;
-    sqlx::query("SET LOCAL lock_timeout = '5s'")
+    if let Err(error) = sqlx::query("SET LOCAL lock_timeout = '5s'")
         .execute(&mut *policy_tx)
         .await
-        .map_err(console_error)?;
+    {
+        return policy_lock_failed(&error);
+    }
     let policy =
-        centaur_console_db::lock_peer_spawn_policy(&mut policy_tx, proxy_oid, principal.id)
+        match centaur_console_db::lock_peer_spawn_policy(&mut policy_tx, proxy_oid, principal.id)
             .await
-            .map_err(|error| {
-                ApiError::Internal(format!("failed to lock the peer-spawn policy: {error}"))
-            })?;
+        {
+            Ok(policy) => policy,
+            Err(centaur_console_db::Error::Database(error)) => return policy_lock_failed(&error),
+            Err(error) => {
+                return Err(ApiError::Internal(format!(
+                    "failed to lock the peer-spawn policy: {error}"
+                )));
+            }
+        };
     let Some(policy) = policy else {
         return Ok(unassigned());
     };
     if !policy.sandbox_peer_spawns_enabled {
         return Ok(spawning_disabled());
     }
-    let outcome = runtime
+    let outcome: Result<SpawnPeerOutcome, ApiError> = runtime
         .admit_peer_spawn(
             &prepared,
             PeerSpawnLimits {
@@ -211,10 +237,35 @@ async fn sandbox_spawn_peer(
                 max_per_parent: i64::from(policy.sandbox_peer_spawns_max_per_parent),
             },
         )
-        .await?;
-    policy_tx.rollback().await.map_err(console_error)?;
+        .await
+        .map_err(ApiError::from);
+    // The Console transaction only read; ending it can't undo the admission,
+    // so dispatch whatever happens to it.
+    if let Err(error) = policy_tx.rollback().await {
+        warn!(%error, "failed to end the peer-spawn policy transaction");
+    }
+    let outcome = outcome?;
     runtime.dispatch_peer_spawn(&prepared, &outcome).await;
     spawn_response(outcome)
+}
+
+/// A Console lock that couldn't be taken in time is a busy principal or
+/// proxy (an operator write, most likely), so the caller can retry.
+fn policy_lock_failed(error: &sqlx::Error) -> Result<Response, ApiError> {
+    let timed_out = error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| code == "55P03");
+    if timed_out {
+        return Ok(denied(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "peer_spawn_busy",
+            "the principal's peer-spawn settings are being changed; retry shortly",
+        ));
+    }
+    Err(ApiError::Internal(format!(
+        "failed to lock the peer-spawn policy: {error}"
+    )))
 }
 
 fn unassigned() -> Response {

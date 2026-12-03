@@ -2667,4 +2667,23 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
         json_body(response).await["error"]["details"]["reason"],
         "parent_principal_mismatch"
     );
+
+    // Once spawning is off, a replay is still answered (it starts nothing),
+    // and a new spawn is refused.
+    sqlx::query("UPDATE principals SET sandbox_peer_spawns_enabled = false WHERE id = $1")
+        .bind(principal)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let response = spawn_peer_request(&app, &parent_token, body("one")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let replay = json_body(response).await;
+    assert_eq!(replay["data"]["thread_key"], child.as_str());
+    assert_eq!(replay["data"]["replayed"], true);
+    let response = spawn_peer_request(&app, &parent_token, body("after-disable")).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "spawn_peers_disabled"
+    );
 }

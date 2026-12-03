@@ -21,14 +21,19 @@
 //! [`SessionRuntime::spawn_peer`] runs all five; api-rs runs 1 to 3, then 4
 //! while it holds the Console's peer-spawn policy steady, then 5.
 //!
-//! In v1 a peer runs only that admitted turn: the generic execute paths refuse
-//! every peer session, so no peer (started, refused or made by hand under the
-//! peer namespace) runs outside admission.
+//! In v1 a peer runs only that admitted turn. The generic execute paths refuse
+//! every peer session, orphan adoption runs only a peer's admitted execution,
+//! and messages to a peer are stored but never forwarded as steers (a harness
+//! runs a steer that lands as the turn ends as a new turn). So no peer
+//! (started, refused or made by hand under the peer namespace) runs outside
+//! admission.
 
-use centaur_session_core::{HarnessType, MessageRole, Session, SessionMessageInput, ThreadKey};
+use centaur_session_core::{
+    ExecutionStatus, HarnessType, MessageRole, Session, SessionMessageInput, ThreadKey,
+};
 use centaur_session_sqlx::{
-    PeerExecutionSeed, PeerSpawn, PeerSpawnAdmission, PeerSpawnLimit, PeerSpawnLimits,
-    PeerSpawnRequest, SessionStoreError,
+    PEER_DIGEST_PREFIX, PeerExecutionSeed, PeerSpawn, PeerSpawnAdmission, PeerSpawnLimit,
+    PeerSpawnLimits, PeerSpawnRequest, SessionStoreError,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -119,8 +124,19 @@ pub fn is_peer_thread_key(thread_key: &ThreadKey) -> bool {
 }
 
 /// The request as the caller sent it: a harness left to the parent is recorded
-/// as unset, so the parent switching harness later does not change it.
+/// as unset, so the parent switching harness later does not change it. The
+/// prefix tells these digests from the first release's.
 fn request_digest(name: Option<&str>, brief: &str, harness: Option<&HarnessType>) -> String {
+    format!("{PEER_DIGEST_PREFIX}{}", digest_body(name, brief, harness))
+}
+
+/// The first release's digest: the same shape, unprefixed, over the harness
+/// the request resolved to (as sent, or else the parent's at the time).
+fn first_release_digest(name: Option<&str>, brief: &str, harness: &HarnessType) -> String {
+    digest_body(name, brief, Some(harness))
+}
+
+fn digest_body(name: Option<&str>, brief: &str, harness: Option<&HarnessType>) -> String {
     let identity = json!([name, brief, harness.map(AsRef::<str>::as_ref)]);
     hex::encode(Sha256::digest(identity.to_string().as_bytes()))
 }
@@ -140,10 +156,12 @@ pub struct PreparedPeerSpawn {
     idempotency_key: String,
     child: ThreadKey,
     digest: String,
+    legacy_digest: String,
     brief: SessionMessageInput,
     brief_message_id: String,
     execute: ExecuteSessionInput,
     execution_metadata: Value,
+    peer_metadata: Value,
 }
 
 /// The result of [`SessionRuntime::prepare_peer_spawn`].
@@ -217,25 +235,8 @@ impl SessionRuntime {
         let digest = request_digest(input.name, input.brief, input.harness_type.as_ref());
 
         // 1. A replay returns the started peer before anything else is checked.
-        if let Some(existing) = self
-            .store
-            .find_peer_spawn(input.parent_thread_key.as_str(), input.idempotency_key)
-            .await?
-        {
-            let same = existing.spawn.principal == input.principal
-                && existing.spawn.child_thread_key == child.as_str()
-                && (existing.request_digest == digest
-                    || self
-                        .matches_first_release_digest(&input, &child, &existing.request_digest)
-                        .await?);
-            if !same {
-                return denied(SpawnPeerDenial::IdempotencyKeyConflict);
-            }
-            return decided(SpawnPeerOutcome::Spawned(spawned(
-                &existing.spawn,
-                child,
-                true,
-            )));
+        if let Some(outcome) = self.replay_peer_spawn(input.clone()).await? {
+            return decided(outcome);
         }
 
         let parent = self.store.get_session(input.parent_thread_key).await?;
@@ -243,6 +244,7 @@ impl SessionRuntime {
             .harness_type
             .clone()
             .unwrap_or_else(|| parent.harness_type.clone());
+        let legacy_digest = first_release_digest(input.name, input.brief, &harness);
         if !countable_harness(&harness) {
             return denied(SpawnPeerDenial::HarnessNotSupported(harness));
         }
@@ -254,6 +256,7 @@ impl SessionRuntime {
             child_thread_key: child.as_str(),
             idempotency_key: input.idempotency_key,
             request_digest: &digest,
+            legacy_request_digest: Some(&legacy_digest),
         };
 
         // 2. A refused spawn creates nothing.
@@ -317,6 +320,7 @@ impl SessionRuntime {
             idle_timeout_ms: None,
             max_duration_ms: None,
         };
+        let peer_metadata = metadata["peer"].clone();
         let execution_metadata =
             execution_metadata(Some(metadata), None, None, self.persona_model(&session));
         Ok(PeerSpawnPreparation::Ready(Box::new(PreparedPeerSpawn {
@@ -326,10 +330,12 @@ impl SessionRuntime {
             idempotency_key: input.idempotency_key.to_owned(),
             child,
             digest,
+            legacy_digest,
             brief,
             brief_message_id,
             execute,
             execution_metadata,
+            peer_metadata,
         })))
     }
 
@@ -348,6 +354,7 @@ impl SessionRuntime {
             child_thread_key: prepared.child.as_str(),
             idempotency_key: &prepared.idempotency_key,
             request_digest: &prepared.digest,
+            legacy_request_digest: Some(&prepared.legacy_digest),
         };
         let admission = self
             .store
@@ -357,6 +364,7 @@ impl SessionRuntime {
                 PeerExecutionSeed {
                     brief: &prepared.brief,
                     brief_message_id: &prepared.brief_message_id,
+                    peer_metadata: prepared.peer_metadata.clone(),
                     idempotency_key: PEER_EXECUTION_IDEMPOTENCY_KEY,
                     metadata: prepared.execution_metadata.clone(),
                     request: persisted_execute_request(&prepared.execute)?,
@@ -383,30 +391,89 @@ impl SessionRuntime {
         })
     }
 
-    /// Step 5: dispatch a newly started peer's queued execution by its ID,
-    /// from the request persisted at admission. If dispatch fails the row is
-    /// still durable and orphan adoption runs it. A replay dispatches nothing:
-    /// the request that started the peer did.
+    /// Step 5: dispatch the peer's queued execution by its ID, from the
+    /// request persisted at admission. A replay dispatches too while the
+    /// execution is still queued, so a dispatch that failed after commit is
+    /// retried without waiting for orphan adoption; the claim is atomic, so a
+    /// second driver never runs the turn twice.
     pub async fn dispatch_peer_spawn(
         &self,
         prepared: &PreparedPeerSpawn,
         outcome: &SpawnPeerOutcome,
     ) {
-        let SpawnPeerOutcome::Spawned(peer) = outcome else {
-            return;
-        };
-        if peer.replayed {
-            return;
+        if let SpawnPeerOutcome::Spawned(peer) = outcome {
+            self.dispatch_if_queued(&prepared.child, &peer.execution_id)
+                .await;
         }
-        if let Err(error) = self
-            .dispatch_queued_execution(&prepared.child, &peer.execution_id)
+    }
+
+    /// Step 1 alone: the started peer for this request, a key conflict, or
+    /// `None` when nothing was started under the key. api-rs answers a replay
+    /// with it even after spawning is disabled, since a replay starts nothing.
+    pub async fn replay_peer_spawn(
+        &self,
+        input: SpawnPeerInput<'_>,
+    ) -> Result<Option<SpawnPeerOutcome>, SessionRuntimeError> {
+        let Some(existing) = self
+            .store
+            .find_peer_spawn(input.parent_thread_key.as_str(), input.idempotency_key)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let child = peer_thread_key(input.parent_thread_key, input.idempotency_key);
+        let digest = request_digest(input.name, input.brief, input.harness_type.as_ref());
+        let same = existing.spawn.principal == input.principal
+            && existing.spawn.child_thread_key == child.as_str()
+            && (existing.request_digest == digest
+                || self
+                    .matches_first_release_digest(&input, &child, &existing.request_digest)
+                    .await?);
+        if !same {
+            return Ok(Some(SpawnPeerOutcome::Denied(
+                SpawnPeerDenial::IdempotencyKeyConflict,
+            )));
+        }
+        self.dispatch_if_queued(&child, &existing.spawn.execution_id)
+            .await;
+        Ok(Some(SpawnPeerOutcome::Spawned(spawned(
+            &existing.spawn,
+            child,
+            true,
+        ))))
+    }
+
+    async fn dispatch_if_queued(&self, child: &ThreadKey, execution_id: &str) {
+        let queued = match self
+            .store
+            .execution_for_idempotency_key(child, PEER_EXECUTION_IDEMPOTENCY_KEY)
             .await
         {
+            Ok(execution) => execution.is_some_and(|execution| {
+                execution.execution_id == execution_id
+                    && execution.status == ExecutionStatus::Queued
+            }),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_peer_spawn_dispatch_deferred",
+                    thread_key = %child,
+                    execution_id,
+                    %error,
+                    "peer execution status unknown; dispatch is left to orphan adoption"
+                );
+                return;
+            }
+        };
+        if !queued {
+            return;
+        }
+        if let Err(error) = self.dispatch_queued_execution(child, execution_id).await {
             warn!(
                 component = COMPONENT_SESSION_RUNTIME,
                 event = "session_peer_spawn_dispatch_deferred",
-                thread_key = %prepared.child,
-                execution_id = %peer.execution_id,
+                thread_key = %child,
+                execution_id,
                 %error,
                 "peer execution is queued; dispatch is left to orphan adoption"
             );
@@ -414,25 +481,33 @@ impl SessionRuntime {
     }
 
     /// Whether a stored digest is the first release's digest of this request.
-    /// That release recorded the harness the peer resolved to rather than the
-    /// harness as sent, so a request that left the harness to the parent is
-    /// matched against the harness its peer was created on.
+    /// Only unprefixed digests came from that release. It digested the
+    /// harness the request resolved to: the one sent, or else the parent's at
+    /// the time, which is the child's harness unless a persona pinned it, or
+    /// the parent's current one unless the parent switched since.
     async fn matches_first_release_digest(
         &self,
         input: &SpawnPeerInput<'_>,
         child: &ThreadKey,
         stored: &str,
     ) -> Result<bool, SessionRuntimeError> {
-        if input.harness_type.is_some() {
-            // Then both releases digest the same harness.
+        if stored.starts_with(PEER_DIGEST_PREFIX) {
             return Ok(false);
         }
-        let harness = match self.store.get_session(child).await {
-            Ok(session) => session.harness_type,
-            Err(SessionStoreError::NotFound { .. }) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        Ok(request_digest(input.name, input.brief, Some(&harness)) == stored)
+        if let Some(harness) = input.harness_type.as_ref() {
+            return Ok(first_release_digest(input.name, input.brief, harness) == stored);
+        }
+        for thread_key in [child.clone(), input.parent_thread_key.clone()] {
+            let harness = match self.store.get_session(&thread_key).await {
+                Ok(session) => session.harness_type,
+                Err(SessionStoreError::NotFound { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if first_release_digest(input.name, input.brief, &harness) == stored {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
