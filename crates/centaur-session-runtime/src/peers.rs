@@ -49,9 +49,8 @@ use crate::{
 pub const PEER_THREAD_KEY_PREFIX: &str = "peer:";
 /// The peer brief's `client_message_id`; a retry re-appends the same message.
 const PEER_BRIEF_MESSAGE_ID: &str = "peer-brief";
-/// The peer's first execution's idempotency key, and the only execution a peer
-/// session accepts in v1.
-pub const PEER_EXECUTION_IDEMPOTENCY_KEY: &str = "peer-spawn";
+/// The peer's admitted execution's idempotency key.
+pub use centaur_session_sqlx::PEER_EXECUTION_IDEMPOTENCY_KEY;
 
 /// One spawn, as derived by the caller. Nothing identifying here comes from
 /// the request body except the idempotency key and the peer's content.
@@ -263,11 +262,14 @@ impl SessionRuntime {
         match self.store.check_peer_spawn(&request, input.limits).await? {
             PeerSpawnAdmission::Allowed => {}
             other => {
-                return decided(admission_outcome(
-                    other,
-                    input.parent_thread_key.as_str(),
-                    child,
-                ));
+                let outcome =
+                    admission_outcome(other, input.parent_thread_key.as_str(), child.clone());
+                // A request that started between step 1 and this check is a
+                // replay like any other: dispatch its turn if still queued.
+                if let SpawnPeerOutcome::Spawned(peer) = &outcome {
+                    self.dispatch_if_queued(&child, &peer.execution_id).await;
+                }
+                return decided(outcome);
             }
         }
 
@@ -365,7 +367,6 @@ impl SessionRuntime {
                     brief: &prepared.brief,
                     brief_message_id: &prepared.brief_message_id,
                     peer_metadata: prepared.peer_metadata.clone(),
-                    idempotency_key: PEER_EXECUTION_IDEMPOTENCY_KEY,
                     metadata: prepared.execution_metadata.clone(),
                     request: persisted_execute_request(&prepared.execute)?,
                 },

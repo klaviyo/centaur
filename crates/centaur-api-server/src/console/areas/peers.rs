@@ -25,9 +25,9 @@ use centaur_console_db::{
 };
 use centaur_session_core::HarnessType;
 use centaur_session_runtime::{
-    PeerSpawnPreparation, SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome,
+    PeerSpawnPreparation, SessionRuntimeError, SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome,
 };
-use centaur_session_sqlx::PeerSpawnLimits;
+use centaur_session_sqlx::{PeerSpawnLimits, SessionStoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
@@ -134,10 +134,15 @@ async fn sandbox_spawn_peer(
         Err(_) if !enabled => return Ok(spawning_disabled()),
         Err(error) => return Err(error),
     };
-    let Some(parent) = runtime
+    let parent = match runtime
         .session_for_sandbox(&context.claims.sandbox_id)
-        .await?
-    else {
+        .await
+    {
+        Ok(parent) => parent,
+        Err(_) if !enabled => return Ok(spawning_disabled()),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(parent) = parent else {
         return Ok(refuse(denied(
             StatusCode::FORBIDDEN,
             "no_parent_session",
@@ -189,12 +194,19 @@ async fn sandbox_spawn_peer(
     // A replay starts nothing, so it is answered even after spawning is
     // turned off; a new spawn is refused.
     if !enabled {
-        return match runtime.replay_peer_spawn(input.clone()).await? {
-            Some(outcome @ SpawnPeerOutcome::Spawned(_)) => spawn_response(outcome),
-            _ => Ok(spawning_disabled()),
+        // A replay (or a key conflict) is answered as such; anything else,
+        // including a failure to look, is the disabled refusal.
+        return match runtime.replay_peer_spawn(input.clone()).await {
+            Ok(Some(outcome)) => spawn_response(outcome),
+            Ok(None) | Err(_) => Ok(spawning_disabled()),
         };
     }
-    let prepared = match runtime.prepare_peer_spawn(input).await? {
+    let preparation = match runtime.prepare_peer_spawn(input).await {
+        Ok(preparation) => preparation,
+        Err(error) if is_store_timeout(&error) => return Ok(spawn_busy()),
+        Err(error) => return Err(error.into()),
+    };
+    let prepared = match preparation {
         PeerSpawnPreparation::Ready(prepared) => prepared,
         PeerSpawnPreparation::Decided(outcome) => return spawn_response(outcome),
     };
@@ -229,7 +241,7 @@ async fn sandbox_spawn_peer(
     if !policy.sandbox_peer_spawns_enabled {
         return Ok(spawning_disabled());
     }
-    let outcome: Result<SpawnPeerOutcome, ApiError> = runtime
+    let outcome: Result<SpawnPeerOutcome, Option<ApiError>> = runtime
         .admit_peer_spawn(
             &prepared,
             PeerSpawnLimits {
@@ -238,13 +250,19 @@ async fn sandbox_spawn_peer(
             },
         )
         .await
-        .map_err(ApiError::from);
+        // The session side timed out waiting (5 s): busy, like a Console
+        // lock timeout, so the caller can retry.
+        .map_err(|error| (!is_store_timeout(&error)).then(|| ApiError::from(error)));
     // The Console transaction only read; ending it can't undo the admission,
     // so dispatch whatever happens to it.
     if let Err(error) = policy_tx.rollback().await {
         warn!(%error, "failed to end the peer-spawn policy transaction");
     }
-    let outcome = outcome?;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(None) => return Ok(spawn_busy()),
+        Err(Some(error)) => return Err(error),
+    };
     runtime.dispatch_peer_spawn(&prepared, &outcome).await;
     spawn_response(outcome)
 }
@@ -252,20 +270,34 @@ async fn sandbox_spawn_peer(
 /// A Console lock that couldn't be taken in time is a busy principal or
 /// proxy (an operator write, most likely), so the caller can retry.
 fn policy_lock_failed(error: &sqlx::Error) -> Result<Response, ApiError> {
-    let timed_out = error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .is_some_and(|code| code == "55P03");
-    if timed_out {
-        return Ok(denied(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "peer_spawn_busy",
-            "the principal's peer-spawn settings are being changed; retry shortly",
-        ));
+    if is_timeout(error) {
+        return Ok(spawn_busy());
     }
     Err(ApiError::Internal(format!(
         "failed to lock the peer-spawn policy: {error}"
     )))
+}
+
+/// A session-side lock or statement timeout during the pre-check or
+/// admission, both of which take the principal's peer-spawn lock.
+fn is_store_timeout(error: &SessionRuntimeError) -> bool {
+    matches!(error, SessionRuntimeError::Store(SessionStoreError::Sqlx(sqlx)) if is_timeout(sqlx))
+}
+
+/// A lock or statement timeout (`lock_timeout`, `statement_timeout`).
+fn is_timeout(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| code == "55P03" || code == "57014")
+}
+
+fn spawn_busy() -> Response {
+    denied(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "peer_spawn_busy",
+        "peer spawning is busy for this principal; retry shortly",
+    )
 }
 
 fn unassigned() -> Response {

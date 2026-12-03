@@ -2668,7 +2668,30 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
         "parent_principal_mismatch"
     );
 
-    // Once spawning is off, a replay is still answered (it starts nothing),
+    // Another admission holding the principal's peer-spawn lock past the
+    // session-side lock timeout makes this one busy, not a 500.
+    let mut holder = store.pool().acquire().await.unwrap();
+    sqlx::query("select pg_advisory_lock(hashtextextended('centaur:peer-spawn:' || $1::text, 0))")
+        .bind(&principal_oid)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let response = spawn_peer_request(&app, &parent_token, body("busy")).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "peer_spawn_busy"
+    );
+    sqlx::query(
+        "select pg_advisory_unlock(hashtextextended('centaur:peer-spawn:' || $1::text, 0))",
+    )
+    .bind(&principal_oid)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    drop(holder);
+
+    // Once spawning is off, a replay is still answered (it creates nothing),
     // and a new spawn is refused.
     sqlx::query("UPDATE principals SET sandbox_peer_spawns_enabled = false WHERE id = $1")
         .bind(principal)

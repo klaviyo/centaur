@@ -23,6 +23,9 @@ use uuid::Uuid;
 
 use crate::{PgSessionStore, SessionStoreError};
 
+/// The idempotency key of a peer's admitted execution.
+pub const PEER_EXECUTION_IDEMPOTENCY_KEY: &str = "peer-spawn";
+
 /// The execution states that keep a peer in its concurrency slot.
 const ACTIVE_EXECUTION_STATUSES: [&str; 2] = ["queued", "running"];
 
@@ -79,7 +82,6 @@ pub struct PeerExecutionSeed<'a> {
     /// it describes the admitted request rather than whichever request
     /// created the session.
     pub peer_metadata: Value,
-    pub idempotency_key: &'a str,
     pub metadata: Value,
     /// The persisted execute request the dispatcher (or orphan adoption)
     /// replays.
@@ -139,9 +141,7 @@ pub enum PeerSpawnAdmission {
     /// `admit_and_start_peer_spawn` only: the spawn row, the brief and the
     /// execution are written.
     Started(PeerSpawn),
-    /// The same request was already started. No slot is consumed. That
-    /// includes an execution an older release enqueued for this key without
-    /// recording its start: it is adopted as is, brief untouched.
+    /// The same request was already started. No slot is consumed.
     Replayed(PeerSpawn),
     /// The parent is itself a peer; peers cannot spawn peers.
     PeerOfPeer,
@@ -234,35 +234,6 @@ impl PgSessionStore {
             return Ok(decision);
         }
 
-        // An older release can have enqueued this key's execution without
-        // recording the start. That execution, and the brief it ran, stand:
-        // it is adopted when its reservation matches this request, and the
-        // key is refused otherwise.
-        let enqueued: Option<String> = sqlx::query_scalar(
-            "select execution_id from session_executions \
-             where thread_key = $1 and idempotency_key = $2 for update",
-        )
-        .bind(request.child_thread_key)
-        .bind(seed.idempotency_key)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(execution_id) = enqueued {
-            let reserved: Option<String> = sqlx::query_scalar(
-                "select request_digest from session_peer_spawns \
-                 where parent_thread_key = $1 and idempotency_key = $2",
-            )
-            .bind(request.parent_thread_key)
-            .bind(request.idempotency_key)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if !reserved.is_some_and(|digest| request.digest_matches(&digest)) {
-                return Ok(PeerSpawnAdmission::KeyConflict);
-            }
-            let row = record_started(&mut tx, request, &execution_id).await?;
-            tx.commit().await?;
-            return Ok(PeerSpawnAdmission::Replayed(started_spawn(row)));
-        }
-
         // No execution exists, so whatever brief is stored was never run.
         sqlx::query(
             "delete from session_messages where thread_key = $1 and client_message_id = $2",
@@ -293,7 +264,10 @@ impl PgSessionStore {
         .bind(&seed.peer_metadata)
         .execute(&mut *tx)
         .await?;
-        let execution_id: String = sqlx::query_scalar(
+        // `decide` saw no execution for this key. One appearing now, or the
+        // row turning started, is an older release writing the same key
+        // concurrently (only while versions are mixed): the key is taken.
+        let inserted = sqlx::query_scalar::<_, String>(
             r#"
             insert into session_executions
                 (execution_id, thread_key, idempotency_key, status, metadata, request)
@@ -303,12 +277,21 @@ impl PgSessionStore {
         )
         .bind(format!("exe_{}", Uuid::new_v4().simple()))
         .bind(request.child_thread_key)
-        .bind(seed.idempotency_key)
+        .bind(PEER_EXECUTION_IDEMPOTENCY_KEY)
         .bind(seed.metadata)
         .bind(seed.request)
         .fetch_one(&mut *tx)
-        .await?;
-        let row = record_started(&mut tx, request, &execution_id).await?;
+        .await;
+        let execution_id = match inserted {
+            Ok(execution_id) => execution_id,
+            Err(error) if is_unique_violation(&error) => {
+                return Ok(PeerSpawnAdmission::KeyConflict);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Some(row) = record_started(&mut tx, request, &execution_id).await? else {
+            return Ok(PeerSpawnAdmission::KeyConflict);
+        };
         tx.commit().await?;
         Ok(PeerSpawnAdmission::Started(started_spawn(row)))
     }
@@ -364,12 +347,12 @@ impl PgSessionStore {
 }
 
 /// Writes the started row for this key, taking over a row an older release
-/// left unstarted.
+/// left unstarted. `None` when that row turned started meanwhile.
 async fn record_started(
     tx: &mut Transaction<'_, Postgres>,
     request: &PeerSpawnRequest<'_>,
     execution_id: &str,
-) -> Result<PeerSpawnRow, SessionStoreError> {
+) -> Result<Option<PeerSpawnRow>, SessionStoreError> {
     Ok(sqlx::query_as::<_, PeerSpawnRow>(&format!(
         "insert into session_peer_spawns \
              (principal, parent_thread_key, child_thread_key, idempotency_key, \
@@ -388,8 +371,15 @@ async fn record_started(
     .bind(request.idempotency_key)
     .bind(request.request_digest)
     .bind(execution_id)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?)
+}
+
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| code == "23505")
 }
 
 fn started_spawn(row: PeerSpawnRow) -> PeerSpawn {
@@ -439,6 +429,23 @@ async fn decide(
             // key is taken either way.
             _ => PeerSpawnAdmission::KeyConflict,
         });
+    }
+
+    // An execution for this key with no started row is an older release's
+    // start that never recorded itself, or a generic execute on the peer
+    // thread. Neither can be told apart from a real start, so the key is
+    // refused rather than adopted, and orphan adoption fails the execution if
+    // it is still queued.
+    let orphaned: bool = sqlx::query_scalar(
+        "select exists (select 1 from session_executions \
+         where thread_key = $1 and idempotency_key = $2)",
+    )
+    .bind(request.child_thread_key)
+    .bind(PEER_EXECUTION_IDEMPOTENCY_KEY)
+    .fetch_one(&mut **tx)
+    .await?;
+    if orphaned {
+        return Ok(PeerSpawnAdmission::KeyConflict);
     }
 
     // The parent must still be bound to the sandbox that asked. A sandbox
@@ -634,7 +641,6 @@ mod tests {
                     brief: &brief,
                     brief_message_id: &message_id,
                     peer_metadata: json!({ "name": text }),
-                    idempotency_key: "peer-spawn",
                     metadata: json!({}),
                     request: json!({}),
                 },
@@ -895,7 +901,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_9002_keeps_ambiguous_starts_and_removes_empty_reservations() {
+    async fn migration_9002_keeps_started_rows_and_removes_the_rest() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -957,12 +963,18 @@ mod tests {
         .fetch_all(store.pool())
         .await
         .unwrap();
+        assert_eq!(rows, vec![("lost".to_owned(), "started".to_owned(), None)]);
+        // The reservation whose execution ran is gone, and its key stays
+        // refused: the execution is not adopted.
         assert_eq!(
-            rows,
-            vec![
-                ("lost".to_owned(), "started".to_owned(), None),
-                ("ran".to_owned(), "started".to_owned(), Some(ran_execution)),
-            ]
+            start(&store, &ran, limits(10, 10)).await,
+            PeerSpawnAdmission::KeyConflict
+        );
+        assert!(
+            !store
+                .is_admitted_peer_execution(&ran.child, &ran_execution)
+                .await
+                .unwrap()
         );
         // The kept row still holds its key: the same key is refused, not
         // spawned a second time.
@@ -1108,7 +1120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_execution_an_older_release_enqueued_is_adopted_with_its_brief() {
+    async fn a_key_with_an_execution_but_no_started_row_is_refused() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -1117,7 +1129,9 @@ mod tests {
         let child_key = |spawn: &Spawn| ThreadKey::parse(spawn.child.clone()).unwrap();
 
         // #92 reserved, appended the brief and enqueued, then missed its
-        // mark_started. A matching retry adopts that execution as a replay.
+        // mark_started. Nothing shows that execution came from the spawn, so
+        // even a matching retry is refused, before any limit, and nothing is
+        // rewritten.
         let matching = Spawn::new(&store, &principal, &parent, "matching").await;
         reserve(&store, &matching, &matching.digest).await;
         store
@@ -1130,36 +1144,37 @@ mod tests {
             .unwrap()
             .execution
             .execution_id;
-        match start_with_brief(&store, &matching, limits(4, 10), "retry").await {
-            PeerSpawnAdmission::Replayed(peer) => assert_eq!(peer.execution_id, ran),
-            other => panic!("expected the enqueued execution to be adopted, got {other:?}"),
-        }
+        assert_eq!(
+            store
+                .check_peer_spawn(&matching.request(), limits(0, 0))
+                .await
+                .unwrap(),
+            PeerSpawnAdmission::KeyConflict
+        );
+        assert_eq!(
+            start_with_brief(&store, &matching, limits(4, 10), "retry").await,
+            PeerSpawnAdmission::KeyConflict
+        );
         assert_eq!(
             briefs(&store, &matching.child).await,
             vec![json!([{ "type": "text", "text": "ran" }])]
         );
-
-        // A different request under that key is refused and writes nothing.
-        let other = Spawn::new(&store, &principal, &parent, "other").await;
-        reserve(&store, &other, "someone-else").await;
-        store
-            .create_execution(&child_key(&other), Some("peer-spawn"), json!({}))
-            .await
-            .unwrap();
-        assert_eq!(
-            start(&store, &other, limits(4, 10)).await,
-            PeerSpawnAdmission::KeyConflict
-        );
-        assert!(briefs(&store, &other.child).await.is_empty());
         assert!(
             store
-                .find_peer_spawn(&parent, "other")
+                .find_peer_spawn(&parent, "matching")
                 .await
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            !store
+                .is_admitted_peer_execution(&matching.child, &ran)
+                .await
+                .unwrap()
+        );
 
-        // An execution with no reservation at all is not adopted either.
+        // The same holds with no reservation at all (a generic execute on
+        // the peer thread).
         let unreserved = Spawn::new(&store, &principal, &parent, "unreserved").await;
         let stray = store
             .create_execution(&child_key(&unreserved), Some("peer-spawn"), json!({}))
@@ -1177,9 +1192,19 @@ mod tests {
                 .await
                 .unwrap()
         );
+
+        // An admitted peer's execution is the one adoption may run.
+        let admitted = started(
+            start(
+                &store,
+                &Spawn::new(&store, &principal, &parent, "ok").await,
+                limits(4, 10),
+            )
+            .await,
+        );
         assert!(
             store
-                .is_admitted_peer_execution(&matching.child, &ran)
+                .is_admitted_peer_execution(&admitted.child_thread_key, &admitted.execution_id)
                 .await
                 .unwrap()
         );
