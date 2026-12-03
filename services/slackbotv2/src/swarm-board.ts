@@ -1,5 +1,7 @@
 // Board writes and Slack delivery have independent lifetimes. Only committed
 // events are visible here. Serialize each board's replies across bot replicas.
+import { cardToBlockKit, cardToFallbackText } from '@chat-adapter/slack'
+import { buildGenerativeUiCard, extractGenerativeUiBlocks, type GenerativeUiOptions } from './generative-ui'
 import type pg from 'pg'
 
 interface BoardEvent {
@@ -14,11 +16,36 @@ interface BoardEvent {
   attempts: number
 }
 
+export function renderBoardUpdate(header: string, message: string, ui?: GenerativeUiOptions) {
+  const attribution = { type: 'section', text: { type: 'plain_text', text: header } }
+  let prose = message
+  let cardBlocks: ReturnType<typeof cardToBlockKit> = []
+  let cardText = ''
+  if (ui?.enabled) {
+    const extracted = extractGenerativeUiBlocks(message)
+    if (extracted.block !== undefined) {
+      try {
+        const card = buildGenerativeUiCard(extracted.block, ui.limits)
+        cardBlocks = cardToBlockKit(card)
+        cardText = cardToFallbackText(card)
+        prose = extracted.markdown
+      } catch {
+        // Keep the original fenced source visible when a card fails validation.
+      }
+    }
+  }
+  return {
+    text: [header, prose, cardText].filter(Boolean).join('\n\n').trimEnd(),
+    blocks: [attribution, ...(prose.trim() ? [{ type: 'markdown', text: prose }] : []), ...cardBlocks]
+  }
+}
+
 export async function deliverBoardEvent(
   pool: pg.Pool,
   token: string,
   apiUrl: string,
-  timeout: number
+  timeout: number,
+  ui?: GenerativeUiOptions
 ): Promise<boolean> {
   const client = await pool.connect()
   try {
@@ -40,22 +67,27 @@ export async function deliverBoardEvent(
     let ts: string | null = null
     let retry = Math.min(300, 2 ** Math.min(9, event.attempts + 1))
     try {
-      const response = await fetch(new URL('chat.postMessage', apiUrl), {
-        method: 'POST', signal: AbortSignal.timeout(timeout),
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({
-          channel, thread_ts, client_msg_id: event.client_id, mrkdwn: false,
-          unfurl_links: false, unfurl_media: false, parse: 'none', link_names: false,
-          text: [header, event.message].join('\n\n').trimEnd()
+      const rendered = renderBoardUpdate(header, event.message, ui)
+      const post = async (content: { text: string; blocks?: unknown[] }) => {
+        const response = await fetch(new URL('chat.postMessage', apiUrl), {
+          method: 'POST', signal: AbortSignal.timeout(timeout),
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            channel, thread_ts, client_msg_id: event.client_id, mrkdwn: false,
+            unfurl_links: false, unfurl_media: false, link_names: false, ...content
+          })
         })
-      })
-      if (response.status === 429) {
-        retry = Math.max(retry, Number(response.headers.get('retry-after')) || 0)
+        if (response.status === 429) {
+          retry = Math.max(retry, Number(response.headers.get('retry-after')) || 0)
+        }
+        if (!response.ok && response.status !== 400) return
+        return await response.json() as { ok?: boolean; ts?: string; error?: string }
       }
-      if (response.ok) {
-        const body = await response.json() as { ok?: boolean; ts?: string }
-        if (body.ok && body.ts) ts = body.ts
+      let result = await post(rendered)
+      if (result?.error === 'invalid_blocks' || result?.error === 'invalid_blocks_format') {
+        result = await post({ text: [header, event.message].join('\n\n').trimEnd() })
       }
+      if (result?.ok && result.ts) ts = result.ts
     } catch {
       // Retain the original client_msg_id if Slack accepted a timed-out post.
     }
@@ -71,13 +103,13 @@ export async function deliverBoardEvent(
   }
 }
 
-export function startBoardDelivery(pool: pg.Pool, token: string, apiUrl: string, timeout: number, warn: () => void) {
+export function startBoardDelivery(pool: pg.Pool, token: string, apiUrl: string, timeout: number, warn: () => void, ui?: GenerativeUiOptions) {
   let stopped = false
   let timer: ReturnType<typeof setTimeout>
   async function tick() {
     let delivered = false
     try {
-      delivered = await deliverBoardEvent(pool, token, apiUrl, timeout)
+      delivered = await deliverBoardEvent(pool, token, apiUrl, timeout, ui)
     } catch {
       warn()
     }

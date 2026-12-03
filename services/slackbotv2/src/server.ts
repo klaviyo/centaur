@@ -134,7 +134,7 @@ if (options.postgresUrl && !options.postgresPool) {
 
 const stopBoardDelivery = options.postgresPool && startBoardDelivery(
   options.postgresPool, botToken, slackApiUrl ?? 'https://slack.com/api/', slackApiTimeoutMs ?? 10_000,
-  () => consoleLogger.warn('swarm board delivery query failed', {})
+  () => consoleLogger.warn('swarm board delivery query failed', {}), options.generativeUi
 )
 const { app, drain } = createSlackbotV2(options)
 const botRegistry = createBotRegistry({ baseOptions: options })
