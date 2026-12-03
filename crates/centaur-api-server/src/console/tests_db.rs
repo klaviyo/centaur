@@ -2593,6 +2593,19 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     );
     assert_eq!(replay["data"]["replayed"], true);
 
+    // nanocode turns run in the brain, where the peer limits cannot see them.
+    let response = spawn_peer_request(
+        &app,
+        &parent_token,
+        json!({"idempotency_key": "nano", "brief": "Run the tests.", "harness_type": "nanocode"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "harness_not_supported"
+    );
+
     // The per-parent lifetime limit, which finished peers still count.
     sqlx::query("UPDATE principals SET sandbox_peer_spawns_max_per_parent = 2 WHERE id = $1")
         .bind(principal)

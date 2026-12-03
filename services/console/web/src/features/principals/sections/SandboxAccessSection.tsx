@@ -74,7 +74,11 @@ function PeerLimitField({
   } = useController({
     control,
     name,
-    rules: { validate: (value) => validLimit(value, max) || `Enter a whole number from 1 to ${max}.` },
+    // A hidden limit (spawning off) is not validated; the stored value is saved.
+    rules: {
+      validate: (value, values) =>
+        !values.sandbox_peer_spawns_enabled || validLimit(value, max) || `Enter a whole number from 1 to ${max}.`,
+    },
   });
   const id = fieldId(name);
   return (
@@ -117,8 +121,17 @@ export function SandboxAccessSection({ principal }: SectionProps) {
   }, [peersEnabled, getValues, setValue]);
 
   const onSubmit = form.handleSubmit(async (values) => {
+    // Turning spawning off keeps the stored limits, whatever the hidden
+    // fields hold, so a disable always saves.
+    const access = values.sandbox_peer_spawns_enabled
+      ? values
+      : {
+          ...values,
+          sandbox_peer_spawns_max_active: principal.sandbox_peer_spawns_max_active,
+          sandbox_peer_spawns_max_per_parent: principal.sandbox_peer_spawns_max_per_parent,
+        };
     try {
-      await updateSandboxAccess(queryClient, principal.id, values);
+      await updateSandboxAccess(queryClient, principal.id, access);
       toast.success("Updated sandbox access.");
     } catch (error) {
       toast.error(errorMessage(error));

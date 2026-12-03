@@ -148,6 +148,23 @@ async fn sandbox_spawn_peer(
         ));
     }
 
+    // Re-read the proxy binding just before admission: a reassignment after
+    // authentication must not start a peer for the previous principal.
+    let proxy_oid = context.claims.proxy_id.as_str();
+    let still_bound = centaur_console_db::find_console_proxy(&console, proxy_oid)
+        .await
+        .map_err(|error| ApiError::Internal(format!("failed to read proxy: {error}")))?
+        .is_some_and(|proxy| proxy.principal_id == Some(principal.id));
+    if !still_bound {
+        return Ok(no_store(
+            ConsoleError::new(
+                StatusCode::UNAUTHORIZED,
+                "sandbox token is no longer assigned",
+            )
+            .into_response(),
+        ));
+    }
+
     let outcome = runtime
         .spawn_peer(SpawnPeerInput {
             principal: &principal_oid,
@@ -188,6 +205,11 @@ async fn sandbox_spawn_peer(
             StatusCode::FORBIDDEN,
             "peer_of_peer",
             "a peer cannot spawn peers",
+        ),
+        SpawnPeerOutcome::Denied(SpawnPeerDenial::HarnessNotSupported(harness)) => denied(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "harness_not_supported",
+            &format!("peers cannot run on the {} harness", harness.as_ref()),
         ),
         SpawnPeerOutcome::Denied(SpawnPeerDenial::IdempotencyKeyConflict) => denied(
             StatusCode::CONFLICT,

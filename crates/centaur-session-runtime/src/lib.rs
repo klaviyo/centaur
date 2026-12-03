@@ -65,8 +65,8 @@ pub use brain::{
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
 pub use peers::{
-    PEER_THREAD_KEY_PREFIX, SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome, SpawnedPeer,
-    peer_thread_key,
+    PEER_EXECUTION_IDEMPOTENCY_KEY, PEER_THREAD_KEY_PREFIX, SpawnPeerDenial, SpawnPeerInput,
+    SpawnPeerOutcome, SpawnedPeer, is_peer_thread_key, peer_thread_key,
 };
 pub use retention::SessionEventRetentionConfig;
 pub use title_generator::SessionTitleGenerationError;
@@ -2220,6 +2220,15 @@ impl SessionRuntime {
     ) -> Result<SessionExecution, SessionRuntimeError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
+        }
+        // A peer runs only its spawned turn in v1: any other execute would
+        // re-activate it outside the peer-spawn limits.
+        if is_peer_thread_key(thread_key)
+            && input.idempotency_key.as_deref() != Some(PEER_EXECUTION_IDEMPOTENCY_KEY)
+        {
+            return Err(SessionRuntimeError::BadRequest(
+                "peer sessions run only their spawned turn".to_owned(),
+            ));
         }
         let session = self.store.get_session(thread_key).await?;
         // Fail the HTTP request before persisting an execution row: without a
@@ -15932,8 +15941,16 @@ mod adoption_tests {
         reset_test_store(&store).await;
     }
 
+    async fn session_exists(store: &PgSessionStore, thread_key: &ThreadKey) -> bool {
+        sqlx::query_scalar("select exists (select 1 from sessions where thread_key = $1)")
+            .bind(thread_key.as_str())
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failed_peer_start_releases_its_slot_and_a_retry_reuses_the_peer() {
+    async fn a_started_peer_is_durable_and_holds_its_slot_when_dispatch_fails() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -15943,70 +15960,139 @@ mod adoption_tests {
         let principal = format!("prn_{}", uuid::Uuid::new_v4().simple());
         let parent = peer_parent(&runtime, &principal).await;
 
-        // Enqueueing the peer's turn fails after its session and brief exist.
+        // Dispatch fails after admission: the execution is already durable, so
+        // the spawn succeeds and orphan adoption would run the queued turn.
         runtime.shutting_down.store(true, Ordering::SeqCst);
-        let error = runtime
-            .spawn_peer(spawn_input(
-                &principal,
-                &parent,
-                "flaky",
-                peer_limits(1, 10),
-            ))
-            .await
-            .expect_err("the start fails");
-        assert!(matches!(error, SessionRuntimeError::ShuttingDown));
-        runtime.shutting_down.store(false, Ordering::SeqCst);
-        let state: String = sqlx::query_scalar(
-            "select state from session_peer_spawns where parent_thread_key = $1",
-        )
-        .bind(parent.as_str())
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(state, "failed");
-
-        // The failed attempt holds no slot: another peer fits a one-peer limit
-        // right away. (A retry alone would not show this, since a retry reuses
-        // its own row and is never counted against itself.)
-        let other = spawned_peer(
-            runtime
-                .spawn_peer(spawn_input(
-                    &principal,
-                    &parent,
-                    "other",
-                    peer_limits(1, 10),
-                ))
-                .await
-                .expect("the released slot is free"),
-        );
-        assert_ne!(other.thread_key, peer_thread_key(&parent, "flaky"));
-
-        // A retry with the failed key finishes the same peer, with one brief and
-        // one execution.
         let peer = spawned_peer(
             runtime
                 .spawn_peer(spawn_input(
                     &principal,
                     &parent,
-                    "flaky",
-                    peer_limits(10, 10),
+                    "deferred",
+                    peer_limits(1, 10),
                 ))
                 .await
-                .expect("retry spawns"),
+                .expect("spawn is admitted"),
         );
-        assert!(!peer.replayed);
-        assert_eq!(peer.thread_key, peer_thread_key(&parent, "flaky"));
-        assert_eq!(peer_execution_count(&store, &peer.thread_key).await, 1);
-        let messages: i64 =
-            sqlx::query_scalar("select count(*) from session_messages where thread_key = $1")
-                .bind(peer.thread_key.as_str())
+        let status: String =
+            sqlx::query_scalar("select status from session_executions where execution_id = $1")
+                .bind(&peer.execution_id)
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
+        assert_eq!(status, "queued");
+        // The queued peer holds the one slot; nothing was reserved and dropped.
+        assert!(matches!(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "second",
+                    peer_limits(1, 10)
+                ))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::Limit {
+                limit: centaur_session_sqlx::PeerSpawnLimit::ActivePerPrincipal,
+                max: 1,
+                current: 1,
+            })
+        ));
+        runtime.shutting_down.store(false, Ordering::SeqCst);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_spawn_creates_no_peer_session() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend);
+        let principal = format!("prn_{}", uuid::Uuid::new_v4().simple());
+        let parent = peer_parent(&runtime, &principal).await;
+
+        // nanocode turns have no execution row to count, so peers refuse it.
+        let mut nanocode = spawn_input(&principal, &parent, "nano", peer_limits(4, 10));
+        nanocode.harness_type = Some(HarnessType::Nanocode);
         assert_eq!(
-            messages, 1,
-            "the retry reuses the brief the failed attempt appended"
+            runtime.spawn_peer(nanocode).await.unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::HarnessNotSupported(HarnessType::Nanocode))
         );
+        assert!(!session_exists(&store, &peer_thread_key(&parent, "nano")).await);
+
+        spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "first", peer_limits(4, 1)))
+                .await
+                .unwrap(),
+        );
+        assert!(matches!(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "over", peer_limits(4, 1)))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::Limit {
+                limit: centaur_session_sqlx::PeerSpawnLimit::PerParent,
+                ..
+            })
+        ));
+        assert!(!session_exists(&store, &peer_thread_key(&parent, "over")).await);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_runs_only_its_spawned_turn_and_replays_survive_a_parent_switch() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend);
+        let principal = format!("prn_{}", uuid::Uuid::new_v4().simple());
+        let parent = peer_parent(&runtime, &principal).await;
+        let peer = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "once", peer_limits(4, 10)))
+                .await
+                .unwrap(),
+        );
+
+        // Any other execute would re-activate the peer outside admission.
+        let error = runtime
+            .enqueue_session_execution(
+                &peer.thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("follow-up".to_owned()),
+                    metadata: None,
+                    input_lines: vec!["{}".to_owned()],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .expect_err("a follow-up execute on a peer is refused");
+        assert!(
+            matches!(error, SessionRuntimeError::BadRequest(_)),
+            "{error}"
+        );
+        assert_eq!(peer_execution_count(&store, &peer.thread_key).await, 1);
+
+        // The parent switching harness does not turn the replay into a conflict.
+        sqlx::query("update sessions set harness_type = 'codex' where thread_key = $1")
+            .bind(parent.as_str())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let replay = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "once", peer_limits(4, 10)))
+                .await
+                .unwrap(),
+        );
+        assert!(replay.replayed);
+        assert_eq!(replay.execution_id, peer.execution_id);
         reset_test_store(&store).await;
     }
 }
