@@ -277,7 +277,21 @@ async fn sandbox_spawn_peer(
         spawn_response(outcome)
     }
     .await;
-    let response = attempt?;
+    prefer_committed_replay(&runtime, input, attempt).await
+}
+
+/// A same-key request can commit at any point after the step-1 lookup, so a
+/// refusal or busy response from later on is checked against a committed
+/// replay, which is the answer instead. Errors are checked by the status they
+/// answer with. A binding or identity refusal (401, 403: a lost proxy, a
+/// detached parent, a revoked principal) is never overridden, since a replay
+/// is only this request's if the caller is still who it was.
+pub(crate) async fn prefer_committed_replay(
+    runtime: &SessionRuntime,
+    input: SpawnPeerInput<'_>,
+    attempt: Result<Response, ApiError>,
+) -> Result<Response, ApiError> {
+    let response = attempt.unwrap_or_else(IntoResponse::into_response);
     if is_refusal(response.status())
         && let Ok(Some(outcome @ SpawnPeerOutcome::Spawned(_))) =
             runtime.replay_peer_spawn(input).await
@@ -339,12 +353,13 @@ fn spawn_busy() -> Response {
     )
 }
 
-/// A refusal a committed replay should override: everything but a lost
-/// binding (401), which a replay doesn't outrank.
+/// A refusal a committed replay overrides: a bad request (a harness that
+/// can't run), a conflict, an unsupported harness, a limit, or busy. Not 401
+/// or 403, which a replay doesn't outrank.
 fn is_refusal(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::FORBIDDEN
+        StatusCode::BAD_REQUEST
             | StatusCode::CONFLICT
             | StatusCode::UNPROCESSABLE_ENTITY
             | StatusCode::TOO_MANY_REQUESTS
@@ -429,4 +444,25 @@ fn spawn_response(outcome: SpawnPeerOutcome) -> Result<Response, ApiError> {
             .into_response(),
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replay_overrides_only_refusals_that_are_not_about_the_caller() {
+        for status in [400, 409, 422, 429, 503] {
+            assert!(
+                is_refusal(StatusCode::from_u16(status).unwrap()),
+                "{status}"
+            );
+        }
+        for status in [200, 201, 401, 403, 404, 500] {
+            assert!(
+                !is_refusal(StatusCode::from_u16(status).unwrap()),
+                "{status}"
+            );
+        }
+    }
 }

@@ -2561,6 +2561,7 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
             .unwrap(),
         ),
     );
+    let runtime = state.runtime().unwrap();
     let app = build_router_with_app_state(state);
     let token = |proxy: i64, sandbox: &str| {
         peer_spawn_token(
@@ -2667,6 +2668,71 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
         json_body(response).await["error"]["details"]["reason"],
         "parent_principal_mismatch"
     );
+
+    // A refusal or busy answer reached after step 1 yields to a same-key
+    // spawn that committed meanwhile ("one" did); a binding or identity
+    // refusal doesn't, and nothing overrides a refusal for an uncommitted key.
+    {
+        use axum::response::IntoResponse;
+        use centaur_session_runtime::SpawnPeerInput;
+        use centaur_session_sqlx::PeerSpawnLimits;
+
+        use crate::console::areas::peers::prefer_committed_replay;
+
+        let input = |key: &'static str| SpawnPeerInput {
+            principal: &principal_oid,
+            parent_thread_key: &parent,
+            idempotency_key: key,
+            name: Some("verify"),
+            brief: "Run the tests.",
+            harness_type: None,
+            limits: PeerSpawnLimits {
+                max_active_per_principal: 4,
+                max_per_parent: 10,
+            },
+            sandbox_id: &sandbox,
+        };
+        for (refused, expected) in [
+            (StatusCode::TOO_MANY_REQUESTS, StatusCode::OK),
+            (StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK),
+            (StatusCode::CONFLICT, StatusCode::OK),
+            (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+            (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        ] {
+            let response = prefer_committed_replay(
+                &runtime,
+                input("one"),
+                Ok((refused, "refused").into_response()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), expected, "{refused}");
+            if expected == StatusCode::OK {
+                let replay = json_body(response).await;
+                assert_eq!(replay["data"]["thread_key"], child.as_str());
+                assert_eq!(replay["data"]["replayed"], true);
+            }
+        }
+        // An error is checked by the status it answers with.
+        let response = prefer_committed_replay(
+            &runtime,
+            input("one"),
+            Err(crate::ApiError::BadRequest(
+                "nanocode is not enabled".to_owned(),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = prefer_committed_replay(
+            &runtime,
+            input("never-committed"),
+            Ok((StatusCode::TOO_MANY_REQUESTS, "refused").into_response()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
 
     // Another admission holding the principal's peer-spawn lock past the
     // session-side lock timeout makes this one busy, not a 500.
