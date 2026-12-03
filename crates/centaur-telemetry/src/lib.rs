@@ -50,6 +50,7 @@ pub const SESSION_EXECUTIONS_TOTAL: &str = "centaur_session_executions_total";
 pub const SESSION_EXECUTION_DURATION_SECONDS: &str = "centaur_session_execution_duration_seconds";
 pub const SESSION_FIRST_TOKEN_LATENCY_SECONDS: &str = "centaur_session_first_token_latency_seconds";
 pub const SESSION_FAILURES_TOTAL: &str = "centaur_session_failures_total";
+pub const SESSION_OUTCOMES_TOTAL: &str = "centaur_session_outcomes_total";
 pub const SESSION_STDOUT_LINES_DROPPED_TOTAL: &str = "centaur_session_stdout_lines_dropped_total";
 pub const SANDBOX_OPERATIONS_TOTAL: &str = "centaur_sandbox_operations_total";
 pub const SANDBOX_STARTUP_DURATION_SECONDS: &str = "centaur_sandbox_startup_duration_seconds";
@@ -317,6 +318,18 @@ pub fn record_session_failure(harness: &str, failure_class: &str) {
         SESSION_FAILURES_TOTAL,
         "failure_class" => normalize_label(failure_class),
         "harness" => normalize_label(harness),
+    )
+    .increment(1);
+}
+
+/// One finished execution by harness and session outcome (`completed`,
+/// `failed`, `abandoned`, `interrupted`). Principals stay out of these labels;
+/// they travel on the `session_outcome` log event instead.
+pub fn record_session_outcome(harness: &str, outcome: &'static str) {
+    metrics::counter!(
+        SESSION_OUTCOMES_TOTAL,
+        "harness" => normalize_label(harness),
+        "outcome" => outcome,
     )
     .increment(1);
 }
@@ -592,6 +605,10 @@ fn describe_metrics() {
     metrics::describe_counter!(
         SESSION_FAILURES_TOTAL,
         "Session execution failures by harness and low-cardinality failure class."
+    );
+    metrics::describe_counter!(
+        SESSION_OUTCOMES_TOTAL,
+        "Finished session executions by harness and outcome (completed, failed, abandoned, interrupted)."
     );
     metrics::describe_counter!(
         SANDBOX_OPERATIONS_TOTAL,
@@ -934,6 +951,7 @@ mod tests {
         record_session_execution_finished("codex", "completed", Some(Duration::from_secs(2)));
         record_session_first_token_latency("codex", Duration::from_millis(750));
         record_session_failure("codex", "timeout");
+        record_session_outcome("codex", "abandoned");
         record_sandbox_operation("local", "create", "success");
         record_sandbox_startup_duration("local", "success", Duration::from_secs(4));
         record_sandbox_warm_pool_claim("hit");
@@ -960,6 +978,10 @@ mod tests {
         assert!(metrics.contains(
             r#"centaur_session_failures_total{failure_class="timeout",harness="codex"}"#
         ));
+        assert!(
+            metrics
+                .contains(r#"centaur_session_outcomes_total{harness="codex",outcome="abandoned"}"#)
+        );
         assert!(metrics.contains(
             r#"centaur_sandbox_operations_total{backend="local",operation="create",status="success"}"#
         ));

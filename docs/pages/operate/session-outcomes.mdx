@@ -1,0 +1,42 @@
+---
+title: Session outcomes
+description: How api-rs reports each finished turn as completed, failed, abandoned, or interrupted, and who it ran for.
+---
+
+# Session outcomes
+
+Every execution (one turn of a session) that reaches a terminal state produces
+two signals in api-rs:
+
+- A structured log event, `event="session_outcome"`, with the principals that
+  owned the turn. Ship api-rs logs to your log backend and query it there.
+- A counter, `centaur_session_outcomes_total{harness, outcome}`. It has no user
+  or principal labels, so it is safe for Prometheus cardinality.
+
+## Outcomes
+
+| Outcome       | Meaning                                                                                       |
+| ------------- | --------------------------------------------------------------------------------------------- |
+| `completed`   | The harness finished the turn.                                                                |
+| `interrupted` | The turn was cancelled, by the user or by a parent session stopping a peer.                   |
+| `abandoned`   | The turn never finished: it exceeded its time limit, or its sandbox was evicted or not found. |
+| `failed`      | Any other error from the harness or runtime.                                                  |
+
+## Log fields
+
+| Field                    | Description                                                                         |
+| ------------------------ | ----------------------------------------------------------------------------------- |
+| `thread_key`             | Session thread key, for example `slack:C123:1700000000.000100`.                     |
+| `execution_id`           | The finished execution.                                                             |
+| `harness`                | Harness type, for example `codex` or `claudecode`.                                  |
+| `persona_id`             | Persona the session runs, when set.                                                 |
+| `outcome`                | One of the outcomes above.                                                          |
+| `status`                 | Raw execution status: `completed`, `failed`, or `cancelled`.                        |
+| `failure_class`          | Low-cardinality failure class for failed turns, for example `timeout` or `oom`.     |
+| `conversation_principal` | Console principal the session's sandbox runs as (the channel or DM principal).      |
+| `requester_principal`    | Console principal of the linked person who sent the turn, when the requester is linked. |
+| `duration_ms`            | Time from execution start to completion.                                            |
+
+The requester principal is also stored on the execution row as
+`session_executions.metadata->>'centaur.requester_principal'`, so reports can
+join outcomes to people from the database without parsing logs.

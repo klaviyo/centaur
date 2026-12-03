@@ -552,6 +552,35 @@ impl PgSessionStore {
         Ok(())
     }
 
+    /// Records the linked requester principal resolved for this execution, so
+    /// the terminal `session_outcome` event can attribute the turn to a person
+    /// even after a restart moves stdout ownership to another process.
+    pub async fn set_execution_requester_principal(
+        &self,
+        execution_id: &str,
+        principal_id: &str,
+    ) -> Result<(), SessionStoreError> {
+        let updated = sqlx::query_scalar::<_, String>(
+            r#"
+            update session_executions
+            set metadata = metadata || jsonb_build_object('centaur.requester_principal', $2::text),
+                updated_at = now()
+            where execution_id = $1
+            returning execution_id
+            "#,
+        )
+        .bind(execution_id)
+        .bind(principal_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if updated.is_none() {
+            return Err(SessionStoreError::ExecutionNotFound {
+                execution_id: execution_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn active_execution_for_thread(
         &self,
         thread_key: &ThreadKey,
