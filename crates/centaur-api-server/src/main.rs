@@ -291,6 +291,9 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         }
     }
 
+    if let Some(console) = args.console_write_db() {
+        centaur_api_server::spawn_swarm_wakes(pool.clone(), console, runtime.clone());
+    }
     app_state.mark_ready(runtime, workflows, Some(pool), hands);
     info!("centaur api-rs runtime initialized");
     Ok(())

@@ -194,6 +194,9 @@ async fn sandbox_secret(
         .unwrap_or(false)
     {
         capabilities.push("sessions.spawn_peer");
+        if token.binding.is_none() {
+            capabilities.push("swarm.board");
+        }
     }
     if token.binding.is_none() {
         capabilities.push("sessions.stop_peer");

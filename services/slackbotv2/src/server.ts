@@ -1,4 +1,5 @@
 import pg from 'pg'
+import { startBoardDelivery } from './swarm-board'
 import { createSlackbotV2, type SlackbotV2Options } from './index'
 import { createBotRegistry } from './bot-registry'
 import { parseChannelDefaults } from './channel-defaults'
@@ -131,6 +132,10 @@ if (options.postgresUrl && !options.postgresPool) {
   options.postgresPool = sharedPool
 }
 
+const stopBoardDelivery = options.postgresPool && startBoardDelivery(
+  options.postgresPool, botToken, slackApiUrl ?? 'https://slack.com/api/', slackApiTimeoutMs ?? 10_000,
+  () => consoleLogger.warn('swarm board delivery query failed', {})
+)
 const { app, drain } = createSlackbotV2(options)
 const botRegistry = createBotRegistry({ baseOptions: options })
 botRegistry.start()
@@ -187,6 +192,7 @@ let shuttingDown = false
 const shutdown = async (signal: string): Promise<void> => {
   if (shuttingDown) return
   shuttingDown = true
+  stopBoardDelivery?.()
   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
   const [defaultUnfinished, botsUnfinished] = await Promise.all([

@@ -11,7 +11,9 @@ mod routes;
 mod scheduled_tasks;
 mod slack_external_teams;
 mod slack_proxy;
+mod swarm_wakes;
 mod tool_discovery;
+pub use swarm_wakes::spawn_swarm_wakes;
 pub mod types;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};
@@ -54,7 +56,7 @@ mod tests {
         ObservedSandbox, SandboxBackend, SandboxError, SandboxHandle, SandboxId, SandboxIo,
         SandboxResult, SandboxSpec, SandboxStatus,
     };
-    use centaur_session_runtime::{SandboxRuntime, SessionPrincipalRegistrar};
+    use centaur_session_runtime::{SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime};
     use centaur_session_sqlx::PgSessionStore;
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use serde_json::{Value, json};
@@ -149,6 +151,14 @@ mod tests {
             labels: Default::default(),
             sandbox_observability_enabled: true,
         }
+    }
+
+    pub(crate) fn board_test_runtime(store: PgSessionStore) -> SessionRuntime {
+        SessionRuntime::new(
+            store,
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            TestSessionPrincipalRegistrar,
+        )
     }
 
     fn build_router_with_runtime(

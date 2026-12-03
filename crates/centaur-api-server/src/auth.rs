@@ -74,6 +74,7 @@ pub(crate) enum Capability {
     /// handler re-checks that setting and the limits on every request.
     SessionsSpawnPeer,
     SessionsStopPeer,
+    SwarmBoard,
     // A sandbox credential that may act as the linked active Console admin.
     ConsoleDelegate,
 }
@@ -129,6 +130,7 @@ impl Capability {
             Self::SandboxOauthApps => "sandbox.oauth_apps",
             Self::SessionsSpawnPeer => "sessions.spawn_peer",
             Self::SessionsStopPeer => "sessions.stop_peer",
+            Self::SwarmBoard => "swarm.board",
             Self::ConsoleDelegate => "console.delegate",
         }
     }
@@ -136,7 +138,7 @@ impl Capability {
     /// Parses a sandbox token capability name. Unknown names are ignored so a
     /// newer proxy-sync can add one without breaking an older api-rs.
     pub(crate) fn from_str(name: &str) -> Option<Self> {
-        const ALL: [Capability; 24] = [
+        const ALL: [Capability; 25] = [
             Capability::SessionsRead,
             Capability::SessionsWrite,
             Capability::SessionsSandboxRelease,
@@ -160,6 +162,7 @@ impl Capability {
             Capability::SandboxOauthApps,
             Capability::SessionsSpawnPeer,
             Capability::SessionsStopPeer,
+            Capability::SwarmBoard,
             Capability::ConsoleDelegate,
         ];
         ALL.into_iter()
@@ -205,7 +208,8 @@ impl Capability {
             | Self::SandboxTasks
             | Self::SandboxOauthApps
             | Self::SessionsSpawnPeer
-            | Self::SessionsStopPeer => Surface::Sandbox,
+            | Self::SessionsStopPeer
+            | Self::SwarmBoard => Surface::Sandbox,
             Self::SessionsRead
             | Self::SessionsWrite
             | Self::SessionsSandboxRelease
