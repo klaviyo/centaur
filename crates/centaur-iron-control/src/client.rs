@@ -10,7 +10,7 @@
 use sqlx::PgPool;
 
 use crate::database;
-use crate::error::Result;
+use crate::error::{IronControlError, Result};
 use crate::in_process;
 use crate::models::{
     AwsAuthSecretInput, EffectiveConfig, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant,
@@ -74,6 +74,21 @@ impl IronControlClient {
         subject: &str,
     ) -> Result<Option<Principal>> {
         in_process::resolve_linked_requester(&self.pool, provider, subject).await
+    }
+
+    /// Who to credit for a turn the linked ``provider`` account ``subject``
+    /// triggered: the linked Console user's name and GitHub login. ``None``
+    /// when no unique eligible user linked it.
+    pub async fn linked_requester_attribution(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<crate::LinkedRequesterAttribution>> {
+        centaur_console_db::linked_requester::linked_requester_attribution(
+            &self.pool, provider, subject,
+        )
+        .await
+        .map_err(IronControlError::ConsoleDb)
     }
 
     /// Assign a role (by OID) to a principal (by OID).
