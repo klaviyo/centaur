@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -98,8 +101,10 @@ def test_handler_runs_one_scoped_agent_turn_and_delivers_its_text():
     assert prompt == (
         f"{console_workflow.SCHEDULED_TASK_EXECUTION_INSTRUCTIONS}\n\n"
         "Task to execute:\nSummarize open incidents\n\n"
-        f"{console_workflow.SLACK_MRKDWN_INSTRUCTIONS}"
+        f"{console_workflow.SLACK_MRKDWN_INSTRUCTIONS}\n\n"
+        f"{console_workflow.SLACK_CARD_INSTRUCTIONS}"
     )
+    assert "lists instead of Markdown tables" not in prompt
     assert kwargs["principal"] == "console-user-author"
     assert kwargs["message_id"] == "absurd-workflow:task-456:1:user"
     assert kwargs["idempotency_key"] == (
@@ -407,3 +412,312 @@ def test_handler_rejects_missing_required_input_before_starting_an_agent():
     assert context.agent_calls == []
     assert context.step_calls == []
     assert context.slack_calls == []
+
+
+REPORT_CARD = {
+    "root": "card",
+    "elements": {
+        "card": {
+            "type": "Card",
+            "props": {"title": "Agency workflows"},
+            "children": ["kpis", "table"],
+        },
+        "kpis": {"type": "Fields", "props": {}, "children": ["messages"]},
+        "messages": {
+            "type": "Field",
+            "props": {"label": "Messages", "value": 1279},
+            "children": [],
+        },
+        "table": {
+            "type": "Table",
+            "props": {
+                "headers": ["Agency", "Total"],
+                "rows": [["ECD", "283 / 67"], ["Andzen", 253]],
+                "caption": "By agency",
+            },
+            "children": [],
+        },
+    },
+}
+REPORT_CARD_BLOCKS = [
+    {
+        "type": "header",
+        "text": {"type": "plain_text", "text": "Agency workflows", "emoji": True},
+    },
+    {"type": "section", "fields": [{"type": "mrkdwn", "text": "*Messages*\n1279"}]},
+    {
+        "type": "data_table",
+        "caption": "By agency",
+        "rows": [
+            [{"type": "raw_text", "text": "Agency"}, {"type": "raw_text", "text": "Total"}],
+            [{"type": "raw_text", "text": "ECD"}, {"type": "raw_text", "text": "283 / 67"}],
+            [{"type": "raw_text", "text": "Andzen"}, {"type": "raw_text", "text": "253"}],
+        ],
+    },
+]
+FOOTER = "Sent by <@U0123456789>'s scheduled task"
+HANDLER_INPUT = {
+    "prompt": "Report agency workflows",
+    "principal": "console-user-author",
+    "channel": "C0123456789",
+    "slack_user_id": "U0123456789",
+    "scheduled_task_id": "tsk_123",
+}
+
+
+def card_fence(spec) -> str:
+    return f"```json-render\n{json.dumps(spec)}\n```"
+
+
+def section(text: str):
+    return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
+
+
+def footer_block():
+    return {"type": "context", "elements": [{"type": "mrkdwn", "text": FOOTER}]}
+
+
+def test_handler_posts_a_json_render_card_in_the_report_message():
+    context = FakeContext(
+        result_text=f"*Summary*: 1,279 messages.\n\n{card_fence(REPORT_CARD)}\n\nSee thread."
+    )
+
+    result = asyncio.run(console_workflow.handler(HANDLER_INPUT, context))
+
+    body = "*Summary*: 1,279 messages.\n\nSee thread."
+    assert context.slack_calls == [
+        (
+            "C0123456789",
+            f"{body}\n\n{FOOTER}",
+            slack_args(0, blocks=[section(body), *REPORT_CARD_BLOCKS, footer_block()]),
+        )
+    ]
+    assert result["card"] == {"rendered": True}
+
+
+def test_handler_posts_a_card_only_reply_with_the_footer_as_text():
+    context = FakeContext(result_text=card_fence(REPORT_CARD))
+
+    asyncio.run(console_workflow.handler(HANDLER_INPUT, context))
+
+    assert context.slack_calls == [
+        (
+            "C0123456789",
+            FOOTER,
+            slack_args(0, blocks=[*REPORT_CARD_BLOCKS, footer_block()]),
+        )
+    ]
+
+
+def test_handler_puts_the_card_in_the_last_message_of_a_long_reply():
+    long_text = "word " * 1_000
+    context = FakeContext(result_text=f"{long_text}\n\n{card_fence(REPORT_CARD)}")
+
+    asyncio.run(console_workflow.handler(HANDLER_INPUT, context))
+
+    assert len(context.slack_calls) == 2
+    assert "blocks" not in context.slack_calls[0][2]
+    last_blocks = context.slack_calls[-1][2]["blocks"]
+    assert last_blocks[-4:] == [*REPORT_CARD_BLOCKS, footer_block()]
+    assert context.slack_calls[-1][2]["thread_ts"] == "123.1"
+    assert all("json-render" not in call[1] for call in context.slack_calls)
+
+
+def test_handler_leaves_an_invalid_card_in_the_text():
+    spec = {"root": "card", "elements": {"card": {"type": "Card", "props": {}, "children": ["x"]}}}
+    response_text = f"Report\n\n{card_fence(spec)}"
+    context = FakeContext(result_text=response_text)
+
+    result = asyncio.run(console_workflow.handler(HANDLER_INPUT, context))
+
+    assert context.slack_calls[0][1] == f"{response_text}\n\n{FOOTER}"
+    assert context.slack_calls[0][2]["blocks"] == [section(response_text), footer_block()]
+    assert result["card"] == {"rendered": False, "issues": ['missing element "x"']}
+
+
+def test_handler_leaves_several_cards_in_the_text():
+    response_text = f"{card_fence(REPORT_CARD)}\n\n{card_fence(REPORT_CARD)}"
+    context = FakeContext(result_text=response_text)
+
+    result = asyncio.run(console_workflow.handler(HANDLER_INPUT, context))
+
+    assert context.slack_calls[0][1] == f"{response_text}\n\n{FOOTER}"
+    assert "card" not in result
+
+
+def test_handler_posts_the_card_as_text_when_slack_rejects_its_blocks():
+    class RejectingContext(FakeContext):
+        async def post_to_slack(self, channel, text, **kwargs):
+            if any(block["type"] == "data_table" for block in kwargs.get("blocks", [])):
+                self.slack_calls.append((channel, text, kwargs))
+                raise RuntimeError("Slack chat.postMessage failed: invalid_blocks")
+            return await super().post_to_slack(channel, text, **kwargs)
+
+    context = RejectingContext(result_text=f"Report\n\n{card_fence(REPORT_CARD)}")
+
+    result = asyncio.run(console_workflow.handler(HANDLER_INPUT, context))
+
+    assert len(context.slack_calls) == 2
+    fallback = context.slack_calls[1]
+    assert fallback[1] == f"Report\n\n{FOOTER}"
+    assert fallback[2]["client_msg_id"] == context.slack_calls[0][2]["client_msg_id"]
+    fallback_text = fallback[2]["blocks"][0]["text"]["text"]
+    assert fallback_text.startswith("Report\n\n*Agency workflows*\n\n*Messages*: 1279")
+    assert "Agency | Total" in fallback_text
+    assert "ECD    | 283 / 67" in fallback_text
+    assert fallback[2]["blocks"][-1] == footer_block()
+    assert result["card"] == {
+        "rendered": False,
+        "issues": ["Slack chat.postMessage failed: invalid_blocks"],
+    }
+
+
+def test_handler_does_not_retry_other_slack_failures_as_text():
+    class FailingContext(FakeContext):
+        async def post_to_slack(self, channel, text, **kwargs):
+            raise RuntimeError("Slack chat.postMessage failed: channel_not_found")
+
+    context = FailingContext(result_text=f"Report\n\n{card_fence(REPORT_CARD)}")
+
+    with pytest.raises(RuntimeError, match="channel_not_found"):
+        asyncio.run(console_workflow.handler(HANDLER_INPUT, context))
+
+
+@pytest.mark.parametrize(
+    ("spec", "issue"),
+    [
+        (
+            {"root": "t", "elements": {"t": {"type": "Text", "props": {"content": "x"}}}},
+            "t: the root element must be a Card",
+        ),
+        (
+            {
+                "root": "c",
+                "elements": {
+                    "c": {"type": "Card", "props": {}, "children": ["a", "b"]},
+                    "a": {"type": "Table", "props": {"headers": ["x"], "rows": []}},
+                    "b": {"type": "Table", "props": {"headers": ["x"], "rows": []}},
+                },
+            },
+            "at most 1 Table per message",
+        ),
+        (
+            {
+                "root": "c",
+                "elements": {
+                    "c": {"type": "Card", "props": {}, "children": ["a"]},
+                    "a": {"type": "Table", "props": {"headers": ["x", "y"], "rows": [["1"]]}},
+                },
+            },
+            "a: row 0 has 1 cells, expected 2",
+        ),
+        (
+            {
+                "root": "c",
+                "elements": {
+                    "c": {"type": "Card", "props": {}, "children": ["a"]},
+                    "a": {"type": "Button", "props": {"label": "x"}},
+                },
+            },
+            'a: unknown component "Button"',
+        ),
+        (
+            {"root": "c", "elements": {"c": {"type": "Card", "props": {}, "children": []}}},
+            "the Card needs a title, an image or at least one child",
+        ),
+    ],
+)
+def test_slack_card_rejects_specs_slackbotv2_rejects(spec, issue):
+    with pytest.raises(console_workflow.SlackCardError) as error:
+        console_workflow._slack_card_blocks(json.dumps(spec))
+    assert issue in error.value.issues
+
+
+def test_slack_card_renders_charts_sections_and_links_like_slackbotv2():
+    spec = {
+        "root": "c",
+        "elements": {
+            "c": {"type": "Card", "props": {}, "children": ["s", "d", "bar", "pie", "a"]},
+            "s": {"type": "Section", "props": {}, "children": ["bold", "nested", "empty"]},
+            "bold": {"type": "Text", "props": {"content": "**Top** workflows", "style": "bold"}},
+            "nested": {"type": "Card", "props": {"title": "Nested", "subtitle": "sub"}},
+            "empty": {"type": "Section", "props": {}, "children": []},
+            "d": {"type": "Divider", "props": {}},
+            "bar": {
+                "type": "Chart",
+                "props": {
+                    "title": "Messages per day",
+                    "chart": {
+                        "type": "bar",
+                        "categories": ["Mon", "Tue"],
+                        "series": [{"name": "Msgs", "values": [10, 12.5]}],
+                        "yLabel": "count",
+                    },
+                },
+            },
+            "pie": {
+                "type": "Chart",
+                "props": {
+                    "title": "Share",
+                    "chart": {"type": "pie", "segments": [{"label": "A", "value": 3}]},
+                },
+            },
+            "a": {"type": "Actions", "props": {}, "children": ["link"]},
+            "link": {
+                "type": "LinkButton",
+                "props": {"label": "Dashboard", "url": "https://example.com/d"},
+            },
+        },
+    }
+
+    # Expected output was captured from slackbotv2's buildGenerativeUiCard and
+    # @chat-adapter/slack's cardToBlockKit for the same spec.
+    assert console_workflow._slack_card_blocks(json.dumps(spec)) == [
+        section("**Top* workflows*"),
+        section("*Nested*"),
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": "sub"}]},
+        {"type": "divider"},
+        {
+            "type": "data_visualization",
+            "title": "Messages per day",
+            "chart": {
+                "type": "bar",
+                "series": [
+                    {
+                        "name": "Msgs",
+                        "data": [{"label": "Mon", "value": 10}, {"label": "Tue", "value": 12.5}],
+                    }
+                ],
+                "axis_config": {"categories": ["Mon", "Tue"], "y_label": "count"},
+            },
+        },
+        {
+            "type": "data_visualization",
+            "title": "Share",
+            "chart": {"type": "pie", "segments": [{"label": "A", "value": 3}]},
+        },
+        {
+            "type": "actions",
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Dashboard", "emoji": True},
+                    "action_id": "link-https://example.com/d",
+                    "url": "https://example.com/d",
+                }
+            ],
+        },
+    ]
+
+
+def test_card_instructions_list_the_components_slackbotv2_documents():
+    doc = (
+        Path(__file__).resolve().parents[2] / "services" / "slackbotv2" / "GENERATIVE_UI.md"
+    )
+    if not doc.exists():
+        pytest.skip("slackbotv2 is not in this checkout")
+    component_line = re.compile(r"^- (\w+): \{", re.M)
+    documented = set(component_line.findall(doc.read_text()))
+    instructed = set(component_line.findall(console_workflow.SLACK_CARD_INSTRUCTIONS))
+    assert instructed == console_workflow.SLACK_CARD_COMPONENTS
+    assert documented == instructed
