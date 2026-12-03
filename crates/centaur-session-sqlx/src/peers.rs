@@ -710,12 +710,17 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::raw_sql(include_str!(
-            "../migrations/9002_session_peer_spawns_started_only.sql"
-        ))
-        .execute(store.pool())
-        .await
-        .unwrap();
+        // Only the migration's reconciliation statements: its DDL takes table
+        // locks that deadlock with the other tests running in parallel, and the
+        // migration suite already runs the whole file on a fresh install.
+        let migration = include_str!("../migrations/9002_session_peer_spawns_started_only.sql");
+        let reconciliation = &migration[..migration
+            .find("alter table session_peer_spawns")
+            .expect("the migration alters the table after reconciling")];
+        sqlx::raw_sql(reconciliation)
+            .execute(store.pool())
+            .await
+            .unwrap();
         let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
             "select idempotency_key, state, execution_id from session_peer_spawns where parent_thread_key = $1 order by idempotency_key",
         )
