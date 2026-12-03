@@ -192,6 +192,19 @@ impl SessionRuntime {
         Ok((session.sandbox_id.as_deref() == Some(sandbox_id)).then_some(session))
     }
 
+    pub async fn stop_peers(
+        &self,
+        parent: &ThreadKey,
+        sandbox: &str,
+        principal: &str,
+        execution_id: Option<&str>,
+    ) -> Result<Vec<centaur_session_sqlx::PeerStopResult>, SessionRuntimeError> {
+        Ok(self
+            .store
+            .request_peer_stops(parent, sandbox, principal, execution_id)
+            .await?)
+    }
+
     /// Admits, starts and dispatches one peer, with the limits in `input`. A
     /// denial is an outcome, not an error. api-rs runs the three steps itself
     /// so it can hold the Console's peer-spawn policy steady across admission.

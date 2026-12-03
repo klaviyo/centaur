@@ -16,7 +16,7 @@
 //! release after a rollback is ignored here and taken over by the next spawn
 //! with the same key.
 
-use centaur_session_core::SessionMessageInput;
+use centaur_session_core::{SessionMessageInput, ThreadKey};
 use serde_json::Value;
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -68,6 +68,13 @@ impl PeerSpawnRequest<'_> {
             || (!stored.starts_with(PEER_DIGEST_PREFIX)
                 && self.legacy_request_digest == Some(stored))
     }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PeerStopResult {
+    pub thread_key: String,
+    pub execution_id: String,
+    pub status: String,
 }
 
 /// The peer's brief and first execution, written with the spawn row.
@@ -335,6 +342,83 @@ impl PgSessionStore {
         .fetch_optional(&self.pool)
         .await?
         .flatten())
+    }
+
+    /// Stop one admitted execution, or all active children of this bound parent.
+    /// Lock executions against the queued-to-running transition. A running
+    /// turn keeps its quota slot until the harness reports a terminal result.
+    pub async fn request_peer_stops(
+        &self,
+        parent: &ThreadKey,
+        sandbox: &str,
+        principal: &str,
+        execution_id: Option<&str>,
+    ) -> Result<Vec<PeerStopResult>, SessionStoreError> {
+        let mut tx = self.begin_admission().await?;
+        let bound: Option<String> = sqlx::query_scalar(
+            "select thread_key from sessions where thread_key = $1 and sandbox_id = $2 for share",
+        )
+        .bind(parent.as_str())
+        .bind(sandbox)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if bound.is_none() {
+            return Err(SessionStoreError::NotFound {
+                thread_key: parent.to_string(),
+            });
+        }
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "select e.thread_key, e.execution_id, e.status
+             from session_peer_spawns p join session_executions e
+               on e.execution_id = p.execution_id and e.thread_key = p.child_thread_key
+             where p.parent_thread_key = $1 and p.principal = $2 and p.state = 'started'
+               and (($3::text is null and e.status in ('queued','running')) or e.execution_id = $3)
+             order by e.execution_id for update of e",
+        )
+        .bind(parent.as_str())
+        .bind(principal)
+        .bind(execution_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut results = Vec::with_capacity(rows.len());
+        for (thread_key, execution_id, mut status) in rows {
+            if status == "queued" {
+                sqlx::query("update session_executions set status = 'cancelled', completed_at = now(), updated_at = now(), error = 'Stopped by parent' where execution_id = $1")
+                    .bind(&execution_id).execute(&mut *tx).await?;
+                let key = ThreadKey::parse(&thread_key)
+                    .map_err(|e| SessionStoreError::InvalidPersistedValue(e.to_string()))?;
+                crate::insert_session_event(
+                    &mut *tx,
+                    &key,
+                    Some(&execution_id),
+                    "session.execution_cancelled",
+                    serde_json::json!({"execution_id":execution_id, "reason":"Stopped by parent"}),
+                )
+                .await?;
+                status = "cancelled".to_owned();
+            } else if status == "running" {
+                sqlx::query("update session_peer_spawns set stop_requested = true where child_thread_key = $1 and not stop_requested")
+                    .bind(&thread_key).execute(&mut *tx).await?;
+                status = "stop_requested".to_owned();
+            }
+            results.push(PeerStopResult {
+                thread_key,
+                execution_id,
+                status,
+            });
+        }
+        tx.commit().await?;
+        Ok(results)
+    }
+
+    /// Read by the replica holding the execution's stdout lease.
+    pub async fn stopping_peer_sandbox(
+        &self,
+        thread_key: &ThreadKey,
+        execution_id: &str,
+    ) -> Result<Option<String>, SessionStoreError> {
+        Ok(sqlx::query_scalar("select s.sandbox_id from session_peer_spawns p join sessions s on s.thread_key = p.child_thread_key where p.child_thread_key = $1 and p.execution_id = $2 and p.stop_requested and s.sandbox_id is not null")
+            .bind(thread_key.as_str()).bind(execution_id).fetch_optional(&self.pool).await?)
     }
 
     async fn begin_admission(&self) -> Result<Transaction<'static, Postgres>, SessionStoreError> {
@@ -711,6 +795,65 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_stop_is_parent_scoped_and_idempotent() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let a = Spawn::new(&store, &principal, &unique("slack:parent"), "a").await;
+        let b = Spawn::new(&store, &principal, &unique("slack:other"), "b").await;
+        let parent = ThreadKey::parse(a.parent.clone()).unwrap();
+        let first = started(start(&store, &a, limits(4, 4)).await);
+        let other = started(start(&store, &b, limits(4, 4)).await);
+        assert!(
+            store
+                .request_peer_stops(&parent, &a.sandbox, &principal, Some(&other.execution_id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .request_peer_stops(&parent, &b.sandbox, &principal, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .request_peer_stops(&parent, &a.sandbox, "other-principal", None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let stopped = store
+            .request_peer_stops(&parent, &a.sandbox, &principal, None)
+            .await
+            .unwrap();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].execution_id, first.execution_id);
+        assert_eq!(stopped[0].status, "cancelled");
+        assert!(
+            !store
+                .mark_execution_running(&first.execution_id)
+                .await
+                .unwrap()
+                .claimed
+        );
+        let replay = store
+            .request_peer_stops(&parent, &a.sandbox, &principal, Some(&first.execution_id))
+            .await
+            .unwrap();
+        assert_eq!(replay[0].status, "cancelled");
+        assert!(
+            store
+                .mark_execution_running(&other.execution_id)
+                .await
+                .unwrap()
+                .claimed
+        );
     }
 
     #[tokio::test]
