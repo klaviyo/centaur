@@ -25,7 +25,8 @@ use centaur_console_db::{
 };
 use centaur_session_core::HarnessType;
 use centaur_session_runtime::{
-    PeerSpawnPreparation, SessionRuntimeError, SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome,
+    PeerSpawnPreparation, SessionRuntime, SessionRuntimeError, SpawnPeerDenial, SpawnPeerInput,
+    SpawnPeerOutcome,
 };
 use centaur_session_sqlx::{PeerSpawnLimits, SessionStoreError};
 use serde::{Deserialize, Serialize};
@@ -166,10 +167,13 @@ async fn sandbox_spawn_peer(
     // after authentication must not start a peer for the previous principal.
     // Admission checks it again under lock.
     let proxy_oid = context.claims.proxy_id.as_str();
-    let still_bound = centaur_console_db::find_console_proxy(&console, proxy_oid)
-        .await
-        .map_err(|error| ApiError::Internal(format!("failed to read proxy: {error}")))?
-        .is_some_and(|proxy| proxy.principal_id == Some(principal.id));
+    let still_bound = match centaur_console_db::find_console_proxy(&console, proxy_oid).await {
+        Ok(proxy) => proxy.is_some_and(|proxy| proxy.principal_id == Some(principal.id)),
+        Err(_) if !enabled => return Ok(spawning_disabled()),
+        Err(error) => {
+            return Err(ApiError::Internal(format!("failed to read proxy: {error}")));
+        }
+    };
     if !still_bound {
         return Ok(unassigned());
     }
@@ -191,17 +195,11 @@ async fn sandbox_spawn_peer(
         },
         sandbox_id: &context.claims.sandbox_id,
     };
-    // A replay starts nothing, so it is answered even after spawning is
-    // turned off; a new spawn is refused.
+    // With spawning off, only a replay is answered; a new spawn is refused.
     if !enabled {
-        // A replay (or a key conflict) is answered as such; anything else,
-        // including a failure to look, is the disabled refusal.
-        return match runtime.replay_peer_spawn(input.clone()).await {
-            Ok(Some(outcome)) => spawn_response(outcome),
-            Ok(None) | Err(_) => Ok(spawning_disabled()),
-        };
+        return replay_or_disabled(&runtime, input).await;
     }
-    let preparation = match runtime.prepare_peer_spawn(input).await {
+    let preparation = match runtime.prepare_peer_spawn(input.clone()).await {
         Ok(preparation) => preparation,
         Err(error) if is_store_timeout(&error) => return Ok(spawn_busy()),
         Err(error) => return Err(error.into()),
@@ -239,7 +237,12 @@ async fn sandbox_spawn_peer(
         return Ok(unassigned());
     };
     if !policy.sandbox_peer_spawns_enabled {
-        return Ok(spawning_disabled());
+        // Disabled since the first read. A same-key request may have
+        // committed meanwhile, so a replay is still answered as one.
+        if let Err(error) = policy_tx.rollback().await {
+            warn!(%error, "failed to end the peer-spawn policy transaction");
+        }
+        return replay_or_disabled(&runtime, input).await;
     }
     let outcome: Result<SpawnPeerOutcome, Option<ApiError>> = runtime
         .admit_peer_spawn(
@@ -278,10 +281,28 @@ fn policy_lock_failed(error: &sqlx::Error) -> Result<Response, ApiError> {
     )))
 }
 
-/// A session-side lock or statement timeout during the pre-check or
-/// admission, both of which take the principal's peer-spawn lock.
+/// With spawning off: the replay (or key conflict) for this request, else the
+/// disabled refusal, including when the lookup fails. A replay creates
+/// nothing; it may dispatch the already-admitted turn if that is still queued.
+async fn replay_or_disabled(
+    runtime: &SessionRuntime,
+    input: SpawnPeerInput<'_>,
+) -> Result<Response, ApiError> {
+    match runtime.replay_peer_spawn(input).await {
+        Ok(Some(outcome)) => spawn_response(outcome),
+        Ok(None) | Err(_) => Ok(spawning_disabled()),
+    }
+}
+
+/// A session-side wait that ran out during the pre-check or admission, both
+/// of which take the principal's peer-spawn lock: a lock or statement timeout,
+/// or no session pool connection within the pool's acquire timeout.
 fn is_store_timeout(error: &SessionRuntimeError) -> bool {
-    matches!(error, SessionRuntimeError::Store(SessionStoreError::Sqlx(sqlx)) if is_timeout(sqlx))
+    matches!(
+        error,
+        SessionRuntimeError::Store(SessionStoreError::Sqlx(sqlx))
+            if is_timeout(sqlx) || matches!(sqlx, sqlx::Error::PoolTimedOut)
+    )
 }
 
 /// A lock or statement timeout (`lock_timeout`, `statement_timeout`).

@@ -244,10 +244,6 @@ impl SessionRuntime {
             .clone()
             .unwrap_or_else(|| parent.harness_type.clone());
         let legacy_digest = first_release_digest(input.name, input.brief, &harness);
-        if !countable_harness(&harness) {
-            return denied(SpawnPeerDenial::HarnessNotSupported(harness));
-        }
-        self.admit_harness(&harness)?;
         let request = PeerSpawnRequest {
             principal: input.principal,
             parent_thread_key: input.parent_thread_key.as_str(),
@@ -272,6 +268,12 @@ impl SessionRuntime {
                 return decided(outcome);
             }
         }
+        // Only a spawn the pre-check would admit is refused for its harness, so
+        // a replay that committed meanwhile is answered as one.
+        if !countable_harness(&harness) {
+            return denied(SpawnPeerDenial::HarnessNotSupported(harness));
+        }
+        self.admit_harness(&harness)?;
 
         // 3. The peer session: idempotent, and no slot yet. Its brief is
         // written at admission, so only the admitted request's brief is stored.
@@ -410,7 +412,8 @@ impl SessionRuntime {
 
     /// Step 1 alone: the started peer for this request, a key conflict, or
     /// `None` when nothing was started under the key. api-rs answers a replay
-    /// with it even after spawning is disabled, since a replay starts nothing.
+    /// with it even after spawning is disabled: a replay creates nothing (it
+    /// may dispatch the already-admitted turn if that is still queued).
     pub async fn replay_peer_spawn(
         &self,
         input: SpawnPeerInput<'_>,

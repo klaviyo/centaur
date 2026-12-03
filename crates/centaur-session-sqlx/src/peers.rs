@@ -284,6 +284,8 @@ impl PgSessionStore {
         .await;
         let execution_id = match inserted {
             Ok(execution_id) => execution_id,
+            // Either unique index (the key, or one active execution per
+            // thread) means the deterministic child is already taken.
             Err(error) if is_unique_violation(&error) => {
                 return Ok(PeerSpawnAdmission::KeyConflict);
             }
