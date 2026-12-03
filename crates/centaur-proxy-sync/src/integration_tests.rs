@@ -896,7 +896,8 @@ async fn sandbox_token_carries_direct_and_role_slack_permissions() {
         .await;
     f.slack_permission("role_id", role, "C0000000002", false, false)
         .await;
-    let token = f.proxy(Some(principal), None, json!({})).await;
+    let requester = f.principal("requester").await;
+    let token = f.proxy(Some(principal), Some(requester), json!({})).await;
 
     let body = f.sync(&token).await;
     let secrets = body["secrets"].as_array().unwrap();
@@ -911,6 +912,10 @@ async fn sandbox_token_carries_direct_and_role_slack_permissions() {
             "download_channels": [],
             "history_channels": ["C0000000001"]
         })
+    );
+    assert_eq!(
+        claims["requester"],
+        centaur_console_db::oid("prn", requester)
     );
     assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
 }
@@ -938,6 +943,7 @@ async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
     assert_eq!(
         claims["capabilities"],
         json!([
+            "sessions.stop_peer",
             "slack.proxy",
             "sandbox.permissions",
             "sandbox.skills",

@@ -417,6 +417,16 @@ async fn persist_principal_row(
     Ok(query.fetch_one(&mut *conn).await?)
 }
 
+/// The principal row, re-read under a row lock held until the write commits.
+async fn lock_principal_row(conn: &mut PgConnection, id: i64) -> Result<PrincipalRow> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 async fn assign_default_roles(conn: &mut PgConnection, principal_id: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
@@ -537,6 +547,13 @@ async fn upsert_principal_once(
         }
     };
 
+    // Merge onto the row as it is under a lock, so a concurrent update (say,
+    // an operator turning peer spawning off) is never overwritten by a stale
+    // copy of a field this write did not carry.
+    let draft = match draft.id {
+        Some(id) => PrincipalDraft::from_row(&lock_principal_row(&mut tx, id).await?),
+        None => draft,
+    };
     let row = persist_principal(&mut tx, draft, write, was_new).await?;
     tx.commit().await?;
     Ok((row, was_new))

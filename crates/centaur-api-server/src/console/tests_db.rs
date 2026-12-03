@@ -2254,6 +2254,7 @@ async fn sandbox_peer_spawn_takes_no_principal_or_parent_from_the_body() {
     );
     for smuggled in [
         json!({"idempotency_key": "k", "brief": "b", "principal": "prn_someone_else"}),
+        json!({"idempotency_key": "k", "brief": "b", "requester": "prn_someone_else"}),
         json!({"idempotency_key": "k", "brief": "b", "parent_thread_key": "slack:C1:1.2"}),
     ] {
         let response = spawn_peer_request(&app, &token, smuggled.clone()).await;
@@ -2397,13 +2398,14 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     use centaur_session_runtime::{SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime};
     use centaur_session_sqlx::PgSessionStore;
 
-    struct IdleBackend;
+    struct IdleBackend(tokio::sync::mpsc::UnboundedSender<Option<String>>);
     #[async_trait]
     impl SandboxBackend for IdleBackend {
         fn name(&self) -> &'static str {
             "idle"
         }
-        async fn create(&self, _spec: SandboxSpec) -> SandboxResult<SandboxHandle> {
+        async fn create(&self, spec: SandboxSpec) -> SandboxResult<SandboxHandle> {
+            self.0.send(spec.iron_control_requester_principal).unwrap();
             Err(SandboxError::Unsupported {
                 backend: "idle",
                 operation: "create",
@@ -2533,10 +2535,11 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     .await;
 
     let pool = store.pool().clone();
+    let (created, mut sandbox_requesters) = tokio::sync::mpsc::unbounded_channel();
     let state = AppState::ready_with_pool(
         SessionRuntime::new(
             store.clone(),
-            SandboxRuntime::backend(Arc::new(IdleBackend), SandboxSpec::new("idle")),
+            SandboxRuntime::backend(Arc::new(IdleBackend(created)), SandboxSpec::new("idle")),
             AcceptingRegistrar,
         ),
         None,
@@ -2561,6 +2564,7 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
             .unwrap(),
         ),
     );
+    let runtime = state.runtime().unwrap();
     let app = build_router_with_app_state(state);
     let token = |proxy: i64, sandbox: &str| {
         peer_spawn_token(
@@ -2574,6 +2578,51 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     let body =
         |key: &str| json!({"idempotency_key": key, "name": "verify", "brief": "Run the tests."});
 
+    let stop = |bearer: &str, body: Value| {
+        request(
+            Method::POST,
+            "/api/v1/sandbox/peers/stop",
+            &[
+                ("authorization", &format!("Bearer {bearer}")),
+                ("content-type", "application/json"),
+            ],
+            Body::from(body.to_string()),
+        )
+    };
+    let stop_token = peer_spawn_token(
+        &oid("prx", proxy_id),
+        &sandbox,
+        &principal_oid,
+        &["sessions.stop_peer"],
+    );
+    assert_eq!(
+        send(&app, stop(&parent_token, json!({"all":true})))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, stop(&stop_token, json!({}))).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(
+            &app,
+            stop(&stop_token, json!({"all":true,"execution_id":"other"}))
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(&app, stop(&stop_token, json!({"execution_id":"unrelated"})))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let empty = send(&app, stop(&stop_token, json!({"all":true}))).await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(json_body(empty).await["data"]["peers"], json!([]));
     let response = spawn_peer_request(&app, &parent_token, body("one")).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let first = json_body(response).await;
@@ -2582,6 +2631,13 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     assert_eq!(first["data"]["principal_id"], principal_oid);
     assert_eq!(first["data"]["parent_thread_key"], parent.as_str());
     assert_eq!(first["data"]["replayed"], false);
+    let receive_timeout = std::time::Duration::from_secs(10);
+    assert_eq!(
+        tokio::time::timeout(receive_timeout, sandbox_requesters.recv())
+            .await
+            .unwrap(),
+        Some(None),
+    );
 
     let response = spawn_peer_request(&app, &parent_token, body("one")).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2593,17 +2649,75 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     );
     assert_eq!(replay["data"]["replayed"], true);
 
+    let mut changed_model = body("one");
+    changed_model["model"] = json!("opus");
+    let response = spawn_peer_request(&app, &parent_token, changed_model).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // nanocode turns run in the brain, where the peer limits cannot see them.
+    let response = spawn_peer_request(
+        &app,
+        &parent_token,
+        json!({"idempotency_key": "nano", "brief": "Run the tests.", "harness_type": "nanocode"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "harness_not_supported"
+    );
+
     // The per-parent lifetime limit, which finished peers still count.
     sqlx::query("UPDATE principals SET sandbox_peer_spawns_max_per_parent = 2 WHERE id = $1")
         .bind(principal)
         .execute(&fixture.pool)
         .await
         .unwrap();
+    let requester = fixture.principal("console_user", None, user).await;
+    let requester_oid = oid("prn", requester);
+    sqlx::query("UPDATE proxies SET requester_principal_id = $1 WHERE id = $2")
+        .bind(requester)
+        .bind(proxy_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    // A token from before reassignment cannot acquire the new user's authority.
+    assert_eq!(
+        spawn_peer_request(&app, &parent_token, body("two"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut claims = sandbox_claims(
+        &oid("prx", proxy_id),
+        &sandbox,
+        &principal_oid,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    );
+    claims["capabilities"] = json!(["sessions.spawn_peer"]);
+    claims["requester"] = json!(requester_oid);
+    let parent_token = sandbox_token(JWT_SECRET, &claims);
+    // Replaying the first spawn under a requester must not upgrade that execution.
+    let replay = spawn_peer_request(&app, &parent_token, body("one")).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(
+        store
+            .peer_execution_requester(&child, first["data"]["execution_id"].as_str().unwrap())
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(
         spawn_peer_request(&app, &parent_token, body("two"))
             .await
             .status(),
         StatusCode::CREATED
+    );
+    assert_eq!(
+        tokio::time::timeout(receive_timeout, sandbox_requesters.recv())
+            .await
+            .unwrap(),
+        Some(Some(requester_oid)),
     );
     let response = spawn_peer_request(&app, &parent_token, body("three")).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -2653,5 +2767,113 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     assert_eq!(
         json_body(response).await["error"]["details"]["reason"],
         "parent_principal_mismatch"
+    );
+
+    // A refusal or busy answer reached after step 1 yields to a same-key
+    // spawn that committed meanwhile ("one" did); a binding or identity
+    // refusal doesn't, and nothing overrides a refusal for an uncommitted key.
+    {
+        use axum::response::IntoResponse;
+        use centaur_session_runtime::SpawnPeerInput;
+        use centaur_session_sqlx::PeerSpawnLimits;
+
+        use crate::console::areas::peers::prefer_committed_replay;
+
+        let input = |key: &'static str| SpawnPeerInput {
+            principal: &principal_oid,
+            parent_thread_key: &parent,
+            idempotency_key: key,
+            name: Some("verify"),
+            brief: "Run the tests.",
+            harness_type: None,
+            model: None,
+            limits: PeerSpawnLimits {
+                max_active_per_principal: 4,
+                max_per_parent: 10,
+            },
+            sandbox_id: &sandbox,
+        };
+        for (refused, expected) in [
+            (StatusCode::TOO_MANY_REQUESTS, StatusCode::OK),
+            (StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK),
+            (StatusCode::CONFLICT, StatusCode::OK),
+            (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+            (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+        ] {
+            let response = prefer_committed_replay(
+                &runtime,
+                input("one"),
+                Ok((refused, "refused").into_response()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), expected, "{refused}");
+            if expected == StatusCode::OK {
+                let replay = json_body(response).await;
+                assert_eq!(replay["data"]["thread_key"], child.as_str());
+                assert_eq!(replay["data"]["replayed"], true);
+            }
+        }
+        // An error is checked by the status it answers with.
+        let response = prefer_committed_replay(
+            &runtime,
+            input("one"),
+            Err(crate::ApiError::BadRequest(
+                "nanocode is not enabled".to_owned(),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = prefer_committed_replay(
+            &runtime,
+            input("never-committed"),
+            Ok((StatusCode::TOO_MANY_REQUESTS, "refused").into_response()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    // Another admission holding the principal's peer-spawn lock past the
+    // session-side lock timeout makes this one busy, not a 500.
+    let mut holder = store.pool().acquire().await.unwrap();
+    sqlx::query("select pg_advisory_lock(hashtextextended('centaur:peer-spawn:' || $1::text, 0))")
+        .bind(&principal_oid)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let response = spawn_peer_request(&app, &parent_token, body("busy")).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "peer_spawn_busy"
+    );
+    sqlx::query(
+        "select pg_advisory_unlock(hashtextextended('centaur:peer-spawn:' || $1::text, 0))",
+    )
+    .bind(&principal_oid)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    drop(holder);
+
+    // Once spawning is off, a replay is still answered (it creates nothing),
+    // and a new spawn is refused.
+    sqlx::query("UPDATE principals SET sandbox_peer_spawns_enabled = false WHERE id = $1")
+        .bind(principal)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let response = spawn_peer_request(&app, &parent_token, body("one")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let replay = json_body(response).await;
+    assert_eq!(replay["data"]["thread_key"], child.as_str());
+    assert_eq!(replay["data"]["replayed"], true);
+    let response = spawn_peer_request(&app, &parent_token, body("after-disable")).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["error"]["details"]["reason"],
+        "spawn_peers_disabled"
     );
 }

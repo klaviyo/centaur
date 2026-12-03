@@ -29,8 +29,9 @@ mod peers;
 
 pub use migrations::{TextSearchBackend, migrate, migration_list};
 pub use peers::{
-    PEER_SPAWN_RESERVATION_TTL_SECONDS, PeerSpawn, PeerSpawnAdmission, PeerSpawnLimit,
-    PeerSpawnLimits, PeerSpawnRequest, PeerSpawnState,
+    PEER_DIGEST_PREFIX, PEER_EXECUTION_IDEMPOTENCY_KEY, PeerExecutionSeed, PeerSpawn,
+    PeerSpawnAdmission, PeerSpawnLimit, PeerSpawnLimits, PeerSpawnRecord, PeerSpawnRequest,
+    PeerStopResult,
 };
 
 pub const SESSION_EVENTS_CHANNEL: &str = "centaur_session_events";

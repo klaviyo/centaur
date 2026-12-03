@@ -60,6 +60,8 @@ struct SandboxTokenClaims {
     iat: i64,
     exp: i64,
     sub: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester: Option<String>,
     sandbox_id: String,
     proxy_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,6 +195,9 @@ async fn sandbox_secret(
     {
         capabilities.push("sessions.spawn_peer");
     }
+    if token.binding.is_none() {
+        capabilities.push("sessions.stop_peer");
+    }
     capabilities.extend(SANDBOX_API_CAPABILITIES);
     if proxy.console_delegate() {
         capabilities.push("console.delegate");
@@ -204,6 +209,7 @@ async fn sandbox_secret(
         iat: token.iat,
         exp: token.exp,
         sub: principal_oid,
+        requester: proxy.requester_principal_id.map(|id| oid("prn", id)),
         sandbox_id: token.sandbox_id.to_owned(),
         proxy_id: token.proxy_id,
         binding: token.binding,

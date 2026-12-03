@@ -46,7 +46,9 @@ pub use principals::{
     Principal, SlackChannelPermission, effective_config, find_direct_slack_channel_permission,
     find_principal, find_principal_by_foreign_id, find_user_id_by_email,
 };
-pub use sandbox::{ConsoleProxy, find_console_proxy, slack_bot_home_team};
+pub use sandbox::{
+    ConsoleProxy, PeerSpawnPolicy, find_console_proxy, lock_peer_spawn_policy, slack_bot_home_team,
+};
 pub use setup_error::SetupError;
 pub use ssh_keys::{SshKey, ssh_keys};
 pub use users::{

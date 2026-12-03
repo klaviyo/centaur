@@ -79,7 +79,7 @@ describe("peer spawn controls", () => {
     });
   });
 
-  it("persists edited limits and keeps stored ones when reopened", async () => {
+  it("shows the stored limits and sends edited ones", async () => {
     renderSection(principalWith({ sandbox_peer_spawns_enabled: true, sandbox_peer_spawns_max_active: 7 }));
     expect(screen.getByLabelText("Max active peers per principal")).toHaveValue(7);
     fireEvent.change(screen.getByLabelText("Max peers per parent session"), { target: { value: "25" } });
@@ -90,6 +90,19 @@ describe("peer spawn controls", () => {
       sandbox_peer_spawns_max_active: 7,
       sandbox_peer_spawns_max_per_parent: 25,
     });
+  });
+
+  it("saves a disable even when a hidden limit is invalid, leaving the limits out", async () => {
+    renderSection(principalWith({ sandbox_peer_spawns_enabled: true, sandbox_peer_spawns_max_active: 6 }));
+    fireEvent.change(screen.getByLabelText("Max active peers per principal"), { target: { value: "" } });
+    fireEvent.click(screen.getByLabelText("Allow peer spawns"));
+    expect(screen.queryByLabelText("Max active peers per principal")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save sandbox access" }));
+    await waitFor(() => expect(updateSandboxAccess).toHaveBeenCalled());
+    expect(submitted()).toMatchObject({ sandbox_peer_spawns_enabled: false });
+    // Omitted limits keep whatever is stored when the save lands.
+    expect(submitted()).not.toHaveProperty("sandbox_peer_spawns_max_active");
+    expect(submitted()).not.toHaveProperty("sandbox_peer_spawns_max_per_parent");
   });
 
   it("refuses an out-of-range limit before saving", async () => {

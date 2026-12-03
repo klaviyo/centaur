@@ -65,8 +65,9 @@ pub use brain::{
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
 pub use peers::{
-    PEER_THREAD_KEY_PREFIX, SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome, SpawnedPeer,
-    peer_thread_key,
+    PEER_EXECUTION_IDEMPOTENCY_KEY, PEER_THREAD_KEY_PREFIX, PeerSpawnPreparation,
+    PreparedPeerSpawn, SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome, SpawnedPeer,
+    is_peer_thread_key, peer_thread_key,
 };
 pub use retention::SessionEventRetentionConfig;
 pub use title_generator::SessionTitleGenerationError;
@@ -963,7 +964,11 @@ impl SessionRuntime {
         })
     }
 
-    async fn claim_stdout_owner(&self, execution_id: &str) -> Result<(), SessionRuntimeError> {
+    async fn claim_stdout_owner(
+        &self,
+        thread_key: &ThreadKey,
+        execution_id: &str,
+    ) -> Result<(), SessionRuntimeError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
@@ -976,12 +981,13 @@ impl SessionRuntime {
                 "execution {execution_id} stdout is owned by another control plane process"
             )));
         }
-        spawn_stdout_owner_renewer(self.context(), execution_id.to_owned());
+        spawn_stdout_owner_renewer(self.context(), thread_key.clone(), execution_id.to_owned());
         Ok(())
     }
 
     async fn claim_expired_stdout_owner(
         &self,
+        thread_key: &ThreadKey,
         execution_id: &str,
     ) -> Result<bool, SessionRuntimeError> {
         let claimed = self
@@ -989,7 +995,7 @@ impl SessionRuntime {
             .claim_expired_stdout_owner(execution_id, &self.stdout_owner_id, STDOUT_OWNER_LEASE)
             .await?;
         if claimed {
-            spawn_stdout_owner_renewer(self.context(), execution_id.to_owned());
+            spawn_stdout_owner_renewer(self.context(), thread_key.clone(), execution_id.to_owned());
         }
         Ok(claimed)
     }
@@ -1855,6 +1861,11 @@ impl SessionRuntime {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
+        // Workflow turns (`ctx.agent_turn`) reach here without the HTTP
+        // enqueue; a persisted execution was already admitted when queued.
+        if persisted_execution_id.is_none() {
+            refuse_fresh_peer_execution(thread_key)?;
+        }
         let persisted_request = persisted_execution_id
             .is_none()
             .then(|| persisted_execute_request(&input))
@@ -1995,7 +2006,7 @@ impl SessionRuntime {
             // this execution's failure, which requires that ownership. An
             // unrecorded error would leave the row running with no sandbox
             // until the orphan scan's grace expires.
-            if let Err(error) = self.claim_stdout_owner(&execution.execution_id).await {
+            if let Err(error) = self.claim_stdout_owner(thread_key, &execution.execution_id).await {
                 self.handle_stdout_claim_failure(thread_key, &execution.execution_id, &error)
                     .await;
                 return Err(error);
@@ -2077,14 +2088,20 @@ impl SessionRuntime {
                     .await;
                 return Err(error);
             }
-            let requester_principal_id = match self
-                .resolve_requester_principal(
+            let requester = if is_peer_thread_key(thread_key) {
+                self.store
+                    .peer_execution_requester(thread_key.as_str(), &execution.execution_id)
+                    .await
+                    .map_err(SessionRuntimeError::Store)
+            } else {
+                self.resolve_requester_principal(
                     thread_key,
                     Some(&execution.execution_id),
                     requester_metadata.as_ref(),
                 )
                 .await
-            {
+            };
+            let requester_principal_id = match requester {
                 Ok(requester_principal_id) => requester_principal_id,
                 Err(error) => {
                     self.record_execution_failure(thread_key, &execution.execution_id, &error)
@@ -2221,6 +2238,7 @@ impl SessionRuntime {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
+        refuse_fresh_peer_execution(thread_key)?;
         let session = self.store.get_session(thread_key).await?;
         // Fail the HTTP request before persisting an execution row: without a
         // configured brain this harness cannot run anywhere.
@@ -2706,6 +2724,23 @@ impl SessionRuntime {
         });
     }
 
+    /// Drive an execution that is already queued, from its persisted
+    /// request, as orphan adoption would. Used for a peer's admitted turn,
+    /// which the generic execute paths refuse to create.
+    pub(crate) async fn dispatch_queued_execution(
+        &self,
+        thread_key: &ThreadKey,
+        execution_id: &str,
+    ) -> Result<(), SessionRuntimeError> {
+        let _admission = self.execution_admission.read().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(SessionRuntimeError::ShuttingDown);
+        }
+        let input = self.load_persisted_execute_request(execution_id).await?;
+        self.spawn_session_execution(thread_key.clone(), execution_id.to_owned(), input);
+        Ok(())
+    }
+
     async fn load_persisted_execute_request(
         &self,
         execution_id: &str,
@@ -2833,6 +2868,22 @@ impl SessionRuntime {
         let input_lines = steering_input_lines(thread_key, messages, message_ids);
         if input_lines.is_empty() {
             return None;
+        }
+        // A peer runs only its admitted turn. A harness runs a steer that
+        // lands as the turn ends as a new turn, which would hold no slot, so a
+        // message to a peer is stored and never forwarded.
+        if is_peer_thread_key(thread_key) {
+            info!(
+                component = COMPONENT_SESSION_RUNTIME,
+                event = "session_peer_steer_stored_only",
+                thread_key = %thread_key,
+                message_count = input_lines.len(),
+                "peer sessions take no steers; appended messages were stored only"
+            );
+            return Some(SteeringOutcome {
+                status: SteeringStatus::NotDelivered,
+                execution_id: None,
+            });
         }
 
         // A steer that lands after the turn ends starts a new turn, which must
@@ -4135,6 +4186,24 @@ impl SessionRuntime {
         let thread_key = &execution.thread_key;
         let execution_id = execution.execution_id.as_str();
         if execution.status == ExecutionStatus::Queued {
+            // A peer runs only the execution its spawn admitted. Anything else
+            // queued on a peer thread (an older release's generic execute)
+            // would run outside the peer limits.
+            if is_peer_thread_key(thread_key)
+                && !self
+                    .store
+                    .is_admitted_peer_execution(thread_key.as_str(), execution_id)
+                    .await?
+            {
+                self.fail_orphaned_execution(
+                    thread_key,
+                    execution_id,
+                    "",
+                    "peer sessions run only their admitted turn",
+                )
+                .await;
+                return Ok(OrphanAdoption::Failed);
+            }
             // A queued request from the removed MCP v1 tool host carries a
             // tool-host protocol line that no harness understands.
             if is_legacy_mcp_tool_host_execution(execution) {
@@ -4267,7 +4336,10 @@ impl SessionRuntime {
             .await;
             return Ok(OrphanAdoption::Failed);
         }
-        if !self.claim_expired_stdout_owner(execution_id).await? {
+        if !self
+            .claim_expired_stdout_owner(thread_key, execution_id)
+            .await?
+        {
             // Deferrals repeat on every periodic scan while another control
             // plane pumps the execution; only the first observation is worth
             // an info log and a durable event.
@@ -6364,7 +6436,7 @@ fn spawn_max_duration_failure(
     });
 }
 
-fn spawn_stdout_owner_renewer(ctx: RuntimeContext, execution_id: String) {
+fn spawn_stdout_owner_renewer(ctx: RuntimeContext, thread_key: ThreadKey, execution_id: String) {
     tokio::spawn(async move {
         loop {
             sleep(STDOUT_OWNER_RENEW_INTERVAL).await;
@@ -6373,7 +6445,15 @@ fn spawn_stdout_owner_renewer(ctx: RuntimeContext, execution_id: String) {
                 .renew_stdout_owner(&execution_id, &ctx.stdout_owner_id, STDOUT_OWNER_LEASE)
                 .await
             {
-                Ok(true) => {}
+                Ok(true) => {
+                    if is_peer_thread_key(&thread_key)
+                        && !ctx.dispatching_executions.contains(&execution_id)
+                        && let Err(error) =
+                            deliver_peer_stop(&ctx, &thread_key, &execution_id).await
+                    {
+                        warn!(%thread_key, %execution_id, %error, "peer stop delivery will retry");
+                    }
+                }
                 Ok(false) => break,
                 Err(error) => {
                     warn!(
@@ -6389,6 +6469,35 @@ fn spawn_stdout_owner_renewer(ctx: RuntimeContext, execution_id: String) {
             }
         }
     });
+}
+
+/// Only the current stdout owner sends the interrupt, after the initial input
+/// was delivered. Recovery picks up the durable request on its next renewal.
+async fn deliver_peer_stop(
+    ctx: &RuntimeContext,
+    thread_key: &ThreadKey,
+    execution_id: &str,
+) -> Result<(), SessionRuntimeError> {
+    if let Some(sandbox) = ctx
+        .store
+        .stopping_peer_sandbox(thread_key, execution_id)
+        .await?
+    {
+        let pipe = ctx
+            .sandbox_pipes
+            .get(&sandbox)
+            .map(|entry| entry.value().clone());
+        if let Some(pipe) = pipe {
+            let lines = [interrupt_input_line(thread_key, "Stopped by parent")];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                write_input_lines(&pipe, &lines, thread_key, execution_id, Some(&sandbox)),
+            )
+            .await
+            .map_err(|_| SessionRuntimeError::BadRequest("peer interrupt timed out".into()))??;
+        }
+    }
+    Ok(())
 }
 
 async fn record_max_duration_failure(
@@ -6457,7 +6566,7 @@ async fn record_max_duration_failure(
     Ok(())
 }
 
-/// Unbind the turn's requester from a Linear thread's proxy once the turn
+/// Unbind the turn's requester from a Linear or peer thread's proxy once the turn
 /// ends, however it ends: every path that records a terminal execution calls
 /// this. Everyone who comments on an issue shares its sandbox, so a process one
 /// person's turn left running must not keep making proxied calls with that
@@ -6507,7 +6616,7 @@ fn spawn_turn_requester_release(ctx: RuntimeContext, thread_key: ThreadKey) {
 }
 
 fn unbinds_requester_at_turn_end(thread_key: &ThreadKey) -> bool {
-    thread_key.as_str().starts_with("linear:")
+    is_peer_thread_key(thread_key) || thread_key.as_str().starts_with("linear:")
 }
 
 /// The thread's proxy-binding lock, for threads whose requester is unbound at
@@ -8123,6 +8232,18 @@ fn slack_conversation_id(thread_key: &ThreadKey) -> Option<String> {
         return Some(channel_id);
     }
     None
+}
+
+/// A peer runs only the turn its spawn admitted, which admission writes and
+/// dispatches by ID. Any fresh execute on a peer session (started, refused, or
+/// made by hand under the peer namespace) would run outside the peer limits.
+fn refuse_fresh_peer_execution(thread_key: &ThreadKey) -> Result<(), SessionRuntimeError> {
+    if is_peer_thread_key(thread_key) {
+        return Err(SessionRuntimeError::BadRequest(
+            "peer sessions run only their spawned turn".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn execution_metadata(
@@ -11135,9 +11256,13 @@ mod adoption_tests {
         .expect("timed out waiting for sandbox IO opens");
     }
 
-    async fn claim_test_stdout_owner(runtime: &SessionRuntime, execution_id: &str) {
+    async fn claim_test_stdout_owner(
+        runtime: &SessionRuntime,
+        thread_key: &ThreadKey,
+        execution_id: &str,
+    ) {
         runtime
-            .claim_stdout_owner(execution_id)
+            .claim_stdout_owner(thread_key, execution_id)
             .await
             .expect("claim test stdout owner");
     }
@@ -14397,7 +14522,7 @@ mod adoption_tests {
         backend.push_io(io).await;
 
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-recorded")
             .await
@@ -14452,7 +14577,7 @@ mod adoption_tests {
         backend.push_io(second_io).await;
 
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-reattach")
             .await
@@ -14585,7 +14710,7 @@ mod adoption_tests {
         backend.push_io(first_io).await;
 
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-created")
             .await
@@ -14630,7 +14755,7 @@ mod adoption_tests {
         let (io, stdout, _stdin) = mock_io();
         backend.push_io(io).await;
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-created-dead")
             .await
@@ -14670,7 +14795,7 @@ mod adoption_tests {
         let (io, stdout, _stdin) = mock_io();
         backend.push_io(io).await;
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-replaced")
             .await
@@ -14728,7 +14853,7 @@ mod adoption_tests {
             .then(|| DispatchingExecution::new(&runtime.dispatching_executions, &execution_id));
         // The dispatch holds stdout ownership by the time the pump would fail
         // the execution, even when the pump found it still queued.
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-undelivered")
             .await
@@ -14845,7 +14970,7 @@ mod adoption_tests {
         backend.push_io(io).await;
 
         let runtime = runtime_with(&store, backend.clone());
-        claim_test_stdout_owner(&runtime, &execution_id).await;
+        claim_test_stdout_owner(&runtime, &thread_key, &execution_id).await;
         runtime
             .ensure_session_pipe(&thread_key, "sbx-gone")
             .await
@@ -15700,7 +15825,7 @@ mod adoption_tests {
             ThreadKey::parse(format!("test:handoff-fence-{}", uuid::Uuid::new_v4())).unwrap();
         let execution_id = orphaned_execution(&store, &thread_key, Some("sbx-mock"), true).await;
         let error = runtime
-            .claim_stdout_owner(&execution_id)
+            .claim_stdout_owner(&thread_key, &execution_id)
             .await
             .expect_err("claims after shutdown must be rejected");
         assert!(
@@ -15815,7 +15940,46 @@ mod adoption_tests {
             )
             .await
             .expect("create parent session");
+        // The sandbox the spawn requests come from (see `spawn_input`).
+        sqlx::query("update sessions set sandbox_id = 'asbx-parent' where thread_key = $1")
+            .bind(parent.as_str())
+            .execute(runtime.store.pool())
+            .await
+            .expect("bind parent sandbox");
         parent
+    }
+
+    fn peer_turn(idempotency_key: &str) -> ExecuteSessionInput {
+        ExecuteSessionInput {
+            idempotency_key: Some(idempotency_key.to_owned()),
+            metadata: None,
+            input_lines: vec!["{}".to_owned()],
+            idle_timeout_ms: None,
+            max_duration_ms: None,
+        }
+    }
+
+    /// Both generic execute paths refuse `thread_key` with a bad request.
+    async fn assert_generic_executes_refused(runtime: &SessionRuntime, thread_key: &ThreadKey) {
+        for key in ["follow-up", PEER_EXECUTION_IDEMPOTENCY_KEY] {
+            let enqueued = runtime
+                .enqueue_session_execution(thread_key, peer_turn(key))
+                .await
+                .expect_err("an HTTP execute on a peer session is refused");
+            assert!(
+                matches!(enqueued, SessionRuntimeError::BadRequest(_)),
+                "{enqueued}"
+            );
+            // The path a workflow's `ctx.agent_turn` takes.
+            let executed = runtime
+                .execute_session(thread_key, peer_turn(key))
+                .await
+                .expect_err("a workflow turn on a peer session is refused");
+            assert!(
+                matches!(executed, SessionRuntimeError::BadRequest(_)),
+                "{executed}"
+            );
+        }
     }
 
     fn spawn_input<'a>(
@@ -15933,8 +16097,16 @@ mod adoption_tests {
         reset_test_store(&store).await;
     }
 
+    async fn session_exists(store: &PgSessionStore, thread_key: &ThreadKey) -> bool {
+        sqlx::query_scalar("select exists (select 1 from sessions where thread_key = $1)")
+            .bind(thread_key.as_str())
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failed_peer_start_releases_its_slot_and_a_retry_reuses_the_peer() {
+    async fn a_started_peer_is_durable_and_holds_its_slot_when_dispatch_fails() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -15944,70 +16116,431 @@ mod adoption_tests {
         let principal = format!("prn_{}", uuid::Uuid::new_v4().simple());
         let parent = peer_parent(&runtime, &principal).await;
 
-        // Enqueueing the peer's turn fails after its session and brief exist.
+        // Dispatch fails after admission: the execution is already durable, so
+        // the spawn succeeds and orphan adoption would run the queued turn.
         runtime.shutting_down.store(true, Ordering::SeqCst);
-        let error = runtime
-            .spawn_peer(spawn_input(
-                &principal,
-                &parent,
-                "flaky",
-                peer_limits(1, 10),
-            ))
-            .await
-            .expect_err("the start fails");
-        assert!(matches!(error, SessionRuntimeError::ShuttingDown));
-        runtime.shutting_down.store(false, Ordering::SeqCst);
-        let state: String = sqlx::query_scalar(
-            "select state from session_peer_spawns where parent_thread_key = $1",
-        )
-        .bind(parent.as_str())
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(state, "failed");
-
-        // The failed attempt holds no slot: another peer fits a one-peer limit
-        // right away. (A retry alone would not show this, since a retry reuses
-        // its own row and is never counted against itself.)
-        let other = spawned_peer(
-            runtime
-                .spawn_peer(spawn_input(
-                    &principal,
-                    &parent,
-                    "other",
-                    peer_limits(1, 10),
-                ))
-                .await
-                .expect("the released slot is free"),
-        );
-        assert_ne!(other.thread_key, peer_thread_key(&parent, "flaky"));
-
-        // A retry with the failed key finishes the same peer, with one brief and
-        // one execution.
         let peer = spawned_peer(
             runtime
                 .spawn_peer(spawn_input(
                     &principal,
                     &parent,
-                    "flaky",
-                    peer_limits(10, 10),
+                    "deferred",
+                    peer_limits(1, 10),
                 ))
                 .await
-                .expect("retry spawns"),
+                .expect("spawn is admitted"),
         );
-        assert!(!peer.replayed);
-        assert_eq!(peer.thread_key, peer_thread_key(&parent, "flaky"));
-        assert_eq!(peer_execution_count(&store, &peer.thread_key).await, 1);
-        let messages: i64 =
-            sqlx::query_scalar("select count(*) from session_messages where thread_key = $1")
-                .bind(peer.thread_key.as_str())
+        let status: String =
+            sqlx::query_scalar("select status from session_executions where execution_id = $1")
+                .bind(&peer.execution_id)
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(
-            messages, 1,
-            "the retry reuses the brief the failed attempt appended"
+        assert_eq!(status, "queued");
+        // The queued peer holds the one slot; nothing was reserved and dropped.
+        assert!(matches!(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "second",
+                    peer_limits(1, 10)
+                ))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::Limit {
+                limit: centaur_session_sqlx::PeerSpawnLimit::ActivePerPrincipal,
+                max: 1,
+                current: 1,
+            })
+        ));
+        runtime.shutting_down.store(false, Ordering::SeqCst);
+
+        // A replay retries the dispatch, without waiting for orphan adoption.
+        let replay = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "deferred",
+                    peer_limits(1, 10),
+                ))
+                .await
+                .unwrap(),
         );
+        assert!(replay.replayed);
+        let mut status = String::new();
+        for _ in 0..50 {
+            status =
+                sqlx::query_scalar("select status from session_executions where execution_id = $1")
+                    .bind(&peer.execution_id)
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+            if status != "queued" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_ne!(status, "queued", "the replay dispatched the queued turn");
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_releases_inherited_requester_at_turn_end() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with(&store, backend.clone());
+        let parent = peer_parent(&runtime, "prn_channel").await;
+        let limits = peer_limits(4, 10);
+        let input = spawn_input("prn_channel", &parent, "once", limits);
+        let PeerSpawnPreparation::Ready(prepared) =
+            runtime.prepare_peer_spawn(input).await.unwrap()
+        else {
+            panic!("expected a new peer");
+        };
+        let outcome = runtime
+            .admit_peer_spawn(&prepared, Some("prn_requester"), limits)
+            .await
+            .unwrap();
+        runtime.dispatch_peer_spawn(&prepared, &outcome).await;
+        let peer = spawned_peer(outcome);
+        wait_for_event(&store, &peer.thread_key, "session.execution_started").await;
+        stdout
+            .write_all(&completed_output_bytes("Done."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &peer.thread_key, "session.execution_completed").await;
+        assert_eq!(
+            backend.created_specs()[0]
+                .iron_control_requester_principal
+                .as_deref(),
+            Some("prn_requester")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.proxy_ensures().is_empty() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("turn end unbinds the peer requester");
+        let ensures = backend.proxy_ensures();
+        assert_eq!(ensures.last().unwrap().2, None);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parent_stop_interrupts_a_running_peer_and_waits_for_terminal_output() {
+        use tokio::io::AsyncBufReadExt;
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with(&store, backend);
+        let parent = peer_parent(&runtime, "prn_parent").await;
+        let peer = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input("prn_parent", &parent, "one", peer_limits(2, 2)))
+                .await
+                .unwrap(),
+        );
+        let mut lines = tokio::io::BufReader::new(stdin).lines();
+        let _brief = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let result = runtime
+            .stop_peers(&parent, "asbx-parent", "prn_parent", None)
+            .await
+            .unwrap();
+        assert_eq!(result[0].status, "stop_requested");
+        // Drive the owner tick directly; the mock pump has a short idle deadline.
+        deliver_peer_stop(&runtime.context(), &peer.thread_key, &peer.execution_id)
+            .await
+            .unwrap();
+        let line = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["type"],
+            "interrupt"
+        );
+        stdout.write_all(b"{\"type\":\"turn.completed\",\"turn\":{\"id\":\"turn-1\",\"status\":\"interrupted\"}}\n").await.unwrap();
+        wait_for_event(&store, &peer.thread_key, "session.execution_cancelled").await;
+        let status = runtime
+            .stop_peers(
+                &parent,
+                "asbx-parent",
+                "prn_parent",
+                Some(&peer.execution_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status[0].status, "cancelled");
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_spawn_creates_no_peer_session() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend);
+        let principal = format!("prn_{}", uuid::Uuid::new_v4().simple());
+        let parent = peer_parent(&runtime, &principal).await;
+
+        // nanocode turns have no execution row to count, so peers refuse it.
+        let mut nanocode = spawn_input(&principal, &parent, "nano", peer_limits(4, 10));
+        nanocode.harness_type = Some(HarnessType::Nanocode);
+        assert_eq!(
+            runtime.spawn_peer(nanocode).await.unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::HarnessNotSupported(HarnessType::Nanocode))
+        );
+        assert!(!session_exists(&store, &peer_thread_key(&parent, "nano")).await);
+
+        spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "first", peer_limits(4, 1)))
+                .await
+                .unwrap(),
+        );
+        assert!(matches!(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "over", peer_limits(4, 1)))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::Limit {
+                limit: centaur_session_sqlx::PeerSpawnLimit::PerParent,
+                ..
+            })
+        ));
+        assert!(!session_exists(&store, &peer_thread_key(&parent, "over")).await);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_runs_only_its_spawned_turn_and_replays_survive_a_parent_switch() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend);
+        let principal = format!("prn_{}", uuid::Uuid::new_v4().simple());
+        let parent = peer_parent(&runtime, &principal).await;
+        let peer = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "once", peer_limits(4, 10)))
+                .await
+                .unwrap(),
+        );
+
+        // Any other execute would run the peer outside admission, whatever
+        // idempotency key it carries and whichever path it takes.
+        assert_generic_executes_refused(&runtime, &peer.thread_key).await;
+        assert_eq!(peer_execution_count(&store, &peer.thread_key).await, 1);
+        // So would one on a session made by hand under the peer namespace.
+        let handmade = ThreadKey::parse("peer:handmade-0123456789abcdef").unwrap();
+        runtime
+            .create_or_get_session_with_principal(
+                &handmade,
+                &HarnessType::ClaudeCode,
+                None,
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+                Some(&principal),
+            )
+            .await
+            .expect("create a session in the peer namespace");
+        assert_generic_executes_refused(&runtime, &handmade).await;
+        assert_eq!(peer_execution_count(&store, &handmade).await, 0);
+
+        // A message to a peer is stored, never forwarded as a steer: a steer
+        // landing as the turn ends would run as an unadmitted turn.
+        let appended = runtime
+            .append_messages_with_steering(
+                &peer.thread_key,
+                &[SessionMessageInput {
+                    client_message_id: None,
+                    role: MessageRole::User,
+                    parts: vec![json!({ "type": "text", "text": "one more thing" })],
+                    metadata: json!({}),
+                }],
+            )
+            .await
+            .expect("the message is stored");
+        assert_eq!(appended.message_ids.len(), 1);
+        assert_eq!(
+            appended.steering.map(|steering| steering.status),
+            Some(SteeringStatus::NotDelivered)
+        );
+
+        // Orphan adoption fails a queued peer execution no spawn admitted
+        // (an older release's generic execute) instead of running it.
+        let stray = store
+            .create_execution_with_request(
+                &handmade,
+                Some("peer-spawn"),
+                json!({}),
+                persisted_execute_request(&peer_turn("peer-spawn")).unwrap(),
+            )
+            .await
+            .unwrap()
+            .execution
+            .execution_id;
+        runtime.adopt_orphaned_executions().await;
+        let status: String =
+            sqlx::query_scalar("select status from session_executions where execution_id = $1")
+                .bind(&stray)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "failed");
+
+        // The parent switching harness does not turn the replay into a conflict.
+        sqlx::query("update sessions set harness_type = 'codex' where thread_key = $1")
+            .bind(parent.as_str())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let replay = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "once", peer_limits(4, 10)))
+                .await
+                .unwrap(),
+        );
+        assert!(replay.replayed);
+        assert_eq!(replay.execution_id, peer.execution_id);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_refusals_cover_rebinding_key_reuse_and_first_release_replays() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend);
+        let principal = format!("prn_{}", uuid::Uuid::new_v4().simple());
+        let parent = peer_parent(&runtime, &principal).await;
+
+        // A spawn started under the first release, which digested the harness
+        // the peer resolved to, still replays.
+        let peer = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "legacy",
+                    peer_limits(4, 10),
+                ))
+                .await
+                .unwrap(),
+        );
+        let input = spawn_input(&principal, &parent, "legacy", peer_limits(4, 10));
+        let first_release_digest = hex::encode(sha2::Sha256::digest(
+            json!([input.name, input.brief, HarnessType::ClaudeCode.as_ref()])
+                .to_string()
+                .as_bytes(),
+        ));
+        sqlx::query(
+            "update session_peer_spawns set request_digest = $2 where child_thread_key = $1",
+        )
+        .bind(peer.thread_key.as_str())
+        .bind(&first_release_digest)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let replay = spawned_peer(runtime.spawn_peer(input).await.unwrap());
+        assert!(replay.replayed);
+        assert_eq!(replay.execution_id, peer.execution_id);
+
+        // A peer started with an explicit harness is not a replay of a request
+        // that leaves the harness to the parent, though the first release's
+        // digest of that request would match.
+        let mut explicit = spawn_input(&principal, &parent, "explicit", peer_limits(4, 10));
+        explicit.harness_type = Some(HarnessType::Codex);
+        spawned_peer(runtime.spawn_peer(explicit).await.unwrap());
+        assert_eq!(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "explicit",
+                    peer_limits(4, 10)
+                ))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::IdempotencyKeyConflict)
+        );
+
+        // A key whose child already exists on another harness, from a rival
+        // or an earlier refused request, is a key conflict.
+        runtime
+            .create_or_get_session_with_principal(
+                &peer_thread_key(&parent, "rival"),
+                &HarnessType::Codex,
+                None,
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+                Some(&principal),
+            )
+            .await
+            .expect("create the rival's child");
+        assert_eq!(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "rival",
+                    peer_limits(4, 10)
+                ))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::IdempotencyKeyConflict)
+        );
+
+        // A parent detached from the asking sandbox spawns nothing.
+        sqlx::query("update sessions set sandbox_id = null where thread_key = $1")
+            .bind(parent.as_str())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime
+                .spawn_peer(spawn_input(&principal, &parent, "late", peer_limits(4, 10)))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::ParentNotBound)
+        );
+        // A replay, too, goes only to the sandbox the parent is bound to now.
+        assert_eq!(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "legacy",
+                    peer_limits(4, 10)
+                ))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::ParentNotBound)
+        );
+        assert!(!session_exists(&store, &peer_thread_key(&parent, "late")).await);
         reset_test_store(&store).await;
     }
 }
