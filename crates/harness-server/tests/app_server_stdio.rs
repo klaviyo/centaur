@@ -108,6 +108,63 @@ fn fake_claude_app_server_streams_codex_v2_notifications() {
 }
 
 #[test]
+fn fake_claude_app_server_emits_token_usage_from_result() {
+    // Claude repeats a message's usage on every content block, so only the
+    // turn-cumulative `result.usage` becomes `thread/tokenUsage/updated`.
+    let fake_claude = concat!(
+        "printf '%s\\n' ",
+        "'{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session\"}' ",
+        "'{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":1000,\"output_tokens\":7},\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}' ",
+        "'{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":1000,\"output_tokens\":7},\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}' ",
+        "'{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"hello\",\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":200,\"cache_read_input_tokens\":2000,\"output_tokens\":40}}'"
+    );
+
+    let run = run_bridge_turn(BridgeTurnConfig {
+        harness: Harness::ClaudeCode,
+        command_override: Some(fake_claude.to_string()),
+        prompt: "say hello".to_string(),
+        timeout: Duration::from_secs(10),
+    });
+
+    assert_completed_turn(&run.turn);
+    let wire: Vec<Value> = run
+        .stdout_lines
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let usage_events: Vec<&Value> = wire
+        .iter()
+        .filter(|value| value["method"] == "thread/tokenUsage/updated")
+        .collect();
+    assert_eq!(
+        usage_events.len(),
+        1,
+        "expected one thread/tokenUsage/updated; methods={:?}",
+        run.turn.methods
+    );
+    let params = &usage_events[0]["params"];
+    assert_eq!(params["turnId"], run.turn.turn_id.as_str());
+    assert!(params["threadId"].is_string());
+    let expected = json!({
+        "totalTokens": 2245,
+        "inputTokens": 2205,
+        "cachedInputTokens": 2000,
+        "outputTokens": 40,
+        "reasoningOutputTokens": 0,
+    });
+    assert_eq!(params["tokenUsage"]["last"], expected);
+    assert_eq!(params["tokenUsage"]["total"], expected);
+    assert!(params["tokenUsage"]["modelContextWindow"].is_null());
+
+    let position = |method: &str| {
+        wire.iter()
+            .position(|value| value["method"] == method)
+            .unwrap_or_else(|| panic!("missing {method}"))
+    };
+    assert!(position("thread/tokenUsage/updated") < position("turn/completed"));
+}
+
+#[test]
 fn fake_claude_app_server_completes_on_stop_sequence_without_result() {
     let fake_claude = concat!(
         "printf '%s\\n' ",
