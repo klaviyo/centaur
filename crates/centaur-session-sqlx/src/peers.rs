@@ -413,6 +413,20 @@ async fn decide(
         return Ok(PeerSpawnAdmission::PeerOfPeer);
     }
 
+    // The parent must still be bound to the sandbox that asked, before
+    // anything else is answered: a replay, too, goes only to the sandbox the
+    // parent is bound to now. A sandbox detach locks this row for update, so
+    // it either finished before this read (and the request is refused) or
+    // waits until admission commits.
+    let parent_sandbox: Option<Option<String>> =
+        sqlx::query_scalar("select sandbox_id from sessions where thread_key = $1 for share")
+            .bind(request.parent_thread_key)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if parent_sandbox.flatten().as_deref() != Some(request.parent_sandbox_id) {
+        return Ok(PeerSpawnAdmission::ParentUnbound);
+    }
+
     if let Some(existing) = sqlx::query_as::<_, PeerSpawnRow>(&format!(
         "select {SPAWN_COLUMNS} from session_peer_spawns \
          where parent_thread_key = $1 and idempotency_key = $2 and state = 'started'"
@@ -448,18 +462,6 @@ async fn decide(
     .await?;
     if orphaned {
         return Ok(PeerSpawnAdmission::KeyConflict);
-    }
-
-    // The parent must still be bound to the sandbox that asked. A sandbox
-    // detach locks this row for update, so it either finished before this
-    // read (and the spawn is refused) or waits until admission commits.
-    let parent_sandbox: Option<Option<String>> =
-        sqlx::query_scalar("select sandbox_id from sessions where thread_key = $1 for share")
-            .bind(request.parent_thread_key)
-            .fetch_optional(&mut **tx)
-            .await?;
-    if parent_sandbox.flatten().as_deref() != Some(request.parent_sandbox_id) {
-        return Ok(PeerSpawnAdmission::ParentUnbound);
     }
 
     let per_parent: i64 = sqlx::query_scalar(
@@ -993,7 +995,27 @@ mod tests {
         };
         let principal = unique("prn_");
         let parent = unique("slack:parent-");
+        let started_peer = Spawn::new(&store, &principal, &parent, "earlier").await;
+        let peer = started(start(&store, &started_peer, limits(4, 10)).await);
         let spawn = Spawn::new(&store, &principal, &parent, "late").await;
+        bind_sandbox(&store, &parent, None).await;
+        // Even a replay of a peer it started is refused once detached.
+        assert_eq!(
+            start(&store, &started_peer, limits(4, 10)).await,
+            PeerSpawnAdmission::ParentUnbound
+        );
+        // The sandbox the parent is bound to now gets the replay.
+        bind_sandbox(&store, &parent, Some("sbx-replacement")).await;
+        let replacement = Spawn {
+            sandbox: "sbx-replacement".to_owned(),
+            child: started_peer.child.clone(),
+            ..Spawn::new(&store, &principal, &parent, "earlier").await
+        };
+        bind_sandbox(&store, &parent, Some("sbx-replacement")).await;
+        assert_eq!(
+            start(&store, &replacement, limits(4, 10)).await,
+            PeerSpawnAdmission::Replayed(peer)
+        );
         bind_sandbox(&store, &parent, None).await;
         assert_eq!(
             start(&store, &spawn, limits(4, 10)).await,

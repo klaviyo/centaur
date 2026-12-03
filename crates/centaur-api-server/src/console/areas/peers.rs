@@ -203,14 +203,34 @@ async fn sandbox_spawn_peer(
     // one would be refused for (or found busy at) afterwards, a committed
     // replay is the answer instead.
     let attempt: Result<Response, ApiError> = async {
-        let preparation = match runtime.prepare_peer_spawn(input.clone()).await {
-            Ok(preparation) => preparation,
-            Err(error) if is_store_timeout(&error) => return Ok(spawn_busy()),
-            Err(error) => return Err(error.into()),
-        };
-        let prepared = match preparation {
-            PeerSpawnPreparation::Ready(prepared) => prepared,
-            PeerSpawnPreparation::Decided(outcome) => return spawn_response(outcome),
+        // The pre-check uses the limits from the first, unlocked read. A limit
+        // refusal is confirmed against the locked policy, and preparation runs
+        // once more if the operator changed the limits meanwhile.
+        let mut limits = input.limits;
+        let mut confirmed = false;
+        let prepared = loop {
+            let attempt = SpawnPeerInput {
+                limits,
+                ..input.clone()
+            };
+            let preparation = match runtime.prepare_peer_spawn(attempt).await {
+                Ok(preparation) => preparation,
+                Err(error) if is_store_timeout(&error) => return Ok(spawn_busy()),
+                Err(error) => return Err(error.into()),
+            };
+            match preparation {
+                PeerSpawnPreparation::Ready(prepared) => break prepared,
+                PeerSpawnPreparation::Decided(
+                    outcome @ SpawnPeerOutcome::Denied(SpawnPeerDenial::Limit { .. }),
+                ) if !confirmed => {
+                    confirmed = true;
+                    match locked_limits(&console, proxy_oid, principal.id).await {
+                        Some(current) if current != limits => limits = current,
+                        _ => return spawn_response(outcome),
+                    }
+                }
+                PeerSpawnPreparation::Decided(outcome) => return spawn_response(outcome),
+            }
         };
 
         // Admission, with the principal's policy and the proxy binding held
@@ -283,22 +303,53 @@ async fn sandbox_spawn_peer(
 /// A same-key request can commit at any point after the step-1 lookup, so a
 /// refusal or busy response from later on is checked against a committed
 /// replay, which is the answer instead. Errors are checked by the status they
-/// answer with. A binding or identity refusal (401, 403: a lost proxy, a
-/// detached parent, a revoked principal) is never overridden, since a replay
-/// is only this request's if the caller is still who it was.
+/// answer with. A replay goes to any request with the same principal, parent,
+/// key and content from the sandbox the parent is bound to now (the lookup
+/// checks that binding). A binding or identity refusal (401, 403: a lost
+/// proxy, a detached parent, a revoked principal) is never overridden, so it
+/// is answered the same way whatever committed meanwhile.
 pub(crate) async fn prefer_committed_replay(
     runtime: &SessionRuntime,
     input: SpawnPeerInput<'_>,
     attempt: Result<Response, ApiError>,
 ) -> Result<Response, ApiError> {
     let response = attempt.unwrap_or_else(IntoResponse::into_response);
-    if is_refusal(response.status())
-        && let Ok(Some(outcome @ SpawnPeerOutcome::Spawned(_))) =
-            runtime.replay_peer_spawn(input).await
-    {
-        return spawn_response(outcome);
+    if !is_refusal(response.status()) {
+        return Ok(response);
     }
-    Ok(response)
+    match runtime.replay_peer_spawn(input).await {
+        Ok(Some(outcome @ SpawnPeerOutcome::Spawned(_))) => spawn_response(outcome),
+        Ok(_) => Ok(response),
+        Err(error) => {
+            warn!(%error, "peer-spawn replay re-check failed; answering the refusal");
+            Ok(response)
+        }
+    }
+}
+
+/// The principal's current limits, read under the Console policy lock, or
+/// `None` when they can't be read (busy, unassigned, disabled, or an error):
+/// a limit refusal then stands, and admission reads the policy again anyway.
+async fn locked_limits(
+    console: &sqlx::PgPool,
+    proxy_oid: &str,
+    principal_id: i64,
+) -> Option<PeerSpawnLimits> {
+    let mut tx = console.begin().await.ok()?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    let policy = centaur_console_db::lock_peer_spawn_policy(&mut tx, proxy_oid, principal_id)
+        .await
+        .ok()
+        .flatten();
+    let _ = tx.rollback().await;
+    let policy = policy.filter(|policy| policy.sandbox_peer_spawns_enabled)?;
+    Some(PeerSpawnLimits {
+        max_active_per_principal: i64::from(policy.sandbox_peer_spawns_max_active),
+        max_per_parent: i64::from(policy.sandbox_peer_spawns_max_per_parent),
+    })
 }
 
 /// A Console lock (or Console pool connection) that couldn't be had in time
@@ -354,8 +405,9 @@ fn spawn_busy() -> Response {
 }
 
 /// A refusal a committed replay overrides: a bad request (a harness that
-/// can't run), a conflict, an unsupported harness, a limit, or busy. Not 401
-/// or 403, which a replay doesn't outrank.
+/// can't run, or a request no committed replay can match anyway), a
+/// conflict, an unsupported harness, a limit, or busy. Not 401 or 403, which
+/// a replay doesn't outrank.
 fn is_refusal(status: StatusCode) -> bool {
     matches!(
         status,

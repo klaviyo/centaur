@@ -16366,6 +16366,19 @@ mod adoption_tests {
                 .unwrap(),
             SpawnPeerOutcome::Denied(SpawnPeerDenial::ParentNotBound)
         );
+        // A replay, too, goes only to the sandbox the parent is bound to now.
+        assert_eq!(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "legacy",
+                    peer_limits(4, 10)
+                ))
+                .await
+                .unwrap(),
+            SpawnPeerOutcome::Denied(SpawnPeerDenial::ParentNotBound)
+        );
         assert!(!session_exists(&store, &peer_thread_key(&parent, "late")).await);
         reset_test_store(&store).await;
     }

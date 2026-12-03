@@ -411,8 +411,9 @@ impl SessionRuntime {
         }
     }
 
-    /// Step 1 alone: the started peer for this request, a key conflict, or
-    /// `None` when nothing was started under the key. api-rs answers a replay
+    /// Step 1 alone: the started peer for this request, a key conflict, a
+    /// parent no longer bound to the asking sandbox, or `None` when nothing
+    /// was started under the key. api-rs answers a replay
     /// with it even after spawning is disabled: a replay creates nothing (it
     /// may dispatch the already-admitted turn if that is still queued).
     pub async fn replay_peer_spawn(
@@ -426,6 +427,14 @@ impl SessionRuntime {
         else {
             return Ok(None);
         };
+        // A replay goes only to the sandbox the parent is bound to now, so a
+        // detached sandbox can't be answered with its replacement's peer.
+        let parent = self.store.get_session(input.parent_thread_key).await?;
+        if parent.sandbox_id.as_deref() != Some(input.sandbox_id) {
+            return Ok(Some(SpawnPeerOutcome::Denied(
+                SpawnPeerDenial::ParentNotBound,
+            )));
+        }
         let child = peer_thread_key(input.parent_thread_key, input.idempotency_key);
         let digest = request_digest(input.name, input.brief, input.harness_type.as_ref());
         let same = existing.spawn.principal == input.principal
