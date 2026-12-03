@@ -45,7 +45,7 @@ export async function deliverBoardEvent(
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify({
           channel, thread_ts, client_msg_id: event.client_id, mrkdwn: false,
-          unfurl_links: false, unfurl_media: false, parse: 'none', link_names: false,
+          unfurl_links: false, unfurl_media: false, link_names: false,
           text: [header, event.message].join('\n\n').trimEnd()
         })
       })
