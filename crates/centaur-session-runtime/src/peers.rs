@@ -269,7 +269,8 @@ impl SessionRuntime {
             }
         }
         // Only a spawn the pre-check would admit is refused for its harness, so
-        // a replay that committed meanwhile is answered as one.
+        // a replay committed before the pre-check is answered as one. (api-rs
+        // re-checks for one committed later before answering any refusal.)
         if !countable_harness(&harness) {
             return denied(SpawnPeerDenial::HarnessNotSupported(harness));
         }
