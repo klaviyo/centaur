@@ -15995,6 +15995,7 @@ mod adoption_tests {
             name: Some("verify"),
             brief: "Run the package tests and report back.",
             harness_type: None,
+            model: None,
             limits,
             sandbox_id: "asbx-parent",
         }

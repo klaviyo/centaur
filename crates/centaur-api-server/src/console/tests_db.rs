@@ -2649,6 +2649,11 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     );
     assert_eq!(replay["data"]["replayed"], true);
 
+    let mut changed_model = body("one");
+    changed_model["model"] = json!("opus");
+    let response = spawn_peer_request(&app, &parent_token, changed_model).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
     // nanocode turns run in the brain, where the peer limits cannot see them.
     let response = spawn_peer_request(
         &app,
@@ -2781,6 +2786,7 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
             name: Some("verify"),
             brief: "Run the tests.",
             harness_type: None,
+            model: None,
             limits: PeerSpawnLimits {
                 max_active_per_principal: 4,
                 max_per_parent: 10,
