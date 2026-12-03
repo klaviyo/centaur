@@ -42,7 +42,7 @@ use centaur_session_sqlx::{
 use centaur_telemetry::{
     record_sandbox_warm_pool_claim, record_session_execution_finished,
     record_session_execution_started, record_session_failure, record_session_first_token_latency,
-    record_session_stdout_line_dropped, set_span_parent_from_traceparent,
+    record_session_outcome, record_session_stdout_line_dropped, set_span_parent_from_traceparent,
 };
 use dashmap::{DashMap, DashSet};
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt, future::BoxFuture, stream};
@@ -2109,6 +2109,22 @@ impl SessionRuntime {
                     return Err(error);
                 }
             };
+            if let Some(principal_id) = requester_principal_id.as_deref()
+                && let Err(error) = self
+                    .store
+                    .set_execution_requester_principal(&execution.execution_id, principal_id)
+                    .await
+            {
+                // Attribution only; the turn still runs without it.
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_requester_principal_record_failed",
+                    thread_key = %thread_key,
+                    execution_id = %execution.execution_id,
+                    %error,
+                    "failed to record requester principal on execution"
+                );
+            }
             let desired_capabilities = match self
                 .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
                 .await
@@ -7076,16 +7092,125 @@ async fn record_finished_execution_metric(
     status: &'static str,
     failure_class: Option<&'static str>,
 ) {
-    let harness_label = match store.get_session(thread_key).await {
-        Ok(session) => session.harness_type.to_string(),
+    let session = match store.get_session(thread_key).await {
+        Ok(session) => Some(session),
         Err(error) => {
             warn!(%thread_key, %error, "failed to load session for execution metric labels");
-            "unknown".to_owned()
+            None
         }
     };
+    let harness_label = session.as_ref().map_or_else(
+        || "unknown".to_owned(),
+        |session| session.harness_type.to_string(),
+    );
     record_session_execution_finished(&harness_label, status, execution_duration(execution));
     if let Some(failure_class) = failure_class {
         record_session_failure(&harness_label, failure_class);
+    }
+    let outcome = SessionOutcomeRecord::new(
+        session.as_ref(),
+        &harness_label,
+        execution,
+        status,
+        failure_class,
+    );
+    record_session_outcome(&harness_label, outcome.outcome.as_str());
+    outcome.log();
+}
+
+/// How a finished execution ended, from the user's point of view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SessionOutcome {
+    /// The harness finished the turn.
+    Completed,
+    /// The harness or runtime reported an error.
+    Failed,
+    /// The turn never finished: it ran out of time or its sandbox went away.
+    Abandoned,
+    /// A user or parent session stopped the turn.
+    Interrupted,
+}
+
+impl SessionOutcome {
+    fn classify(status: &str, failure_class: Option<&str>) -> Self {
+        match (status, failure_class) {
+            ("completed", _) => Self::Completed,
+            ("cancelled", _) => Self::Interrupted,
+            (_, Some("timeout" | "evicted" | "sandbox_not_found")) => Self::Abandoned,
+            _ => Self::Failed,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// One `session_outcome` log event per finished execution. Principals ride on
+/// this structured log, never on Prometheus labels.
+#[derive(Debug, Eq, PartialEq)]
+struct SessionOutcomeRecord {
+    thread_key: String,
+    execution_id: String,
+    harness: String,
+    persona_id: Option<String>,
+    outcome: SessionOutcome,
+    status: &'static str,
+    failure_class: Option<&'static str>,
+    conversation_principal: Option<String>,
+    requester_principal: Option<String>,
+    duration_ms: Option<u64>,
+}
+
+impl SessionOutcomeRecord {
+    fn new(
+        session: Option<&Session>,
+        harness: &str,
+        execution: &SessionExecution,
+        status: &'static str,
+        failure_class: Option<&'static str>,
+    ) -> Self {
+        Self {
+            thread_key: execution.thread_key.as_str().to_owned(),
+            execution_id: execution.execution_id.clone(),
+            harness: harness.to_owned(),
+            persona_id: session.and_then(|session| session.persona_id.clone()),
+            outcome: SessionOutcome::classify(status, failure_class),
+            status,
+            failure_class,
+            conversation_principal: session
+                .and_then(|session| session.iron_control_principal.clone()),
+            requester_principal: execution
+                .metadata
+                .get("centaur.requester_principal")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            duration_ms: execution_duration(execution)
+                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+
+    fn log(&self) {
+        info!(
+            component = COMPONENT_SESSION_RUNTIME,
+            event = "session_outcome",
+            thread_key = %self.thread_key,
+            execution_id = %self.execution_id,
+            harness = %self.harness,
+            persona_id = self.persona_id.as_deref(),
+            outcome = self.outcome.as_str(),
+            status = self.status,
+            failure_class = self.failure_class,
+            conversation_principal = self.conversation_principal.as_deref(),
+            requester_principal = self.requester_principal.as_deref(),
+            duration_ms = self.duration_ms,
+            "session execution finished"
+        );
     }
 }
 
@@ -10668,6 +10793,77 @@ mod tests {
                 ("centaur.slack_user_id".to_owned(), "U123".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn session_outcome_classifies_terminal_statuses() {
+        use super::SessionOutcome;
+        assert_eq!(
+            SessionOutcome::classify("completed", None),
+            SessionOutcome::Completed
+        );
+        assert_eq!(
+            SessionOutcome::classify("cancelled", None),
+            SessionOutcome::Interrupted
+        );
+        for abandoned in ["timeout", "evicted", "sandbox_not_found"] {
+            assert_eq!(
+                SessionOutcome::classify("failed", Some(abandoned)),
+                SessionOutcome::Abandoned,
+                "{abandoned}"
+            );
+        }
+        for failed in [Some("oom"), Some("brain"), Some("sandbox_io"), None] {
+            assert_eq!(
+                SessionOutcome::classify("failed", failed),
+                SessionOutcome::Failed,
+                "{failed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_outcome_record_carries_principals_from_session_and_execution() {
+        use super::{SessionOutcome, SessionOutcomeRecord};
+        let mut session = session_with_sandbox("sandbox-1");
+        session.iron_control_principal = Some("prn_conversation".to_owned());
+        session.persona_id = Some("default".to_owned());
+        let execution = session_execution(
+            "exe-1",
+            ExecutionStatus::Failed,
+            json!({"centaur.requester_principal": "prn_requester"}),
+        );
+
+        let record = SessionOutcomeRecord::new(
+            Some(&session),
+            "codex",
+            &execution,
+            "failed",
+            Some("timeout"),
+        );
+
+        assert_eq!(record.outcome, SessionOutcome::Abandoned);
+        assert_eq!(record.thread_key, "cli:test-idle");
+        assert_eq!(record.execution_id, "exe-1");
+        assert_eq!(record.persona_id.as_deref(), Some("default"));
+        assert_eq!(
+            record.conversation_principal.as_deref(),
+            Some("prn_conversation")
+        );
+        assert_eq!(record.requester_principal.as_deref(), Some("prn_requester"));
+        assert_eq!(record.duration_ms, Some(0));
+    }
+
+    #[test]
+    fn session_outcome_record_tolerates_missing_session_and_requester() {
+        use super::{SessionOutcome, SessionOutcomeRecord};
+        let execution = session_execution("exe-2", ExecutionStatus::Completed, json!({}));
+
+        let record = SessionOutcomeRecord::new(None, "unknown", &execution, "completed", None);
+
+        assert_eq!(record.outcome, SessionOutcome::Completed);
+        assert_eq!(record.conversation_principal, None);
+        assert_eq!(record.requester_principal, None);
     }
 
     fn session_with_sandbox(sandbox_id: &str) -> Session {
