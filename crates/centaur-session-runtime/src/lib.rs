@@ -16193,7 +16193,7 @@ mod adoption_tests {
         };
         let _serial = TEST_LOCK.lock().await;
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
-        let (io, mut stdout, _stdin) = mock_io();
+        let (io, mut stdout, stdin) = mock_io();
         backend.push_io(io).await;
         let runtime = runtime_with(&store, backend.clone());
         let parent = peer_parent(&runtime, "prn_channel").await;
@@ -16231,6 +16231,50 @@ mod adoption_tests {
         .expect("turn end unbinds the peer requester");
         let ensures = backend.proxy_ensures();
         assert_eq!(ensures.last().unwrap().2, None);
+
+        // The board scheduler persists a fresh execution on this same peer.
+        // Exercise normal dispatch against the reused sandbox and observe the
+        // proxy binding at the point the wake reaches its stdin.
+        use tokio::io::AsyncBufReadExt;
+        let mut input = tokio::io::BufReader::new(stdin).lines();
+        input.next_line().await.unwrap().unwrap(); // original brief
+        let wake = format!("exe_{}", uuid::Uuid::new_v4().simple());
+        let request = json!({"input_lines":[r#"{"type":"user","message":{"content":[{"type":"text","text":"VERIFIED Q1"}]}}"#],"idempotency_key":"wake"});
+        sqlx::query("insert into session_executions(execution_id,thread_key,status,idempotency_key,request) values($1,$2,'queued','wake',$3)")
+            .bind(&wake).bind(peer.thread_key.as_str()).bind(request).execute(store.pool()).await.unwrap();
+        sqlx::query(
+            "update session_peer_spawns set resumed_execution_id=$1 where child_thread_key=$2",
+        )
+        .bind(&wake)
+        .bind(peer.thread_key.as_str())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        runtime
+            .dispatch_board_wake(&peer.thread_key, &wake)
+            .await
+            .unwrap();
+        let line = timeout(Duration::from_secs(5), input.next_line())
+            .await
+            .expect("woken sandbox received its event")
+            .unwrap()
+            .unwrap();
+        assert!(line.contains("VERIFIED Q1"));
+        assert_eq!(
+            backend.proxy_ensures().last().unwrap().2.as_deref(),
+            Some("prn_requester")
+        );
+        stdout
+            .write_all(&completed_output_bytes("Resumed."))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while backend.proxy_ensures().last().unwrap().2.is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("wake releases the requester on completion");
         reset_test_store(&store).await;
     }
 

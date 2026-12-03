@@ -2877,3 +2877,270 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
         "spawn_peers_disabled"
     );
 }
+
+#[tokio::test]
+async fn swarm_board_claim_park_wake_and_stop() {
+    use centaur_session_core::ThreadKey;
+    use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let url =
+        env::var("SESSION_SQLX_TEST_DATABASE_URL").expect("board test needs a session database");
+    let store = PgSessionStore::connect(&url).await.unwrap();
+    store
+        .run_migrations(TextSearchBackend::Postgres)
+        .await
+        .unwrap();
+    let pool = store.pool();
+    let runtime = crate::tests::board_test_runtime(store.clone());
+    let state = AppState::ready_with_pool(
+        runtime,
+        None,
+        Some(pool.clone()),
+        ApiAuthConfig::testing("test"),
+    )
+    .with_console_db(f.pool.clone())
+    .with_console_write_db(f.pool.clone())
+    .with_console_session(
+        ConsoleSessionConfig::from_settings(
+            Some(SESSION_SECRET),
+            Some("https://console.example.test"),
+        )
+        .unwrap()
+        .unwrap()
+        .with_sandbox_jwt(
+            SandboxJwtConfig::new(
+                JWT_SECRET,
+                crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                crate::auth::SANDBOX_TOKEN_ISSUER,
+            )
+            .unwrap(),
+        ),
+    );
+    let app = build_router_with_app_state(state);
+    let pid = f.principal("slack_channel", None, f.admin).await;
+    let principal = oid("prn", pid);
+    let channel = format!("C{}", f.unique);
+    sqlx::query(
+        "update principals set slack_channel_id=$1,sandbox_peer_spawns_enabled=true where id=$2",
+    )
+    .bind(&channel)
+    .bind(pid)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let requester = f.principal("console_user", None, f.admin).await;
+    let requester_oid = oid("prn", requester);
+    let root = format!("slack:{channel}:12345.123456");
+    let peer = format!("peer:{}", f.unique);
+    let parent_id = f.name("exe_parent");
+    let prior = f.name("exe_peer");
+    let mut tokens = vec![];
+    let mut sandboxes = vec![];
+    for (key, exec, name) in [(&root, &parent_id, "root"), (&peer, &prior, "worker")] {
+        let (proxy, sandbox) = named_proxy(&f, pid, name).await;
+        sqlx::query("update proxies set requester_principal_id=$1 where id=$2")
+            .bind(requester)
+            .bind(proxy)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut claims = sandbox_claims(
+            &oid("prx", proxy),
+            &sandbox,
+            &principal,
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        );
+        claims["requester"] = json!(requester_oid);
+        claims["capabilities"] = json!(["swarm.board"]);
+        tokens.push(sandbox_token(JWT_SECRET, &claims));
+        sqlx::query("insert into sessions(thread_key,sandbox_id,iron_control_principal,harness_type,status,metadata) values($1,$2,$3,'claudecode','executing',$4)")
+            .bind(key).bind(&sandbox).bind(&principal).bind(json!({"peer":{"name":name}})).execute(pool).await.unwrap();
+        sandboxes.push(sandbox);
+        sqlx::query("insert into session_executions(execution_id,thread_key,status,request) values($1,$2,'running',$3)")
+            .bind(exec).bind(key).bind(json!({"input_lines":[],"metadata":{"model":"opus"}})).execute(pool).await.unwrap();
+    }
+    sqlx::query("insert into session_peer_spawns(principal,parent_thread_key,child_thread_key,idempotency_key,request_digest,state,execution_id,requester_principal) values($1,$2,$3,'key','digest','started',$4,$5)")
+        .bind(&principal).bind(&root).bind(&peer).bind(&prior).bind(&requester_oid).execute(pool).await.unwrap();
+    let call = |index: usize, path: &str, body: Value| {
+        request(
+            Method::POST,
+            path,
+            &[
+                ("authorization", &format!("Bearer {}", tokens[index])),
+                ("content-type", "application/json"),
+            ],
+            Body::from(body.to_string()),
+        )
+    };
+    let board = "/api/v1/sandbox/swarm/board";
+    let park = "/api/v1/sandbox/swarm/park";
+    let claim = json!({"kind":"CLAIM","item":"Q1","message":"I own this","request_key":"take"});
+    let (a, b) = tokio::join!(
+        send(&app, call(0, board, claim.clone())),
+        send(&app, call(1, board, claim.clone()))
+    );
+    let statuses = [a.status(), b.status()];
+    assert!(
+        statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::CONFLICT),
+        "{statuses:?}"
+    );
+    let winner = usize::from(statuses[1] == StatusCode::OK);
+    assert_eq!(
+        json_body(send(&app, call(winner, board, claim)).await).await["data"]["replayed"],
+        true
+    );
+    let wait = json!({"kind":"VERIFIED","item":"Q1","after":0});
+    assert_eq!(
+        send(&app, call(1, park, wait.clone())).await.status(),
+        StatusCode::OK
+    );
+    let event =
+        json!({"kind":"VERIFIED","item":"Q1","message":"tests passed","request_key":"verify"});
+    let id = json_body(send(&app, call(0, board, event.clone())).await).await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        json_body(send(&app, call(0, board, event)).await).await["data"]["id"],
+        id
+    );
+    let read = |after: i64| {
+        request(
+            Method::GET,
+            &format!("{board}?after={after}"),
+            &[("authorization", &format!("Bearer {}", tokens[1]))],
+            Body::empty(),
+        )
+    };
+    let page = json_body(send(&app, read(0)).await).await;
+    let events = page["data"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["author"], root);
+    assert_eq!(events[1]["name"], "coordinator");
+    assert_eq!(
+        json_body(send(&app, read(id)).await).await["data"]["events"],
+        json!([])
+    );
+    sqlx::query("update principals set slack_channel_id='OTHER' where id=$1")
+        .bind(pid)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(send(&app, read(0)).await.status(), StatusCode::FORBIDDEN);
+    sqlx::query("update principals set slack_channel_id=$1 where id=$2")
+        .bind(&channel)
+        .bind(pid)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let admit = || crate::swarm_wakes::admit(pool, &f.pool, &prior, &principal);
+    assert!(
+        admit().await.unwrap().is_none(),
+        "old execution must end first"
+    );
+    sqlx::query("update session_executions set status='completed' where execution_id in ($1,$2)")
+        .bind(&prior)
+        .bind(parent_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&app, call(1, park, wait.clone())).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    // A registered wait survives a policy denial. A later scan must check the
+    // current policy and the active population again before consuming it.
+    sqlx::query("update principals set sandbox_peer_spawns_enabled=false where id=$1")
+        .bind(pid)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(admit().await.unwrap().is_none());
+    sqlx::query("update principals set sandbox_peer_spawns_enabled=true, sandbox_peer_spawns_max_active=1 where id=$1").bind(pid).execute(&f.pool).await.unwrap();
+    let other = format!("peer:busy-{}", f.unique);
+    let other_exec = f.name("exe_busy");
+    sqlx::query(
+        "insert into sessions(thread_key,harness_type,status) values($1,'claudecode','executing')",
+    )
+    .bind(&other)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into session_executions(execution_id,thread_key,status) values($1,$2,'running')",
+    )
+    .bind(&other_exec)
+    .bind(&other)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("insert into session_peer_spawns(principal,parent_thread_key,child_thread_key,idempotency_key,request_digest,state,execution_id) values($1,$2,$3,'busy','busy','started',$4)")
+        .bind(&principal).bind(&root).bind(&other).bind(&other_exec).execute(pool).await.unwrap();
+    assert!(
+        admit().await.unwrap().is_none(),
+        "a full principal cannot wake another peer"
+    );
+    sqlx::query("update session_executions set status='completed' where execution_id=$1")
+        .bind(other_exec)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(admit(), admit());
+    let wakes: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+    assert_eq!(wakes.len(), 1);
+    let (child, wake) = &wakes[0];
+    assert_eq!(child, &peer);
+    assert_eq!(
+        store.peer_execution_requester(&peer, wake).await.unwrap(),
+        Some(requester_oid)
+    );
+    assert!(store.is_admitted_peer_execution(&peer, wake).await.unwrap());
+    let input = store.execution_request(wake).await.unwrap();
+    let line: Value = serde_json::from_str(input["input_lines"][0].as_str().unwrap()).unwrap();
+    assert_eq!(line["model"], "opus");
+    assert!(
+        line["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("tests passed")
+    );
+    sqlx::query("update session_executions set status='running' where execution_id=$1")
+        .bind(wake)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&app, call(1, park, wait)).await.status(),
+        StatusCode::OK
+    );
+    sqlx::query("update session_executions set status='completed' where execution_id=$1")
+        .bind(wake)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        crate::swarm_wakes::admit(pool, &f.pool, wake, &principal)
+            .await
+            .unwrap()
+            .is_none(),
+        "cannot wake twice on the same event"
+    );
+    let stopped = store
+        .request_peer_stops(
+            &ThreadKey::parse(root).unwrap(),
+            &sandboxes[0],
+            &principal,
+            Some(&prior),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped[0].status, "cancelled");
+    let pending: bool =
+        sqlx::query_scalar("select exists(select 1 from swarm_board_waits where peer=$1)")
+            .bind(peer)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!pending);
+}

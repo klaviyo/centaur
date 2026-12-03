@@ -21,7 +21,8 @@
 //! [`SessionRuntime::spawn_peer`] runs all five; api-rs runs 1 to 3, then 4
 //! while it holds the Console's peer-spawn policy steady, then 5.
 //!
-//! In v1 a peer runs only that admitted turn. The generic execute paths refuse
+//! A later board wake requires a fresh, admitted execution on the same peer.
+//! The generic execute paths refuse
 //! every peer session, orphan adoption runs only a peer's admitted execution,
 //! and messages to a peer are stored but never forwarded as steers (a harness
 //! runs a steer that lands as the turn ends as a new turn). So no peer
@@ -524,6 +525,22 @@ impl SessionRuntime {
             child,
             true,
         ))))
+    }
+
+    /// Wake admission and execution creation have already committed together.
+    pub async fn dispatch_board_wake(
+        &self,
+        child: &ThreadKey,
+        execution_id: &str,
+    ) -> Result<(), SessionRuntimeError> {
+        if self
+            .store
+            .is_admitted_peer_execution(child.as_str(), execution_id)
+            .await?
+        {
+            self.dispatch_queued_execution(child, execution_id).await?;
+        }
+        Ok(())
     }
 
     async fn dispatch_if_queued(&self, child: &ThreadKey, execution_id: &str) {

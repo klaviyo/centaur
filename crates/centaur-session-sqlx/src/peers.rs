@@ -318,7 +318,7 @@ impl PgSessionStore {
     ) -> Result<bool, SessionStoreError> {
         Ok(sqlx::query_scalar(
             "select exists (select 1 from session_peer_spawns \
-             where child_thread_key = $1 and execution_id = $2 and state = 'started')",
+             where child_thread_key = $1 and coalesce(resumed_execution_id, execution_id) = $2 and state = 'started')",
         )
         .bind(child_thread_key)
         .bind(execution_id)
@@ -335,7 +335,7 @@ impl PgSessionStore {
     ) -> Result<Option<String>, SessionStoreError> {
         Ok(sqlx::query_scalar(
             "select requester_principal from session_peer_spawns \
-             where child_thread_key = $1 and execution_id = $2 and state = 'started'",
+             where child_thread_key = $1 and coalesce(resumed_execution_id, execution_id) = $2 and state = 'started'",
         )
         .bind(child_thread_key)
         .bind(execution_id)
@@ -355,6 +355,14 @@ impl PgSessionStore {
         execution_id: Option<&str>,
     ) -> Result<Vec<PeerStopResult>, SessionStoreError> {
         let mut tx = self.begin_admission().await?;
+        // Serialize cancellation with wake admission, including a wait whose
+        // registering execution has already finished.
+        sqlx::query(
+            "select pg_advisory_xact_lock(hashtextextended('centaur:peer-spawn:' || $1::text, 0))",
+        )
+        .bind(principal)
+        .execute(&mut *tx)
+        .await?;
         let bound: Option<String> = sqlx::query_scalar(
             "select thread_key from sessions where thread_key = $1 and sandbox_id = $2 for share",
         )
@@ -370,9 +378,9 @@ impl PgSessionStore {
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "select e.thread_key, e.execution_id, e.status
              from session_peer_spawns p join session_executions e
-               on e.execution_id = p.execution_id and e.thread_key = p.child_thread_key
+               on e.execution_id = coalesce(p.resumed_execution_id,p.execution_id) and e.thread_key = p.child_thread_key
              where p.parent_thread_key = $1 and p.principal = $2 and p.state = 'started'
-               and (($3::text is null and e.status in ('queued','running')) or e.execution_id = $3)
+               and (($3::text is null and (e.status in ('queued','running') or exists (select 1 from swarm_board_waits w where w.execution_id=e.execution_id))) or $3 in (e.execution_id,p.execution_id))
              order by e.execution_id for update of e",
         )
         .bind(parent.as_str())
@@ -382,6 +390,15 @@ impl PgSessionStore {
         .await?;
         let mut results = Vec::with_capacity(rows.len());
         for (thread_key, execution_id, mut status) in rows {
+            let parked = sqlx::query("delete from swarm_board_waits where execution_id=$1")
+                .bind(&execution_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                > 0;
+            if parked && status == "completed" {
+                status = "cancelled".into();
+            }
             if status == "queued" {
                 sqlx::query("update session_executions set status = 'cancelled', completed_at = now(), updated_at = now(), error = 'Stopped by parent' where execution_id = $1")
                     .bind(&execution_id).execute(&mut *tx).await?;
@@ -417,7 +434,7 @@ impl PgSessionStore {
         thread_key: &ThreadKey,
         execution_id: &str,
     ) -> Result<Option<String>, SessionStoreError> {
-        Ok(sqlx::query_scalar("select s.sandbox_id from session_peer_spawns p join sessions s on s.thread_key = p.child_thread_key where p.child_thread_key = $1 and p.execution_id = $2 and p.stop_requested and s.sandbox_id is not null")
+        Ok(sqlx::query_scalar("select s.sandbox_id from session_peer_spawns p join sessions s on s.thread_key = p.child_thread_key where p.child_thread_key = $1 and coalesce(p.resumed_execution_id,p.execution_id) = $2 and p.stop_requested and s.sandbox_id is not null")
             .bind(thread_key.as_str()).bind(execution_id).fetch_optional(&self.pool).await?)
     }
 

@@ -9,6 +9,7 @@ pub(crate) mod oauth;
 pub(crate) mod peers;
 pub(crate) mod principals;
 pub(crate) mod secrets;
+mod swarm_board;
 
 use axum::Router;
 
@@ -37,6 +38,7 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = oauth::sandbox(routes);
     let routes = automation::sandbox(routes);
     let routes = peers::sandbox(routes);
+    let routes = swarm_board::sandbox(routes);
     auth_pages::sandbox(routes)
 }
 
