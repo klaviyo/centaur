@@ -105,6 +105,8 @@ const CODEMODE_TOKEN_MAX_LIFETIME: i64 = 900;
 pub(crate) struct SandboxClaims {
     #[serde(default, deserialize_with = "string_claim")]
     pub(crate) sub: String,
+    #[serde(default)]
+    pub(crate) requester: Option<String>,
     // The JWT layer validates the standard claims; a missing or non-string
     // binding claim reaches the proxy lookup and becomes "invalid sandbox
     // token". Only the payload values are compared, so a numeric claim is a
@@ -521,6 +523,7 @@ mod tests {
     fn claims(principal_id: Option<&str>) -> SandboxClaims {
         SandboxClaims {
             sub: principal_id.unwrap_or_default().to_owned(),
+            requester: None,
             sandbox_id: "sandbox-name".to_owned(),
             proxy_id: oid("prx", 9),
             binding: String::new(),

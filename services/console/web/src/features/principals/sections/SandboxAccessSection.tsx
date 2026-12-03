@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { errorMessage } from "@/lib/api";
 
-import { updateSandboxAccess, type SandboxAccess } from "../api";
+import { updateSandboxAccess, type SandboxAccess, type SandboxAccessUpdate } from "../api";
 import type { SectionProps } from "./types";
 
 const REPO_CACHE_OPTIONS = [
@@ -74,7 +74,11 @@ function PeerLimitField({
   } = useController({
     control,
     name,
-    rules: { validate: (value) => validLimit(value, max) || `Enter a whole number from 1 to ${max}.` },
+    // A hidden limit (spawning off) is not validated; the stored value is saved.
+    rules: {
+      validate: (value, values) =>
+        !values.sandbox_peer_spawns_enabled || validLimit(value, max) || `Enter a whole number from 1 to ${max}.`,
+    },
   });
   const id = fieldId(name);
   return (
@@ -117,8 +121,19 @@ export function SandboxAccessSection({ principal }: SectionProps) {
   }, [peersEnabled, getValues, setValue]);
 
   const onSubmit = form.handleSubmit(async (values) => {
+    // Turning spawning off leaves the limits out, so a disable always saves
+    // (whatever the hidden fields hold) and never overwrites limits another
+    // operator saved since this page loaded.
+    const {
+      sandbox_peer_spawns_max_active: maxActive,
+      sandbox_peer_spawns_max_per_parent: maxPerParent,
+      ...rest
+    } = values;
+    const access: SandboxAccessUpdate = values.sandbox_peer_spawns_enabled
+      ? { ...rest, sandbox_peer_spawns_max_active: maxActive, sandbox_peer_spawns_max_per_parent: maxPerParent }
+      : rest;
     try {
-      await updateSandboxAccess(queryClient, principal.id, values);
+      await updateSandboxAccess(queryClient, principal.id, access);
       toast.success("Updated sandbox access.");
     } catch (error) {
       toast.error(errorMessage(error));
