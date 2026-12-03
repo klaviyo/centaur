@@ -10,24 +10,29 @@
 //!    import only the catalog's shared `_lib` modules.
 //! 3. Cells and connectors never share a realm. Every tool call runs in a
 //!    fresh QuickJS runtime; arguments and results cross as JSON text.
-//! 4. A connector's `fetch` is bound to its call, so every upstream request
-//!    is recorded against the call that made it, at the point of I/O. So are
+//! 4. A connector's `fetch` and `websocket` are bound to its call, so every
+//!    upstream request and socket is recorded against the call that made it,
+//!    at the point of I/O, and every socket closes when its call ends. So are
 //!    its file operations, when the runner has the files capability; cells
-//!    never get file access.
+//!    never get file access or sockets.
 //! 5. `invoke` checks the tool against the cell's allowlist.
 //! 6. Time, memory, call count and call concurrency are bounded per cell,
 //!    including the work connectors do.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use centaur_codemode_protocol::wire::HandTarget;
 use eyre::{Result, WrapErr};
 use rquickjs::{
     ArrayBuffer, AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, Function,
@@ -36,20 +41,23 @@ use rquickjs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 
 use crate::{
     catalog::{Catalog, Policy, lib_name},
     files::{FileInfo, Files, MAX_FILE_BYTES},
+    telemetry::{self, CallTrace, CellTrace, RequestTrace, TraceParent},
+    websocket::{self, Sockets},
 };
 
 const COMMON_PRELUDE: &str = include_str!("js/common.js");
 const CELL_PRELUDE: &str = include_str!("js/cell.js");
 const CONNECTOR_PRELUDE: &str = include_str!("js/connector.js");
 
-/// Hard-coded limits for the spike.
-pub const CELL_TIMEOUT: Duration = Duration::from_secs(120);
-pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard-coded limits for a cell and each tool call inside it.
+pub const CELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const TOOL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The longest a connector may let one request run (`timeout_ms`), for large
 /// downloads and uploads. A request that needs longer than its call or cell
 /// has left pushes both deadlines back.
@@ -97,6 +105,34 @@ pub struct ExecRequest {
     /// The principal's tool filter, which wins over `tools` when present.
     #[serde(default)]
     pub policy: Option<Policy>,
+    /// The trace the cell's spans join. The CLI reads it from the turn trace
+    /// file and `serve` from the `traceparent` header, never from the body.
+    #[serde(skip)]
+    pub trace: Option<TraceParent>,
+    /// Clients for this cell's connector requests, in place of the engine's
+    /// (the executor's per-turn clients through the tenancy iron-proxy).
+    #[serde(skip)]
+    pub egress: Option<Egress>,
+    /// The calling context for this cell (JSON text), in place of the
+    /// engine's context file or Console snapshot.
+    #[serde(skip)]
+    pub context: Option<String>,
+    /// Optional leased hand exposed as `tools.hand.*` inside this cell.
+    /// Set only by the authenticated executor, never from an unauthenticated body.
+    #[serde(skip)]
+    pub hand: Option<HandTarget>,
+    /// Per-cell files root, in place of the engine's `--files-dir` (used by
+    /// `serve-executor` to give each cell an isolated ephemeral scratch dir).
+    #[serde(skip)]
+    pub files: Option<Files>,
+}
+
+/// The HTTP clients a cell's connectors use: one for requests, one
+/// HTTP/1-only for websocket upgrades.
+#[derive(Clone, Debug)]
+pub struct Egress {
+    pub http: reqwest::Client,
+    pub ws_http: reqwest::Client,
 }
 
 impl ExecRequest {
@@ -189,11 +225,20 @@ pub struct Engine {
     /// with, so its calls stay consistent while it runs.
     catalog: Arc<RwLock<Arc<Catalog>>>,
     http: reqwest::Client,
+    /// HTTP/1-only, for websocket upgrades; same proxy and trust roots.
+    ws_http: reqwest::Client,
+    /// Direct in-cluster client for hand tool calls; never routed through the
+    /// egress iron-proxy because each hand pod has its own sidecar.
+    hand_http: reqwest::Client,
     context_file: Option<PathBuf>,
     /// Console permissions, used only when the context file is absent (`serve`
     /// in a Code Mode sandbox).
     console: Option<Arc<ConsoleContext>>,
     files: Option<Files>,
+    /// Where traced cells export; `None` uses the process's OTLP tracer.
+    tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
+    /// Extra trust roots from `--ca-file`, for clients built later.
+    roots: Vec<reqwest::Certificate>,
 }
 
 impl Engine {
@@ -210,19 +255,62 @@ impl Engine {
         let mut builder = reqwest::Client::builder()
             .timeout(TOOL_TIMEOUT)
             .connect_timeout(Duration::from_secs(10));
+        // No total timeout: an upgraded socket lives as long as its call.
+        let mut ws_builder = reqwest::Client::builder()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(10));
+        let mut roots = Vec::new();
         if let Some(path) = ca_file {
             let pem = std::fs::read(path)
                 .wrap_err_with(|| format!("reading CA bundle {}", path.display()))?;
             for certificate in reqwest::Certificate::from_pem_bundle(&pem)? {
-                builder = builder.add_root_certificate(certificate);
+                builder = builder.add_root_certificate(certificate.clone());
+                ws_builder = ws_builder.add_root_certificate(certificate.clone());
+                roots.push(certificate);
             }
         }
+        let hand_http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
         Ok(Self {
+            roots,
             catalog: Arc::new(RwLock::new(catalog)),
             http: builder.build()?,
+            ws_http: ws_builder.build()?,
+            hand_http,
             context_file,
             console: None,
             files: files_dir.map(Files::new).transpose()?,
+            tracer: None,
+        })
+    }
+
+    /// Clients that send every request through `proxy`, authenticating each
+    /// tunnel with `proxy_authorization`, with the engine's timeouts and
+    /// trust roots. Connections are never shared with other clients, so a
+    /// tunnel opened for one credential is never reused for another.
+    pub fn egress_via(
+        &self,
+        proxy: &str,
+        proxy_authorization: reqwest::header::HeaderValue,
+    ) -> Result<Egress> {
+        let proxy = reqwest::Proxy::all(proxy)?.custom_http_auth(proxy_authorization);
+        let mut builder = reqwest::Client::builder()
+            .timeout(TOOL_TIMEOUT)
+            .connect_timeout(Duration::from_secs(10))
+            .proxy(proxy.clone());
+        let mut ws_builder = reqwest::Client::builder()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(10))
+            .proxy(proxy);
+        for certificate in &self.roots {
+            builder = builder.add_root_certificate(certificate.clone());
+            ws_builder = ws_builder.add_root_certificate(certificate.clone());
+        }
+        Ok(Egress {
+            http: builder.build()?,
+            ws_http: ws_builder.build()?,
         })
     }
 
@@ -252,6 +340,13 @@ impl Engine {
         console.start();
     }
 
+    /// Export traced cells to `tracer` instead of the process's OTLP tracer.
+    #[cfg(test)]
+    fn with_tracer(mut self, tracer: opentelemetry_sdk::trace::SdkTracer) -> Self {
+        self.tracer = Some(tracer);
+        self
+    }
+
     /// The active catalog. A cell takes one snapshot when it starts.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.read().expect("catalog lock").clone()
@@ -264,18 +359,29 @@ impl Engine {
 
     /// Per-cell state: the catalog snapshot, the connectors the policy makes
     /// visible, and the bookkeeping the host records.
-    async fn cell(&self, policy: Option<&Policy>, started: Instant) -> Cell {
+    async fn cell(&self, request: &ExecRequest, policy: Option<&Policy>, started: Instant) -> Cell {
         let catalog = self.catalog();
         let allowed = catalog
             .visible(policy)
             .map(|connector| connector.name.clone())
             .collect();
+        let context = match &request.context {
+            Some(context) => context.clone(),
+            None => self.calling_context().await,
+        };
+        let egress = request.egress.clone().unwrap_or_else(|| Egress {
+            http: self.http.clone(),
+            ws_http: self.ws_http.clone(),
+        });
         Cell {
             catalog,
             allowed,
-            context: self.calling_context().await,
-            http: self.http.clone(),
-            files: self.files.clone(),
+            context,
+            http: egress.http,
+            ws_http: egress.ws_http,
+            hand_http: self.hand_http.clone(),
+            hand: request.hand.clone(),
+            files: request.files.clone().or_else(|| self.files.clone()),
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(started + CELL_TIMEOUT),
@@ -316,7 +422,7 @@ impl Engine {
     pub async fn exec(&self, request: ExecRequest) -> ExecResponse {
         let started = Instant::now();
         let filter = request.filter();
-        let cell = Arc::new(self.cell(filter.as_ref(), started).await);
+        let cell = Arc::new(self.cell(&request, filter.as_ref(), started).await);
         let connectors: BTreeMap<&str, Vec<&str>> = cell
             .catalog
             .visible(filter.as_ref())
@@ -330,10 +436,16 @@ impl Engine {
         let realm = Realm {
             host: HostKind::Cell,
             prelude: cell_prelude(),
-            globals: vec![(
-                "__connectors",
-                serde_json::to_string(&connectors).expect("connector list serializes"),
-            )],
+            globals: vec![
+                (
+                    "__connectors",
+                    serde_json::to_string(&connectors).expect("connector list serializes"),
+                ),
+                (
+                    "__has_hand",
+                    if cell.hand.is_some() { "true" } else { "false" }.to_owned(),
+                ),
+            ],
             entry: Entry::Script(&code),
             deadline: cell.deadline.clone(),
             libs: None,
@@ -346,7 +458,32 @@ impl Engine {
             ))),
         }
         .and_then(parse_result);
-        response(&cell, started, outcome)
+        let response = response(&cell, started, outcome);
+        if let Some(parent) = &request.trace {
+            self.trace_cell(parent, &cell, started, &response);
+        }
+        response
+    }
+
+    /// Export the cell's span tree. Never fails the cell.
+    fn trace_cell(
+        &self,
+        parent: &TraceParent,
+        cell: &Cell,
+        started: Instant,
+        response: &ExecResponse,
+    ) {
+        let Some(tracer) = self.tracer.clone().or_else(telemetry::tracer) else {
+            return;
+        };
+        let trace = CellTrace {
+            started,
+            ended: Instant::now(),
+            error: response.error.as_ref().map(|error| error.message.clone()),
+            error_tool: response.error.as_ref().and_then(|error| error.tool.clone()),
+            calls: cell.call_traces(),
+        };
+        telemetry::record_cell(&tracer, parent, &trace);
     }
 }
 
@@ -462,6 +599,24 @@ impl ConsoleContext {
                 "{PERMISSIONS_PATH} response did not include a data object"
             )),
         }
+    }
+}
+
+/// The calling context for a turn the executor runs: the turn's thread, and
+/// the principal's Console permissions (or why they are missing).
+pub(crate) fn turn_context(console: Result<Json, String>, thread_key: &str) -> Json {
+    let mut context = build_console_context(console, unix_now());
+    context["thread_key"] = Json::from(thread_key);
+    context
+}
+
+/// Unwrap Console's `/api/v1/sandbox/permissions` response.
+pub(crate) fn permissions_data(body: &Json) -> Result<Json, String> {
+    match body.get("data") {
+        Some(data) if data.is_object() => Ok(data.clone()),
+        _ => Err(format!(
+            "{PERMISSIONS_PATH} response did not include a data object"
+        )),
     }
 }
 
@@ -599,6 +754,9 @@ struct Cell {
     /// The sandbox context file as JSON text, or `null`.
     context: String,
     http: reqwest::Client,
+    ws_http: reqwest::Client,
+    hand_http: reqwest::Client,
+    hand: Option<HandTarget>,
     files: Option<Files>,
     logs: Mutex<Vec<String>>,
     calls: Mutex<Vec<Call>>,
@@ -606,11 +764,30 @@ struct Cell {
     permits: Arc<Semaphore>,
 }
 
+/// Aborts a spawned tokio task if the awaiting future is dropped (for example
+/// when a cell times out or its HTTP caller disconnects).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Call {
     tool: String,
     started: Instant,
     ended: Option<(Instant, Result<(), String>)>,
-    requests: Vec<RequestRecord>,
+    /// Each request with when it started and ended, for its span.
+    requests: Vec<(Instant, Instant, RequestRecord)>,
     files: Vec<FileRecord>,
 }
 
@@ -639,8 +816,45 @@ impl Cell {
                     ok: result.is_ok(),
                     error: result.err(),
                     ms: ended.duration_since(call.started).as_millis() as u64,
-                    requests: call.requests.clone(),
+                    requests: call.requests.iter().map(|(_, _, r)| r.clone()).collect(),
                     files: call.files.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// The calls as spans see them; an unsettled call ends now, failed.
+    fn call_traces(&self) -> Vec<CallTrace> {
+        let now = Instant::now();
+        let calls = self.calls.lock().expect("calls lock");
+        calls
+            .iter()
+            .map(|call| {
+                let (ended, error) = match &call.ended {
+                    Some((ended, result)) => (*ended, result.clone().err()),
+                    None => (
+                        now,
+                        Some("unfinished: the cell ended before this call settled".to_owned()),
+                    ),
+                };
+                CallTrace {
+                    tool: call.tool.clone(),
+                    started: call.started,
+                    ended,
+                    error,
+                    requests: call
+                        .requests
+                        .iter()
+                        .map(|(started, ended, request)| RequestTrace {
+                            method: request.method.clone(),
+                            url: request.url.clone(),
+                            status: request.status,
+                            error: request.error.clone(),
+                            started: *started,
+                            ended: *ended,
+                        })
+                        .collect(),
+                    files: call.files.len(),
                 }
             })
             .collect()
@@ -662,7 +876,7 @@ impl Cell {
             ms: started.elapsed().as_millis() as u64,
         };
         if let Some(call) = self.calls.lock().expect("calls lock").get_mut(call) {
-            call.requests.push(request);
+            call.requests.push((started, Instant::now(), request));
         }
     }
 
@@ -684,37 +898,101 @@ impl Cell {
         }
     }
 
-    /// Join body parts, reading file parts through the files capability.
+    /// Join body parts, streaming file parts from disk without buffering them
+    /// in memory. Returns `(content_length, body)`.
     async fn request_body(
         &self,
         call: usize,
         parts: Option<Vec<BodyPart>>,
-    ) -> std::result::Result<Option<Vec<u8>>, String> {
+    ) -> std::result::Result<Option<(u64, reqwest::Body)>, String> {
+        const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+        enum StreamPart {
+            Bytes(Vec<u8>),
+            File(tokio::fs::File, u64),
+        }
+
         let Some(parts) = parts else {
             return Ok(None);
         };
-        let mut body = Vec::new();
+        let has_files = parts.iter().any(|part| matches!(part, BodyPart::File(_)));
+        if !has_files {
+            let mut body = Vec::new();
+            for part in parts {
+                if let BodyPart::Bytes(bytes) = part {
+                    if body.len().saturating_add(bytes.len()) > MAX_FILE_BYTES {
+                        return Err(format!(
+                            "request body is over the {MAX_FILE_BYTES}-byte limit"
+                        ));
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+            }
+            let len = body.len() as u64;
+            return Ok(Some((len, reqwest::Body::from(body))));
+        }
+
+        let mut total: u64 = 0;
+        let mut queue = VecDeque::with_capacity(parts.len());
         for part in parts {
             match part {
-                BodyPart::Bytes(bytes) => body.extend_from_slice(&bytes),
+                BodyPart::Bytes(bytes) => {
+                    total = total.saturating_add(bytes.len() as u64);
+                    if !bytes.is_empty() {
+                        queue.push_back(StreamPart::Bytes(bytes));
+                    }
+                }
                 BodyPart::File(path) => {
                     let files = self.files.as_ref().ok_or_else(|| {
                         "a { file } body part needs the files capability (--files-dir)".to_owned()
                     })?;
-                    let result = files.read(&path).await;
+                    let result = files.open(&path).await;
                     self.record_file(call, "upload", &path, result.as_ref().map(|(info, _)| info));
-                    let (_, data) =
-                        result.map_err(|error| format!("files.read({path:?}): {error:#}"))?;
-                    body.extend_from_slice(&data);
+                    let (info, file) =
+                        result.map_err(|error| format!("files.open({path:?}): {error:#}"))?;
+                    total = total.saturating_add(info.bytes);
+                    if info.bytes > 0 {
+                        queue.push_back(StreamPart::File(file, info.bytes));
+                    }
                 }
             }
-            if body.len() > MAX_FILE_BYTES {
+            if total > MAX_FILE_BYTES as u64 {
                 return Err(format!(
                     "request body is over the {MAX_FILE_BYTES}-byte limit"
                 ));
             }
         }
-        Ok(Some(body))
+
+        let stream = futures_util::stream::try_unfold(queue, |mut queue| async move {
+            loop {
+                match queue.pop_front() {
+                    None => return Ok(None),
+                    Some(StreamPart::Bytes(bytes)) => {
+                        return Ok(Some((bytes, queue)));
+                    }
+                    Some(StreamPart::File(mut file, remaining)) => {
+                        if remaining == 0 {
+                            continue;
+                        }
+                        let to_read = (remaining as usize).min(STREAM_CHUNK_BYTES);
+                        let mut buf = vec![0u8; to_read];
+                        let n = file.read(&mut buf).await?;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "file truncated during upload",
+                            ));
+                        }
+                        buf.truncate(n);
+                        let left = remaining - n as u64;
+                        if left > 0 {
+                            queue.push_front(StreamPart::File(file, left));
+                        }
+                        return Ok(Some((buf, queue)));
+                    }
+                }
+            }
+        });
+        Ok(Some((total, reqwest::Body::wrap_stream(stream))))
     }
 
     /// The `invoke` host function: record, check policy, run, record.
@@ -736,8 +1014,10 @@ impl Cell {
             calls.len() - 1
         };
         // Each call runs on its own task, so connector work from parallel
-        // calls runs on separate threads instead of the cell's.
-        let result = tokio::spawn(self.clone().call(tool.clone(), args, id))
+        // calls runs on separate threads instead of the cell's. AbortOnDrop
+        // cancels in-flight work (including hand HTTP calls) if the cell is
+        // cancelled or times out.
+        let result = AbortOnDrop(tokio::spawn(self.clone().call(tool.clone(), args, id)))
             .await
             .unwrap_or_else(|error| Err(ExecError::new(format!("{tool} failed: {error}"))));
         if let Some(call) = self.calls.lock().expect("calls lock").get_mut(id) {
@@ -747,7 +1027,8 @@ impl Cell {
         result
     }
 
-    /// Run one connector function in its own realm.
+    /// Run one connector function in its own realm, or forward a `tools.hand.*`
+    /// call directly to the cell's leased hand.
     async fn call(
         self: Arc<Self>,
         tool: String,
@@ -757,6 +1038,9 @@ impl Cell {
         let (name, function) = tool
             .split_once('.')
             .ok_or_else(|| ExecError::new(format!("unknown tool {tool:?}")))?;
+        if name == "hand" {
+            return self.call_hand(function, args, id).await;
+        }
         let connector = self
             .allowed
             .iter()
@@ -773,11 +1057,13 @@ impl Cell {
             .map_err(|_| ExecError::new("cell is shutting down"))?;
         let started = Instant::now();
         let deadline = Deadline::new(self.deadline.get().min(started + TOOL_TIMEOUT));
+        let sockets = Arc::new(Sockets::default());
         let realm = Realm {
             host: HostKind::Connector {
                 call: id,
                 label: &tool,
                 deadline: deadline.clone(),
+                sockets: sockets.clone(),
             },
             prelude: connector_prelude(),
             globals: vec![("__env", environment().to_owned())],
@@ -789,12 +1075,101 @@ impl Cell {
             deadline: deadline.clone(),
             libs: Some(self.catalog.libs.clone()),
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = run_realm(&self, realm) => result,
             () = deadline.passed() => Err(ExecError::new(format!(
                 "{tool} timed out after {}s",
                 started.elapsed().as_secs()
             ))),
+        };
+        // However the call ended, its sockets end with it.
+        sockets.close_all().await;
+        result
+    }
+
+    /// Forward `tools.hand.<name>(args)` to the cell's hand, directly: the
+    /// hand has its own credential sidecar, so this skips the egress proxy.
+    /// The answer is the hand's `{success, output}`.
+    async fn call_hand(
+        &self,
+        function: &str,
+        args: String,
+        id: usize,
+    ) -> Result<String, ExecError> {
+        let label = format!("hand.{function}");
+        let Some(hand) = &self.hand else {
+            return Err(ExecError::new(format!(
+                "unknown or unavailable tool {label:?}"
+            )));
+        };
+        let valid_name = !function.is_empty()
+            && function
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if !valid_name {
+            return Err(ExecError::new(format!("unknown hand tool {function:?}")));
+        }
+        let _permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ExecError::new("cell is shutting down"))?;
+        let started = Instant::now();
+        let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
+        let url = format!("{}/tools/{function}", hand.url.trim_end_matches('/'));
+        let call = async {
+            let mut response = self
+                .hand_http
+                .post(&url)
+                .bearer_auth(&hand.token)
+                .header("content-type", "application/json")
+                .body(args)
+                .send()
+                .await
+                .map_err(|error| {
+                    let message = transport(error);
+                    self.record_request(id, "POST", &url, started, Err(&message));
+                    ExecError::new(format!("{label}: {message}"))
+                })?;
+            let status = response.status();
+            self.record_request(id, "POST", &url, started, Ok(status.as_u16()));
+            let body = body_within(&mut response, MAX_RESULT_BYTES)
+                .await
+                .map_err(|error| ExecError::new(format!("{label}: {error}")))?
+                .ok_or_else(|| {
+                    ExecError::new(format!("{label} response exceeds {MAX_RESULT_BYTES} bytes"))
+                })?;
+            match status {
+                reqwest::StatusCode::NOT_FOUND => {
+                    return Err(ExecError::new(format!("unknown hand tool `{function}`")));
+                }
+                reqwest::StatusCode::UNAUTHORIZED => {
+                    return Err(ExecError::new("hand authentication failed"));
+                }
+                status if !status.is_success() => {
+                    let detail = serde_json::from_slice::<Json>(&body)
+                        .ok()
+                        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+                    let detail = truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES);
+                    return Err(ExecError::new(format!("{label}: HTTP {status}: {detail}")));
+                }
+                _ => {}
+            }
+            let text = String::from_utf8(body)
+                .ok()
+                .filter(|text| serde_json::from_str::<Json>(text).is_ok())
+                .ok_or_else(|| ExecError::new(format!("{label}: the hand's answer is not JSON")))?;
+            Ok(text)
+        };
+        tokio::select! {
+            result = call => result,
+            () = tokio::time::sleep_until(deadline.into()) => {
+                let message = format!("{label} timed out after {}s", started.elapsed().as_secs());
+                self.record_request(id, "POST", &url, started, Err(&message));
+                Err(ExecError::new(message))
+            }
         }
     }
 
@@ -871,6 +1246,7 @@ enum HostKind<'a> {
         call: usize,
         label: &'a str,
         deadline: Deadline,
+        sockets: Arc<Sockets>,
     },
 }
 
@@ -912,7 +1288,15 @@ async fn run_realm(cell: &Arc<Cell>, realm: Realm<'_>) -> Result<String, ExecErr
                     call,
                     label,
                     ref deadline,
-                } => connector_host(&ctx, cell.clone(), call, label, deadline.clone()),
+                    ref sockets,
+                } => connector_host(
+                    &ctx,
+                    cell.clone(),
+                    call,
+                    label,
+                    deadline.clone(),
+                    sockets.clone(),
+                ),
             };
             let setup = (|| -> rquickjs::Result<_> {
                 let globals = ctx.globals();
@@ -1233,8 +1617,10 @@ fn connector_host<'js>(
     call: usize,
     label: &str,
     deadline: Deadline,
+    sockets: Arc<Sockets>,
 ) -> rquickjs::Result<Object<'js>> {
     let host = common_host(ctx, cell.clone(), format!("[{label}] "))?;
+    websocket_host(ctx, &host, cell.clone(), call, deadline.clone(), sockets)?;
     let fetch_cell = cell.clone();
     let fetch_deadline = deadline.clone();
     host.set(
@@ -1409,6 +1795,95 @@ fn connector_host<'js>(
     Ok(host)
 }
 
+/// The websocket host functions of one connector call. Sockets are handles
+/// into this call's `Sockets`: an unknown or closed handle is an error, and
+/// the call closes whatever is left when it ends.
+fn websocket_host<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    cell: Arc<Cell>,
+    call: usize,
+    deadline: Deadline,
+    sockets: Arc<Sockets>,
+) -> rquickjs::Result<()> {
+    // Time left in the call, optionally shortened by a connector's timeout.
+    let remaining = |deadline: &Deadline, timeout_ms: f64| {
+        let left = deadline.get().saturating_duration_since(Instant::now());
+        if timeout_ms.is_finite() && timeout_ms > 0.0 {
+            left.min(Duration::from_millis(timeout_ms as u64))
+        } else {
+            left
+        }
+    };
+
+    let (connect_sockets, connect_deadline) = (sockets.clone(), deadline.clone());
+    host.set(
+        "wsConnect",
+        Function::new(
+            ctx.clone(),
+            Async(move |ctx: Ctx<'js>, url: String, timeout_ms: f64| {
+                let (cell, sockets) = (cell.clone(), connect_sockets.clone());
+                let timeout = remaining(&connect_deadline, timeout_ms);
+                async move {
+                    let throw = |message: String| Exception::throw_message(&ctx, &message);
+                    sockets.attempt().map_err(throw)?;
+                    let started = Instant::now();
+                    let result = websocket::connect(&cell.ws_http, &url, timeout).await;
+                    cell.record_request(call, "WS", &url, started, result.as_ref().map(|_| 101));
+                    Ok::<_, rquickjs::Error>(sockets.insert(result.map_err(throw)?))
+                }
+            }),
+        )?,
+    )?;
+
+    let send_sockets = sockets.clone();
+    host.set(
+        "wsSend",
+        Function::new(
+            ctx.clone(),
+            Async(move |ctx: Ctx<'js>, id: u32, text: String| {
+                let sockets = send_sockets.clone();
+                async move {
+                    sockets
+                        .send(id, text)
+                        .await
+                        .map_err(|message| Exception::throw_message(&ctx, &message))
+                }
+            }),
+        )?,
+    )?;
+
+    let recv_sockets = sockets.clone();
+    host.set(
+        "wsRecv",
+        Function::new(
+            ctx.clone(),
+            Async(move |ctx: Ctx<'js>, id: u32, timeout_ms: f64| {
+                let sockets = recv_sockets.clone();
+                let timeout = remaining(&deadline, timeout_ms);
+                async move {
+                    sockets
+                        .recv(id, timeout)
+                        .await
+                        .map_err(|message| Exception::throw_message(&ctx, &message))
+                }
+            }),
+        )?,
+    )?;
+
+    host.set(
+        "wsClose",
+        Function::new(
+            ctx.clone(),
+            Async(move |id: u32| {
+                let sockets = sockets.clone();
+                async move { sockets.close(id).await }
+            }),
+        )?,
+    )?;
+    Ok(())
+}
+
 fn file_info<'js>(ctx: &Ctx<'js>, info: &FileInfo) -> rquickjs::Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
     object.set("path", info.path.display().to_string())?;
@@ -1468,7 +1943,7 @@ async fn send(
     method: &str,
     headers: &str,
     timeout: Option<Duration>,
-    body: Option<Vec<u8>>,
+    body: Option<(u64, reqwest::Body)>,
 ) -> std::result::Result<reqwest::Response, String> {
     let parsed = reqwest::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -1478,11 +1953,17 @@ async fn send(
         .map_err(|_| format!("invalid HTTP method {method:?}"))?;
     let headers: BTreeMap<String, String> =
         serde_json::from_str(headers).map_err(|error| format!("invalid headers: {error}"))?;
+    let has_content_length = headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("content-length"));
     let mut request = http.request(method, parsed);
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    if let Some(body) = body {
+    if let Some((len, body)) = body {
+        if !has_content_length {
+            request = request.header(reqwest::header::CONTENT_LENGTH, len);
+        }
         request = request.body(body);
     }
     if let Some(timeout) = timeout {
@@ -1493,7 +1974,7 @@ async fn send(
 
 /// Transport errors without the URL: query-string keys would otherwise land
 /// in error text.
-fn transport(error: reqwest::Error) -> String {
+pub(crate) fn transport(error: reqwest::Error) -> String {
     let error = error.without_url();
     let mut message = format!("request failed: {error}");
     let mut source = std::error::Error::source(&error);
@@ -1518,18 +1999,29 @@ fn response_headers(response: &reqwest::Response) -> String {
     serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_owned())
 }
 
-async fn collect(mut response: reqwest::Response) -> std::result::Result<FetchOut, String> {
-    let status = response.status().as_u16();
-    let headers = response_headers(&response);
+/// The whole body, or `None` once it grows past `max` bytes.
+async fn body_within(
+    response: &mut reqwest::Response,
+    max: usize,
+) -> std::result::Result<Option<Vec<u8>>, String> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport)? {
-        if body.len() + chunk.len() > MAX_FETCH_BYTES {
-            return Err(format!(
-                "response body is over the {MAX_FETCH_BYTES}-byte limit; use ctx.files.download for large files"
-            ));
+        if body.len() + chunk.len() > max {
+            return Ok(None);
         }
         body.extend_from_slice(&chunk);
     }
+    Ok(Some(body))
+}
+
+async fn collect(mut response: reqwest::Response) -> std::result::Result<FetchOut, String> {
+    let status = response.status().as_u16();
+    let headers = response_headers(&response);
+    let body = body_within(&mut response, MAX_FETCH_BYTES).await?.ok_or_else(|| {
+        format!(
+            "response body is over the {MAX_FETCH_BYTES}-byte limit; use ctx.files.download for large files"
+        )
+    })?;
     Ok(FetchOut {
         status,
         headers,
@@ -1672,6 +2164,36 @@ export async function files(args: { base: string }, ctx: Ctx): Promise<unknown> 
   };
 }
 
+/** Talk to a websocket echo server. */
+export async function ws(args: { url: string; leave_open?: boolean }, ctx: Ctx): Promise<unknown> {
+  const socket = await ctx.websocket(args.url);
+  await socket.send("hello");
+  const text = await socket.recv(2000);
+  const idle = await socket.recv(100);
+  let closed = "";
+  if (!args.leave_open) {
+    await socket.send("close");
+    try { await socket.recv(2000); } catch (e) { closed = String(e); }
+  }
+  return { text, idle, closed };
+}
+
+/** Websocket misuse, each refused. */
+export async function ws_refusals(args: { url: string }, ctx: Ctx): Promise<unknown> {
+  const out: Record<string, string> = {};
+  const attempt = async (name: string, run: () => Promise<unknown>) => {
+    try { await run(); out[name] = "allowed"; } catch (e) { out[name] = String(e); }
+  };
+  await attempt("scheme", () => ctx.websocket(args.url.replace("ws://", "http://")));
+  await attempt("refused", () => ctx.websocket(args.url.replace("/ws", "/nope")));
+  const socket = await ctx.websocket(args.url);
+  await socket.close();
+  await attempt("after_close", () => socket.send("x"));
+  await ctx.websocket(args.url);
+  await attempt("too_many", () => ctx.websocket(args.url));
+  return out;
+}
+
 /** What the connector realm sees of globals a cell may have touched. */
 export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json: string }> {
   return { marker: typeof (globalThis as any).marker, json: JSON.stringify({ a: 1 }) };
@@ -1703,7 +2225,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             "export const loud = (text: string): string => text.toUpperCase() + \"!\";",
         )
         .unwrap();
-        let catalog = Catalog::load(&[dir.path().join("connectors")]).unwrap();
+        let catalog = Catalog::load(&[dir.path().join("connectors")], files).unwrap();
         let context_file = dir.path().join("sandbox.json");
         if write_context {
             std::fs::write(
@@ -1728,6 +2250,11 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 code: code.to_owned(),
                 tools,
                 policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
             })
             .await
     }
@@ -2014,6 +2541,207 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         format!("http://{address}")
     }
 
+    /// A websocket echo server at `/ws`: echoes text and binary, closes on
+    /// "close", and records how each connection ended.
+    #[allow(clippy::result_large_err)] // tungstenite's handshake callback type
+    async fn websocket_upstream() -> (String, Arc<Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            Message,
+            handshake::server::{ErrorResponse, Request, Response},
+            http::StatusCode,
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let log = events.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let callback = |request: &Request, response: Response| {
+                        if request.uri().path() != "/ws" {
+                            let mut refused = ErrorResponse::new(Some("no socket here".to_owned()));
+                            *refused.status_mut() = StatusCode::NOT_FOUND;
+                            return Err(refused);
+                        }
+                        Ok(response)
+                    };
+                    let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(tcp, callback).await
+                    else {
+                        return;
+                    };
+                    while let Some(message) = socket.next().await {
+                        match message {
+                            Ok(Message::Text(text)) if text.as_str() == "close" => {
+                                let _ = socket.close(None).await;
+                                log.lock().unwrap().push("server closed".to_owned());
+                                return;
+                            }
+                            Ok(message @ (Message::Text(_) | Message::Binary(_))) => {
+                                let _ = socket.send(message).await;
+                            }
+                            Ok(Message::Close(_)) => {
+                                log.lock().unwrap().push("client closed".to_owned());
+                                return;
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                log.lock().unwrap().push("broken".to_owned());
+                                return;
+                            }
+                        }
+                    }
+                    log.lock().unwrap().push("ended".to_owned());
+                });
+            }
+        });
+        (format!("ws://{address}/ws"), events)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_traced_cell_exports_cell_call_and_request_spans() {
+        use opentelemetry::trace::TracerProvider as _;
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let base = upstream().await;
+        let (_dir, engine) = engine();
+        let engine = engine.with_tracer(provider.tracer("test"));
+        let code = format!(
+            r#"await tools.demo.get({{ url: "{base}/hello?key=secret" }});
+            await tools.demo.boom({{}}).catch(() => null);
+            return 1;"#
+        );
+        let traceparent = "00-0123456789abcdef0123456789abcdef-1111111111111111-01";
+        let response = engine
+            .exec(ExecRequest {
+                code,
+                tools: None,
+                policy: None,
+                trace: TraceParent::parse(traceparent),
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
+            })
+            .await;
+        assert!(response.ok, "{:?}", response.error);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let names: Vec<&str> = spans.iter().map(|span| span.name.as_ref()).collect();
+        let find = |name: &str| {
+            spans
+                .iter()
+                .find(|span| span.name == name)
+                .unwrap_or_else(|| panic!("no span {name} in {names:?}"))
+        };
+        let cell = find("codemode.cell");
+        let get = find("codemode.tool.demo.get");
+        let boom = find("codemode.tool.demo.boom");
+        let request = find("GET 127.0.0.1");
+        assert_eq!(spans.len(), 4, "{names:?}");
+        assert_eq!(
+            cell.parent_span_id,
+            opentelemetry::trace::SpanId::from_hex("1111111111111111").unwrap()
+        );
+        assert_eq!(get.parent_span_id, cell.span_context.span_id());
+        assert_eq!(boom.parent_span_id, cell.span_context.span_id());
+        assert_eq!(request.parent_span_id, get.span_context.span_id());
+        assert!(matches!(
+            boom.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        let url = request
+            .attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == "url.full")
+            .map(|attribute| attribute.value.to_string())
+            .unwrap();
+        assert!(!url.contains("secret"), "{url}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_untraced_cell_exports_nothing() {
+        use opentelemetry::trace::TracerProvider as _;
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let (_dir, engine) = engine();
+        let engine = engine.with_tracer(provider.tracer("test"));
+        let response = exec(
+            &engine,
+            r#"return await tools.demo.shout({ text: "a" });"#,
+            None,
+        )
+        .await;
+        assert!(response.ok, "{:?}", response.error);
+        assert!(exporter.get_finished_spans().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connectors_talk_over_websockets_and_record_them() {
+        let (url, events) = websocket_upstream().await;
+        let (_dir, engine) = engine();
+        let code = format!(
+            "return await tools.demo.ws({{ url: {:?} }});",
+            format!("{url}?token=secret")
+        );
+        let response = exec(&engine, &code, None).await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(
+            response.result.unwrap(),
+            serde_json::json!({ "text": "hello", "idle": null, "closed": "Error: websocket 1 closed" })
+        );
+        let requests = &response.calls[0].requests;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "WS");
+        assert_eq!(requests[0].status, Some(101));
+        assert_eq!(requests[0].url, url, "query string is dropped");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*events.lock().unwrap(), vec!["server closed"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websockets_close_when_their_call_ends() {
+        let (url, events) = websocket_upstream().await;
+        let (_dir, engine) = engine();
+        let code = format!("return await tools.demo.ws({{ url: {url:?}, leave_open: true }});");
+        let response = exec(&engine, &code, None).await;
+        assert!(response.ok, "{response:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*events.lock().unwrap(), vec!["client closed"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_misuse_is_refused() {
+        let (url, _events) = websocket_upstream().await;
+        let (_dir, engine) = engine();
+        let code = format!("return await tools.demo.ws_refusals({{ url: {url:?} }});");
+        let response = exec(&engine, &code, None).await;
+        assert!(response.ok, "{response:?}");
+        let result = response.result.unwrap();
+        let expect = |name: &str, needle: &str| {
+            let got = result[name].as_str().unwrap();
+            assert!(got.contains(needle), "{name}: {got}");
+        };
+        expect("scheme", "unsupported websocket URL scheme");
+        expect("refused", "HTTP 404");
+        expect("after_close", "is not open");
+        expect("too_many", "at most 4 websockets");
+        // Every attempt is recorded and counts against the limit; the fifth
+        // was refused before any I/O.
+        let statuses: Vec<Option<u16>> = response.calls[0]
+            .requests
+            .iter()
+            .map(|request| request.status)
+            .collect();
+        assert_eq!(statuses, vec![None, None, Some(101), Some(101)]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn connectors_get_base64_and_gzip() {
         let (_dir, engine) = engine();
@@ -2125,6 +2853,9 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             allowed: Vec::new(),
             context: "null".to_owned(),
             http: engine.http.clone(),
+            ws_http: engine.ws_http.clone(),
+            hand_http: engine.hand_http.clone(),
+            hand: None,
             files: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -2265,6 +2996,9 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             allowed: vec!["other".to_owned()],
             context: "null".to_owned(),
             http: engine.http.clone(),
+            ws_http: engine.ws_http.clone(),
+            hand_http: engine.hand_http.clone(),
+            hand: None,
             files: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -2353,6 +3087,11 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             code: "return Object.keys(tools);".to_owned(),
             tools,
             policy,
+            trace: None,
+            egress: None,
+            context: None,
+            hand: None,
+            files: None,
         };
         let response = engine
             .exec(request(
@@ -2372,5 +3111,197 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             ))
             .await;
         assert_eq!(response.result.unwrap(), serde_json::json!([]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hand_tools_work_with_target_and_are_absent_without_one() {
+        use axum::{
+            Json as AxumJson, Router,
+            extract::Path as AxumPath,
+            http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+            routing::post,
+        };
+
+        let (_dir, engine) = engine();
+
+        // Without a hand, `tools.hand` is absent and calling it fails.
+        let absent = exec(&engine, "return typeof tools.hand;", None).await;
+        assert!(absent.ok, "{absent:?}");
+        assert_eq!(absent.result.unwrap(), serde_json::json!("undefined"));
+
+        let missing_call = exec(
+            &engine,
+            "return await tools.hand.exec_command({ cmd: 'pwd' });",
+            None,
+        )
+        .await;
+        assert!(!missing_call.ok);
+
+        // Fake hand HTTP server checking bearer auth and echoing input.
+        let expected_token = "hand-secret-bearer";
+        let app = Router::new().route(
+            "/tools/{name}",
+            post(
+                move |AxumPath(name): AxumPath<String>,
+                      headers: HeaderMap,
+                      AxumJson(body): AxumJson<Json>| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != format!("Bearer {expected_token}") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            AxumJson(serde_json::json!({"error": "unauthorized"})),
+                        );
+                    }
+                    if name == "exec_command" {
+                        (
+                            StatusCode::OK,
+                            AxumJson(serde_json::json!({
+                                "success": true,
+                                "output": format!("ran: {}", body["cmd"].as_str().unwrap_or("")),
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            AxumJson(serde_json::json!({"error": format!("unknown tool {name}")})),
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hand = HandTarget {
+            url: format!("http://{addr}"),
+            token: expected_token.to_owned(),
+        };
+        // Even with a broken egress proxy configured on the cell, hand calls
+        // go directly to the hand pod.
+        let broken_proxy = engine
+            .egress_via(
+                "http://127.0.0.1:1",
+                reqwest::header::HeaderValue::from_static("Bearer nope"),
+            )
+            .unwrap();
+        let response = engine
+            .exec(ExecRequest {
+                code: r#"
+                    const res = await tools.hand.exec_command({ cmd: "echo hi" });
+                    let unknownErr = null;
+                    try { await tools.hand.no_such_tool({}); } catch (e) { unknownErr = e.message; }
+                    let badNameErr = null;
+                    try { await tools.hand["../evil"]({}); } catch (e) { badNameErr = e.message; }
+                    return { res, unknownErr, badNameErr, hasTokenInGlobal: JSON.stringify(globalThis).includes("hand-secret-bearer") };
+                "#
+                .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: Some(broken_proxy),
+                context: None,
+                hand: Some(hand),
+                files: None,
+            })
+            .await;
+        assert!(response.ok, "{response:?}");
+        let result = response.result.unwrap();
+        assert_eq!(
+            result["res"],
+            serde_json::json!({"success": true, "output": "ran: echo hi"})
+        );
+        assert!(
+            result["unknownErr"]
+                .as_str()
+                .unwrap()
+                .contains("unknown hand tool"),
+            "{result}"
+        );
+        assert!(
+            result["badNameErr"]
+                .as_str()
+                .unwrap()
+                .contains("unknown hand tool"),
+            "{result}"
+        );
+        assert_eq!(result["hasTokenInGlobal"], false);
+        assert_eq!(response.calls.len(), 3);
+        assert!(response.calls[0].ok && response.calls[0].tool == "hand.exec_command");
+        assert!(!response.calls[1].ok && response.calls[1].tool == "hand.no_such_tool");
+        assert!(!response.calls[2].ok);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_cell_drops_inflight_hand_call() {
+        use axum::{Router, routing::post};
+
+        let (_dir, engine) = engine();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+
+        struct DropNotify(Arc<tokio::sync::Notify>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let started_srv = Arc::clone(&started);
+        let dropped_srv = Arc::clone(&dropped);
+        let app = Router::new().route(
+            "/tools/{name}",
+            post(move || {
+                let started = Arc::clone(&started_srv);
+                let dropped = Arc::clone(&dropped_srv);
+                async move {
+                    let _guard = DropNotify(dropped);
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                    ""
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hand = HandTarget {
+            url: format!("http://{addr}"),
+            token: "tok".to_owned(),
+        };
+        let exec_task = tokio::spawn(async move {
+            engine
+                .exec(ExecRequest {
+                    code: "return await tools.hand.exec_command({ cmd: 'sleep 30' });".to_owned(),
+                    tools: None,
+                    policy: None,
+                    trace: None,
+                    egress: None,
+                    context: None,
+                    hand: Some(hand),
+                    files: None,
+                })
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("hand call started");
+        exec_task.abort();
+        let _ = exec_task.await;
+
+        tokio::time::timeout(Duration::from_secs(5), dropped.notified())
+            .await
+            .expect("hand server handler dropped on cell cancellation");
+        server.abort();
     }
 }

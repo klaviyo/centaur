@@ -34,6 +34,9 @@ export interface Principal {
   sandbox_sessions_read_enabled: boolean;
   sandbox_workflows_read_enabled: boolean;
   sandbox_workflows_write_enabled: boolean;
+  sandbox_peer_spawns_enabled: boolean;
+  sandbox_peer_spawns_max_active: number;
+  sandbox_peer_spawns_max_per_parent: number;
   created_at: string;
   updated_at: string;
 }
@@ -61,6 +64,9 @@ export type SandboxAccess = Pick<
   | "sandbox_sessions_read_enabled"
   | "sandbox_workflows_read_enabled"
   | "sandbox_workflows_write_enabled"
+  | "sandbox_peer_spawns_enabled"
+  | "sandbox_peer_spawns_max_active"
+  | "sandbox_peer_spawns_max_per_parent"
 >;
 
 const base = "/api/v1/console/principals";
@@ -184,7 +190,14 @@ export async function createPrincipal(queryClient: QueryClient, data: NewPrincip
   return body;
 }
 
-export async function updateSandboxAccess(queryClient: QueryClient, id: string, access: SandboxAccess) {
+/** A Sandbox Access save. Limits left out keep their stored values. */
+export type SandboxAccessUpdate = Omit<
+  SandboxAccess,
+  "sandbox_peer_spawns_max_active" | "sandbox_peer_spawns_max_per_parent"
+> &
+  Partial<Pick<SandboxAccess, "sandbox_peer_spawns_max_active" | "sandbox_peer_spawns_max_per_parent">>;
+
+export async function updateSandboxAccess(queryClient: QueryClient, id: string, access: SandboxAccessUpdate) {
   await api.patch(`${base}/${id}`, { data: access });
   await refreshPrincipal(queryClient, id);
 }

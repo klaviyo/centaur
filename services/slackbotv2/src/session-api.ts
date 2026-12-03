@@ -13,6 +13,7 @@ import type {
   SlackbotV2ApiMessageLink,
   SlackbotV2ApiMessage,
   SlackbotV2AppendMessagesRequest,
+  SlackbotV2AppendSteering,
   SlackbotV2CreateSessionRequest,
   SlackbotV2ExecuteSessionRequest,
   SlackbotV2ExecuteSessionResponse,
@@ -71,7 +72,10 @@ export function isSessionPrincipalAdmissionDenied(error: unknown): boolean {
   if (!(error instanceof SessionApiError) || error.status !== 403) return false
   try {
     const body: unknown = JSON.parse(error.body)
-    return isJsonObject(body) && body.code === 'session_principal_not_preapproved'
+    return (
+      isJsonObject(body) &&
+      (body.code === 'session_principal_not_preapproved' || body.code === 'bot_access_denied')
+    )
   } catch {
     return false
   }
@@ -181,11 +185,11 @@ type ForwardSessionApiCallbacks = {
   /** Runs after append; returning false skips execute. */
   shouldExecute?(): Promise<boolean>
   onExecutionStarted?(execution: SlackbotV2ExecuteSessionResponse): Promise<void>
-  onMessagesAppended?(): Promise<void>
+  onMessagesAppended?(result: { steering?: SlackbotV2AppendSteering }): Promise<void>
   onSessionCreated?(outcome: CreateSessionOutcome): Promise<void>
   /**
    * Fires when session creation restarted the thread onto a new harness
-   * (sticky --claude/--amp/--codex/--nanocodex state on a thread pinned to
+   * (sticky --claude/--amp/--codex state on a thread pinned to
    * another harness).
    * Runs before append/execute, so the callback may set
    * `input.contextPreamble` to re-feed thread history to the fresh harness.
@@ -537,7 +541,7 @@ export async function forwardToSessionApi(
   }
   if (input.messages.length > 0) {
     const appendStartedAtMs = nowMs()
-    await recordSessionApiOperation(
+    const steering = await recordSessionApiOperation(
       'append_messages',
       () => appendSessionMessages(options, input.threadId, input.messages, !input.executeMessage),
       sessionApiTimeoutMs(options),
@@ -545,9 +549,11 @@ export async function forwardToSessionApi(
     )
     traceLog(options, 'slackbotv2_session_append_complete', input.trace, {
       message_count: input.messages.length,
-      phase_ms: elapsedMs(appendStartedAtMs)
+      phase_ms: elapsedMs(appendStartedAtMs),
+      steering_execution_id: steering?.execution_id,
+      steering_status: steering?.status
     })
-    await callbacks.onMessagesAppended?.()
+    await callbacks.onMessagesAppended?.({ steering })
   } else {
     traceLog(options, 'slackbotv2_session_append_skipped', input.trace, {
       message_count: 0
@@ -864,7 +870,7 @@ async function createSession(
   if (!isHarnessEnabled(requested, options.enabledHarnesses)) {
     throw new Error(`Harness ${requested} is not enabled for this deployment`)
   }
-  // A sticky --claude/--amp/--codex/--nanocodex selection restarts a thread
+  // A sticky --claude/--amp/--codex selection restarts a thread
   // pinned to another harness; the implicit default never forces a switch.
   const response = await postCreateSession(
     options,
@@ -943,7 +949,7 @@ async function postCreateSession(
   }
   return fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId),
+    apiSessionUrl(options, threadId),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1385,7 +1391,7 @@ async function appendSessionMessages(
   threadId: string,
   messages: SlackbotV2ApiMessage[],
   includeRequesterContext = false
-): Promise<void> {
+): Promise<SlackbotV2AppendSteering | undefined> {
   const fetchFn = options.fetch ?? fetch
   const body: SlackbotV2AppendMessagesRequest = {
     messages: await Promise.all(
@@ -1394,7 +1400,7 @@ async function appendSessionMessages(
   }
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'messages'),
+    apiSessionUrl(options, threadId, 'messages'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1404,6 +1410,25 @@ async function appendSessionMessages(
     'append session messages'
   )
   await ensureApiOk(response, 'append session messages')
+  return appendSteering(await response.json().catch(() => undefined))
+}
+
+const APPEND_STEERING_STATUSES = new Set([
+  'delivered',
+  'delivery_unknown',
+  'no_active_execution',
+  'not_delivered'
+])
+
+function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
+  if (!isJsonObject(body) || !isJsonObject(body.steering)) return undefined
+  const status = stringValue(body.steering.status)
+  if (!status || !APPEND_STEERING_STATUSES.has(status)) return undefined
+  const executionId = stringValue(body.steering.execution_id)
+  return {
+    status: status as SlackbotV2AppendSteering['status'],
+    ...(executionId ? { execution_id: executionId } : {})
+  }
 }
 
 async function executeSession(
@@ -1444,7 +1469,7 @@ async function executeSession(
     input_lines: toCodexInputLines(
       options,
       message,
-      threadId,
+      sessionThreadKey(options, threadId),
       model,
       requesterIdentity,
       contextMessages,
@@ -1459,7 +1484,7 @@ async function executeSession(
   }
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'execute'),
+    apiSessionUrl(options, threadId, 'execute'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1480,7 +1505,7 @@ async function postInterruptSessionExecution(
   const fetchFn = options.fetch ?? fetch
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'interrupt'),
+    apiSessionUrl(options, threadId, 'interrupt'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1544,7 +1569,7 @@ async function streamSessionNotifications(
   onEventId: (eventId: number) => void
 ): Promise<AsyncIterable<SlackbotV2RendererSource>> {
   const fetchFn = options.fetch ?? fetch
-  const url = new URL(apiSessionUrl(options.apiUrl, threadId, 'events'))
+  const url = new URL(apiSessionUrl(options, threadId, 'events'))
   url.searchParams.set('after_event_id', String(afterEventId))
   if (executionId) url.searchParams.set('execution_id', executionId)
   const response = await fetchWithTimeout(
@@ -1562,13 +1587,23 @@ async function streamSessionNotifications(
   return parseSessionEventStream(response.body, onEventId)
 }
 
+export function sessionThreadKey(options: Pick<SlackbotV2Options, 'botSlug'>, threadId: string): string {
+  const slug = options.botSlug?.trim()
+  if (!slug) return threadId
+  if (threadId.startsWith('slack:')) {
+    return `slack:bot:${slug}:${threadId.slice('slack:'.length)}`
+  }
+  return `slack:bot:${slug}:${threadId}`
+}
+
 function apiSessionUrl(
-  apiUrl: string,
+  options: Pick<SlackbotV2Options, 'apiUrl' | 'botSlug'>,
   threadId: string,
   suffix?: 'messages' | 'execute' | 'events' | 'interrupt'
 ): string {
-  const path = `/api/session/${encodeURIComponent(threadId)}${suffix ? `/${suffix}` : ''}`
-  return new URL(path, ensureTrailingSlash(apiUrl)).toString()
+  const threadKey = sessionThreadKey(options, threadId)
+  const path = `/api/session/${encodeURIComponent(threadKey)}${suffix ? `/${suffix}` : ''}`
+  return new URL(path, ensureTrailingSlash(options.apiUrl)).toString()
 }
 
 function ensureTrailingSlash(value: string): string {
@@ -1945,7 +1980,7 @@ function slackUploadSessionContext(threadId: string): string | undefined {
     `- thread_key: ${threadId}`,
     '',
     'Use these exact IDs for Slack file uploads in this thread.',
-    `Example: slack upload ${destination.channelId} /path/to/file --thread ${destination.threadTs}`,
+    `Example (Code Mode): tools.slack.upload_file({ channel: "${destination.channelId}", thread_ts: "${destination.threadTs}", path: "<file under the home directory>" })`,
     'Do not recover this destination with Slack search.',
     '---'
   ]

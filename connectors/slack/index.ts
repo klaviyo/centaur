@@ -385,6 +385,23 @@ export async function thread_replies(
   return { messages: body.messages ?? [], has_more: Boolean(body.has_more), next_cursor: nextCursor(body) };
 }
 
+/**
+ * Member user IDs of a conversation (C…, G… or D…), as Slack's `conversations.members` returns
+ * them; resolve each with `user_details` or match against `users`. Through Centaur this needs
+ * the caller's history grant on the channel. Follow `next_cursor` as `cursor`; `limit` at most
+ * 1000.
+ */
+export async function channel_members(
+  args: { channel: string; limit?: number; cursor?: string },
+  ctx: Ctx,
+): Promise<{ members: string[]; next_cursor: string | null }> {
+  const params: Params = { limit: args.limit === undefined ? undefined : Math.min(args.limit, 1000), cursor: args.cursor };
+  const body = access(ctx) === "centaur"
+    ? await centaur(ctx, `/api/slack/channels/${seg(args.channel)}/members`, params)
+    : await slackGet(ctx, "conversations.members", { ...params, channel: args.channel.trim() });
+  return { members: body.members ?? [], next_cursor: nextCursor(body) };
+}
+
 /** A message's permalink by conversation ID and ts. */
 export async function permalink(args: { channel: string; ts: string }, ctx: Ctx): Promise<{ permalink: string }> {
   const body = access(ctx) === "centaur"
@@ -432,6 +449,8 @@ export async function user_details(args: { user: string }, ctx: Ctx): Promise<{ 
  * `channel` is the conversation the file is shared in, required through the Centaur API. `path`
  * defaults to `downloads/slack/<file name>`. Read it back with `files.read` or hand it to another
  * tool.
+ *
+ * @requires files
  */
 export async function download_file(
   args: { file: string; channel?: string; path?: string },
@@ -499,7 +518,11 @@ export async function add_reaction(
 /**
  * Write: upload a file from the sandbox (`path`, for example one saved by `download_file` or
  * `files.write`) and share it into `channel`, optionally in a thread. `filename` defaults to the
- * path's last segment; the file is streamed from disk, not read into the cell.
+ * path's last segment; the file is streamed from disk, not read into the cell. Always goes
+ * through Centaur's API (posted by the Centaur bot, scoped to the caller's upload grants), never
+ * with a linked Slack user token.
+ *
+ * @requires files
  */
 export async function upload_file(
   args: { channel: string; path: string; filename?: string; title?: string; initial_comment?: string; thread_ts?: string },
@@ -511,42 +534,18 @@ export async function upload_file(
   const filename = args.filename ?? args.path.split(/[\\/]/).pop() ?? "file";
   const title = args.title ?? filename;
   const content_type = mimeFor(filename);
-  const channel = args.channel.trim();
-  if (access(ctx) === "centaur") {
-    const params: Params = {
-      channel_id: channel, filename, title, content_type,
-      initial_comment: args.initial_comment, thread_ts: args.thread_ts,
-    };
-    const res = await ctx.fetch(`${centaurBase(ctx)}/api/slack/files/upload${query(params)}`, {
-      method: "POST",
-      headers: { ...centaurHeaders(ctx), "content-type": content_type },
-      body: { file: args.path },
-    });
-    const body = await readJson(res, "Centaur API /api/slack/files/upload");
-    const file = fileInfo(body.file ?? {});
-    return { file_ids: [typeof body.file_id === "string" ? body.file_id : file.id], files: [file] };
-  }
-  const ticket = await slackPost(ctx, "files.getUploadURLExternal", { filename, length: stat.bytes });
-  const uploadUrl = typeof ticket.upload_url === "string" ? ticket.upload_url : "";
-  const fileId = typeof ticket.file_id === "string" ? ticket.file_id : "";
-  if (!uploadUrl || !fileId) throw new Error("Slack files.getUploadURLExternal returned no upload_url");
-  if (!uploadUrl.startsWith(`https://${FILES_HOST}/`)) {
-    throw new Error(`Slack gave an upload URL at ${uploadUrl}, not https://${FILES_HOST}; refusing to upload there`);
-  }
-  // The upload URL is presigned: no bearer token goes to the file host.
-  const upload = await ctx.fetch(uploadUrl, {
+  // Always through Centaur's API, even with a linked Slack user token: the file is then posted
+  // by the Centaur bot rather than as the user, so Centaur recognises it as its own output.
+  const params: Params = {
+    channel_id: args.channel.trim(), filename, title, content_type,
+    initial_comment: args.initial_comment, thread_ts: args.thread_ts,
+  };
+  const res = await ctx.fetch(`${centaurBase(ctx)}/api/slack/files/upload${query(params)}`, {
     method: "POST",
-    headers: { "content-type": content_type },
+    headers: { ...centaurHeaders(ctx), "content-type": content_type },
     body: { file: args.path },
   });
-  if (!upload.ok) {
-    throw new Error(`uploading ${filename} returned HTTP ${upload.status}: ${(await upload.text()).slice(0, 500)}`);
-  }
-  const completed = await slackPost(ctx, "files.completeUploadExternal", {
-    files: JSON.stringify([{ id: fileId, title }]),
-    channel_id: channel, thread_ts: args.thread_ts, initial_comment: args.initial_comment,
-  });
-  const uploaded = ((completed.files ?? []) as Body[]).map(fileInfo);
-  const ids = uploaded.map((file) => file.id).filter((id) => id);
-  return { file_ids: ids.length > 0 ? ids : [fileId], files: uploaded };
+  const body = await readJson(res, "Centaur API /api/slack/files/upload");
+  const file = fileInfo(body.file ?? {});
+  return { file_ids: [typeof body.file_id === "string" ? body.file_id : file.id], files: [file] };
 }

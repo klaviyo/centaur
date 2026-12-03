@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     str::FromStr,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -20,14 +21,25 @@ use sqlx::{
 };
 use thiserror::Error;
 use time::{Duration as TimeDuration, OffsetDateTime};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 mod migrations;
+mod peers;
 
 pub use migrations::{TextSearchBackend, migrate, migration_list};
+pub use peers::{
+    PEER_DIGEST_PREFIX, PEER_EXECUTION_IDEMPOTENCY_KEY, PeerExecutionSeed, PeerSpawn,
+    PeerSpawnAdmission, PeerSpawnLimit, PeerSpawnLimits, PeerSpawnRecord, PeerSpawnRequest,
+    PeerStopResult,
+};
 
 pub const SESSION_EVENTS_CHANNEL: &str = "centaur_session_events";
 const DEFAULT_MAX_CONNECTIONS: u32 = 500;
+/// Proxy-binding locks one replica may hold or wait for at once. Each takes a
+/// pool connection for as long as it is held or awaited, so the cap keeps a
+/// burst of slow bindings from crowding ordinary queries out of the pool.
+const PROXY_BINDING_LOCK_CONCURRENCY: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct CreateExecutionResult {
@@ -91,14 +103,25 @@ pub struct WorkflowOwnedSandbox {
     pub sandbox_id: String,
 }
 
+/// A thread's proxy-binding lock, returned by
+/// [`PgSessionStore::lock_proxy_binding`]. Dropping it releases the lock.
+pub struct ProxyBindingLock {
+    _tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    _permit: OwnedSemaphorePermit,
+}
+
 #[derive(Clone)]
 pub struct PgSessionStore {
     pool: PgPool,
+    proxy_binding_permits: Arc<Semaphore>,
 }
 
 impl PgSessionStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            proxy_binding_permits: Arc::new(Semaphore::new(PROXY_BINDING_LOCK_CONCURRENCY)),
+        }
     }
 
     pub async fn connect(database_url: &str) -> Result<Self, SessionStoreError> {
@@ -597,6 +620,56 @@ impl PgSessionStore {
                 })
             })
             .collect()
+    }
+
+    /// The execution an idempotency key already created on a thread, if any.
+    pub async fn execution_for_idempotency_key(
+        &self,
+        thread_key: &ThreadKey,
+        idempotency_key: &str,
+    ) -> Result<Option<SessionExecution>, SessionStoreError> {
+        let row = sqlx::query_as::<_, SessionExecutionRow>(
+            r#"
+            select execution_id, idempotency_key, thread_key, status, metadata, error, created_at, updated_at, started_at, completed_at
+            from session_executions
+            where thread_key = $1 and idempotency_key = $2
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(TryInto::try_into).transpose()
+    }
+
+    /// Waits for, then holds, the thread's proxy-binding lock until the
+    /// returned guard is dropped. Every api-rs replica shares the lock, so a
+    /// binding decision and the proxy writes that carry it out never
+    /// interleave with another replica's binding for the same thread. A
+    /// replica-wide permit is taken before any pool connection, so at most
+    /// [`PROXY_BINDING_LOCK_CONCURRENCY`] locks are held or awaited at once.
+    pub async fn lock_proxy_binding(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<ProxyBindingLock, SessionStoreError> {
+        let permit = self
+            .proxy_binding_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the proxy-binding semaphore is never closed");
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "select pg_advisory_xact_lock(hashtextextended('centaur:proxy-binding:' || $1::text, 0))",
+        )
+        .bind(thread_key.as_str())
+        .execute(&mut *tx)
+        .await?;
+        Ok(ProxyBindingLock {
+            _tx: tx,
+            _permit: permit,
+        })
     }
 
     pub async fn latest_execution_for_thread(
@@ -1373,27 +1446,27 @@ impl PgSessionStore {
     ) -> Result<Vec<IdleSandboxCandidate>, SessionStoreError> {
         let rows = sqlx::query_as::<_, IdleSandboxCandidateRow>(
             r#"
-            with latest as (
-                select distinct on (thread_key)
-                    execution_id,
-                    thread_key,
-                    status,
-                    completed_at,
-                    metadata
-                from session_executions
-                order by thread_key, created_at desc, execution_id desc
-            )
             select
                 s.thread_key,
                 s.sandbox_id as sandbox_id,
                 latest.execution_id,
-                latest.metadata,
+                latest.idle_timeout_ms,
                 greatest(
                     coalesce(s.sandbox_last_active_at, latest.completed_at),
                     latest.completed_at
                 ) as last_active_at
             from sessions s
-            join latest on latest.thread_key = s.thread_key
+            cross join lateral (
+                select
+                    execution_id,
+                    status,
+                    completed_at,
+                    metadata -> 'idle_timeout_ms' as idle_timeout_ms
+                from session_executions
+                where thread_key = s.thread_key
+                order by created_at desc, execution_id desc
+                limit 1
+            ) latest
             where s.sandbox_id is not null
               and latest.status in ('completed', 'failed', 'cancelled')
               and latest.completed_at is not null
@@ -1544,10 +1617,17 @@ impl PgSessionStore {
                 sandbox_repo_cache_enabled = $3,
                 sandbox_repo_cache_access = $4,
                 sandbox_observability_enabled = $5,
-                -- Keep the deprecated column populated during rolling upgrades
-                -- so older api-rs pods can read assignments made by this version.
-                sandbox_api_server_enabled = true,
                 sandbox_last_active_at = now(),
+                -- A legacy nanocodex session becomes Codex with its new sandbox
+                -- (see LEGACY_NANOCODEX_HARNESS). Both cases read the old row.
+                harness_type = case
+                    when harness_type = 'nanocodex' then 'codex'
+                    else harness_type
+                end,
+                harness_thread_id = case
+                    when harness_type = 'nanocodex' then null
+                    else harness_thread_id
+                end,
                 updated_at = now()
             where thread_key = $1
             returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
@@ -2081,6 +2161,13 @@ pub enum SessionStoreError {
     Bm25IndexesPresent { indexes: Vec<String> },
 }
 
+/// Harness type of sessions created before the nanocodex harness was removed.
+/// Such rows are left in place: they load as Codex sessions with no harness
+/// thread or sandbox (Codex cannot resume a Nanocodex run, and the old sandbox
+/// runs the removed harness), and `update_sandbox_assignment` rewrites them to
+/// Codex once a new sandbox is assigned.
+const LEGACY_NANOCODEX_HARNESS: &str = "nanocodex";
+
 #[derive(Debug, FromRow)]
 struct SessionRow {
     thread_key: String,
@@ -2103,7 +2190,16 @@ struct SessionRow {
 impl TryFrom<SessionRow> for Session {
     type Error = SessionStoreError;
 
-    fn try_from(row: SessionRow) -> Result<Self, Self::Error> {
+    fn try_from(mut row: SessionRow) -> Result<Self, Self::Error> {
+        if row.harness_type == LEGACY_NANOCODEX_HARNESS {
+            row.harness_type = HarnessType::Codex.to_string();
+            row.harness_thread_id = None;
+            row.sandbox_id = None;
+            row.sandbox_repo_cache_enabled = None;
+            row.sandbox_repo_cache_access = None;
+            row.sandbox_observability_enabled = None;
+            row.sandbox_last_active_at = None;
+        }
         Ok(Self {
             thread_key: parse_persisted(row.thread_key)?,
             title: row.title,
@@ -2197,7 +2293,7 @@ struct IdleSandboxCandidateRow {
     thread_key: String,
     sandbox_id: String,
     execution_id: String,
-    metadata: Value,
+    idle_timeout_ms: Option<Value>,
     last_active_at: OffsetDateTime,
 }
 
@@ -2206,7 +2302,7 @@ fn idle_candidate_from_row(
     idle_backstop: Duration,
     now: OffsetDateTime,
 ) -> Result<Option<IdleSandboxCandidate>, SessionStoreError> {
-    let idle_timeout = effective_idle_timeout(&row.metadata, idle_backstop);
+    let idle_timeout = effective_idle_timeout(row.idle_timeout_ms.as_ref(), idle_backstop);
     if !idle_deadline_elapsed(row.last_active_at, idle_timeout, now) {
         return Ok(None);
     }
@@ -2218,9 +2314,8 @@ fn idle_candidate_from_row(
     }))
 }
 
-fn effective_idle_timeout(metadata: &Value, idle_backstop: Duration) -> Duration {
-    metadata
-        .get("idle_timeout_ms")
+fn effective_idle_timeout(idle_timeout_ms: Option<&Value>, idle_backstop: Duration) -> Duration {
+    idle_timeout_ms
         .and_then(Value::as_u64)
         .filter(|value| *value > 0)
         .map(Duration::from_millis)
@@ -2405,7 +2500,9 @@ mod tests {
     use time::{Duration as TimeDuration, OffsetDateTime};
     use uuid::Uuid;
 
-    use super::{IdleSandboxCandidateRow, PgSessionStore, SessionEventNotification};
+    use super::{
+        IdleSandboxCandidate, IdleSandboxCandidateRow, PgSessionStore, SessionEventNotification,
+    };
 
     async fn test_store() -> Option<PgSessionStore> {
         let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
@@ -2483,14 +2580,14 @@ mod tests {
     }
 
     fn idle_row(
-        metadata: serde_json::Value,
+        idle_timeout_ms: serde_json::Value,
         last_active_at: OffsetDateTime,
     ) -> IdleSandboxCandidateRow {
         IdleSandboxCandidateRow {
             thread_key: "test:idle-row".to_owned(),
             sandbox_id: "sbx-idle-row".to_owned(),
             execution_id: "exe-idle-row".to_owned(),
-            metadata,
+            idle_timeout_ms: Some(idle_timeout_ms),
             last_active_at,
         }
     }
@@ -2499,10 +2596,7 @@ mod tests {
     fn idle_candidate_uses_persisted_timeout_deadline() {
         let now = OffsetDateTime::now_utc();
         let candidate = super::idle_candidate_from_row(
-            idle_row(
-                json!({"idle_timeout_ms": 1000}),
-                now - TimeDuration::seconds(2),
-            ),
+            idle_row(json!(1000), now - TimeDuration::seconds(2)),
             Duration::from_secs(3600),
             now,
         )
@@ -2516,10 +2610,7 @@ mod tests {
     fn idle_candidate_waits_for_persisted_timeout_even_when_backstop_elapsed() {
         let now = OffsetDateTime::now_utc();
         let candidate = super::idle_candidate_from_row(
-            idle_row(
-                json!({"idle_timeout_ms": 10_000}),
-                now - TimeDuration::seconds(2),
-            ),
+            idle_row(json!(10_000), now - TimeDuration::seconds(2)),
             Duration::from_secs(1),
             now,
         )
@@ -2532,10 +2623,7 @@ mod tests {
     fn idle_candidate_falls_back_to_backstop_for_missing_or_invalid_timeout() {
         let now = OffsetDateTime::now_utc();
         let candidate = super::idle_candidate_from_row(
-            idle_row(
-                json!({"idle_timeout_ms": "not-a-number"}),
-                now - TimeDuration::seconds(2),
-            ),
+            idle_row(json!("not-a-number"), now - TimeDuration::seconds(2)),
             Duration::from_secs(1),
             now,
         )
@@ -2543,6 +2631,70 @@ mod tests {
         .expect("candidate should use backstop");
 
         assert_eq!(candidate.idle_timeout, Duration::from_secs(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_nanocodex_sessions_load_as_codex_until_reassigned() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let thread_key = ThreadKey::parse(format!("test:nanocodex-{}", Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        sqlx::query(
+            "update sessions set harness_type = 'nanocodex', harness_thread_id = 'nano-run', \
+             sandbox_id = 'sbx-nano', sandbox_repo_cache_enabled = true, \
+             sandbox_observability_enabled = false, sandbox_last_active_at = now() \
+             where thread_key = $1",
+        )
+        .bind(thread_key.as_str())
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Reads hide the Nanocodex thread and sandbox without rewriting the row.
+        let legacy = store.get_session(&thread_key).await.unwrap();
+        assert_eq!(legacy.harness_type, HarnessType::Codex);
+        assert_eq!(legacy.harness_thread_id, None);
+        assert_eq!(legacy.sandbox_id, None);
+        assert_eq!(legacy.sandbox_capabilities, None);
+        let stored: (String, Option<String>) = sqlx::query_as(
+            "select harness_type, harness_thread_id from sessions where thread_key = $1",
+        )
+        .bind(thread_key.as_str())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            stored,
+            ("nanocodex".to_owned(), Some("nano-run".to_owned()))
+        );
+
+        // A new sandbox makes it a Codex session whose new thread id sticks.
+        let capabilities = centaur_session_core::SandboxCapabilities {
+            repo_cache: Default::default(),
+            observability_enabled: false,
+        };
+        let assigned = store
+            .update_sandbox_assignment(&thread_key, "sbx-codex", &capabilities)
+            .await
+            .unwrap();
+        assert_eq!(assigned.sandbox_id.as_deref(), Some("sbx-codex"));
+        assert_eq!(assigned.harness_thread_id, None);
+        let resumed = store
+            .update_harness_thread_id(&thread_key, Some("codex-thread"))
+            .await
+            .unwrap();
+        assert_eq!(resumed.harness_type, HarnessType::Codex);
+        assert_eq!(resumed.harness_thread_id.as_deref(), Some("codex-thread"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2577,6 +2729,85 @@ mod tests {
                 .proxy_labels,
             labels
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_binding_lock_excludes_other_holders_of_the_thread() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let thread_key =
+            ThreadKey::parse(format!("test:proxy-binding-{}", Uuid::new_v4())).unwrap();
+        let other_thread =
+            ThreadKey::parse(format!("test:proxy-binding-{}", Uuid::new_v4())).unwrap();
+
+        let held = store
+            .lock_proxy_binding(&thread_key)
+            .await
+            .expect("take the lock");
+        let _other = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.lock_proxy_binding(&other_thread),
+        )
+        .await
+        .expect("another thread's lock is independent")
+        .expect("take the other thread's lock");
+
+        let waiter = tokio::spawn({
+            let store = store.clone();
+            let thread_key = thread_key.clone();
+            async move { store.lock_proxy_binding(&thread_key).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!waiter.is_finished(), "a second holder waits for the first");
+
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("dropping the guard releases the lock")
+            .expect("join waiter")
+            .expect("take the released lock");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_binding_locks_are_capped_per_replica() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let mut held = Vec::new();
+        for _ in 0..super::PROXY_BINDING_LOCK_CONCURRENCY {
+            let thread_key =
+                ThreadKey::parse(format!("test:proxy-binding-{}", Uuid::new_v4())).unwrap();
+            held.push(
+                store
+                    .lock_proxy_binding(&thread_key)
+                    .await
+                    .expect("take a lock"),
+            );
+        }
+
+        // Even an uncontended thread waits for a permit, without a connection.
+        let (open, idle) = (store.pool().size(), store.pool().num_idle());
+        let waiter = tokio::spawn({
+            let store = store.clone();
+            let thread_key =
+                ThreadKey::parse(format!("test:proxy-binding-{}", Uuid::new_v4())).unwrap();
+            async move { store.lock_proxy_binding(&thread_key).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!waiter.is_finished(), "a lock past the cap waits");
+        assert_eq!(
+            (store.pool().size(), store.pool().num_idle()),
+            (open, idle),
+            "a waiter holds no pool connection"
+        );
+
+        held.pop();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("a released permit admits the waiter")
+            .expect("join waiter")
+            .expect("take the lock");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2985,6 +3216,117 @@ mod tests {
                 .iter()
                 .all(|candidate| candidate.thread_key != thread_key),
             "execution completion must remain the earliest idle deadline"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_candidates_use_only_the_latest_execution() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let thread_key = ThreadKey::parse(format!("test:idle-latest-{}", Uuid::new_v4())).unwrap();
+        let sandbox_id = format!("sbx-idle-latest-{}", Uuid::new_v4());
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        store
+            .update_sandbox_id(&thread_key, Some(&sandbox_id))
+            .await
+            .expect("set sandbox id");
+        let mut execution_ids = Vec::new();
+        for _ in 0..3 {
+            let execution_id = store
+                .create_execution(&thread_key, None, json!({"idle_timeout_ms": 1000}))
+                .await
+                .expect("create execution")
+                .execution
+                .execution_id;
+            store
+                .complete_execution(&execution_id)
+                .await
+                .expect("complete execution");
+            execution_ids.push(execution_id);
+        }
+        let oldest_execution_id = &execution_ids[0];
+        sqlx::query(
+            r#"
+            update session_executions
+            set created_at = case
+                    when execution_id = $2 then now() - interval '1 hour'
+                    else now() - interval '30 minutes'
+                end,
+                completed_at = now() - interval '2 seconds',
+                updated_at = now()
+            where thread_key = $1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(oldest_execution_id)
+        .execute(store.pool())
+        .await
+        .expect("tie the two newest executions on created_at");
+        let latest_execution_id: String = sqlx::query_scalar(
+            r#"
+            select execution_id
+            from session_executions
+            where thread_key = $1 and execution_id <> $2
+            order by execution_id desc
+            limit 1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(oldest_execution_id)
+        .fetch_one(store.pool())
+        .await
+        .expect("load tie-break winner");
+        sqlx::query(
+            r#"
+            update session_executions
+            set metadata = jsonb_build_object('idle_timeout_ms', 864000000)
+            where thread_key = $1 and execution_id not in ($2, $3)
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(oldest_execution_id)
+        .bind(&latest_execution_id)
+        .execute(store.pool())
+        .await
+        .expect("give the tie-break loser a long timeout");
+        sqlx::query(
+            r#"
+            update sessions
+            set sandbox_last_active_at = now() - interval '2 seconds'
+            where thread_key = $1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .execute(store.pool())
+        .await
+        .expect("age sandbox activity");
+
+        let candidates = store
+            .list_idle_sandbox_candidates(Duration::from_secs(3600))
+            .await
+            .expect("list idle sandbox candidates")
+            .into_iter()
+            .filter(|candidate| candidate.thread_key == thread_key)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            candidates,
+            vec![IdleSandboxCandidate {
+                thread_key: thread_key.clone(),
+                sandbox_id,
+                execution_id: latest_execution_id,
+                idle_timeout: Duration::from_secs(1),
+            }]
         );
     }
 

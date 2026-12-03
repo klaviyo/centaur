@@ -108,6 +108,12 @@ describe("linearbot comment-thread pipeline", () => {
     expect(execTexts.some((t) => t.includes("You own this Linear issue"))).toBe(
       false,
     );
+    // The comment author is the turn's requester.
+    const mentionExec = codexApi.executes.find(
+      (e) => e.threadKey === threadKey,
+    )!;
+    expect(mentionExec.body.metadata.linear_user_id).toBe(USER_ID);
+    expect(mentionExec.body.metadata.linear_user_name).toBe("Ada Lovelace");
 
     codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("About a day."));
 
@@ -529,6 +535,10 @@ describe("linearbot comment-thread pipeline", () => {
         (c.text ?? "").includes("work the task"),
       ),
     ).toBe(true);
+    // No webhook actor: the synthetic author runs without a requester.
+    expect(exec.body.metadata.user_id).toBe("linear-assignment");
+    expect(exec.body.metadata).not.toHaveProperty("linear_user_id");
+    expect(exec.body.metadata).not.toHaveProperty("linear_user_name");
 
     codexApi.emitOutputLines(
       threadKey,
@@ -600,6 +610,60 @@ describe("linearbot comment-thread pipeline", () => {
     expect(
       linearApi.botComments.some((c) => c.issueId === ISSUE_ID && !c.parentId),
     ).toBe(false);
+  });
+
+  it("runs an assignment turn as the user who delegated the issue", async () => {
+    const threadKey = `linear:${ISSUE_ID}`;
+    await postWebhook(
+      issueAssignmentPayload({
+        actor: { id: "user-2", name: "Grace Hopper", type: "user" },
+        assigneeId: "user-3",
+        delegateId: BOT_USER_ID,
+        updatedAt: "2026-06-16T07:00:00.000Z",
+        updatedFrom: { delegateId: null },
+      }),
+    );
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    const exec = codexApi.executes.find((e) => e.threadKey === threadKey)!;
+    // The delegator, never the assignee, is the requester.
+    expect(exec.body.metadata.user_id).toBe("user-2");
+    expect(exec.body.metadata.linear_user_id).toBe("user-2");
+    expect(exec.body.metadata.linear_user_name).toBe("Grace Hopper");
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Delegated."));
+    await waitFor(() =>
+      linearApi.botComments.some(
+        (c) =>
+          c.issueId === ISSUE_ID &&
+          !c.parentId &&
+          c.body.includes("Delegated."),
+      ),
+    );
+  });
+
+  it("runs an automation's assignment turn without a requester", async () => {
+    const threadKey = `linear:${ISSUE_ID}`;
+    await postWebhook(
+      issueAssignmentPayload({
+        actor: { id: "oauth-client-1", name: "Triage", type: "OauthClient" },
+        updatedAt: "2026-06-16T08:00:00.000Z",
+        updatedFrom: { assigneeId: null },
+      }),
+    );
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    const exec = codexApi.executes.find((e) => e.threadKey === threadKey)!;
+    expect(exec.body.metadata.user_id).toBe("linear-assignment");
+    expect(exec.body.metadata).not.toHaveProperty("linear_user_id");
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Triaged."));
+    await waitFor(() =>
+      linearApi.botComments.some(
+        (c) =>
+          c.issueId === ISSUE_ID && !c.parentId && c.body.includes("Triaged."),
+      ),
+    );
   });
 
   it("runs a turn when an issue is created already assigned to the bot", async () => {
@@ -789,6 +853,162 @@ function agentSessionCreatedPayload(input: {
   };
 }
 
+describe("linearbot unlinked requester", () => {
+  const CONSOLE_URL = "https://console.example.test";
+
+  it("tells an unlinked person once per thread how to connect Linear", async () => {
+    bot = createTestBot({ consolePublicUrl: CONSOLE_URL });
+    const threadKey = `linear:${ISSUE_ID}:c:comment-unlinked`;
+    await postWebhook(
+      commentCreatedPayload({
+        id: "comment-unlinked",
+        body: "@centaur what's left here?",
+      }),
+    );
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    codexApi.emitSessionEvent(threadKey, "session.requester_unresolved", {
+      provider: "linear",
+      reason: "not_linked",
+      refused: false,
+    });
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Two tests."));
+    await waitFor(() =>
+      linearApi.botComments.some(
+        (c) =>
+          c.parentId === "comment-unlinked" && c.body.includes("Two tests."),
+      ),
+    );
+    const first = linearApi.botComments.find(
+      (c) => c.parentId === "comment-unlinked" && c.body.includes("Two tests."),
+    )!;
+    expect(first.body).toContain("isn't connected to Centaur");
+    expect(first.body).toContain(`${CONSOLE_URL}/console/integrations`);
+
+    await postWebhook(
+      commentCreatedPayload({
+        id: "comment-unlinked-2",
+        parentId: "comment-unlinked",
+        body: "@centaur and after that?",
+      }),
+    );
+    await waitFor(
+      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length > 1,
+    );
+    codexApi.emitSessionEvent(threadKey, "session.requester_unresolved", {
+      provider: "linear",
+      reason: "not_linked",
+      refused: false,
+    });
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Ship it."));
+    await waitFor(() =>
+      linearApi.botComments.some(
+        (c) => c.parentId === "comment-unlinked" && c.body.includes("Ship it."),
+      ),
+    );
+    const second = linearApi.botComments.find(
+      (c) => c.parentId === "comment-unlinked" && c.body.includes("Ship it."),
+    )!;
+    expect(second.body).not.toContain("isn't connected to Centaur");
+  });
+
+  it("shows the note again on the next turn when its reply failed to post", async () => {
+    bot = createTestBot({ consolePublicUrl: CONSOLE_URL });
+    const threadKey = `linear:${ISSUE_ID}:c:comment-lost`;
+    linearApi.failNextCommentWrite("isn't connected to Centaur");
+    await postWebhook(
+      commentCreatedPayload({ id: "comment-lost", body: "@centaur first?" }),
+    );
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    codexApi.emitSessionEvent(threadKey, "session.requester_unresolved", {
+      refused: false,
+    });
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Lost."));
+    await waitFor(() =>
+      codexApi.eventRequests.some((r) => r.threadKey === threadKey),
+    );
+    await Bun.sleep(300);
+    // The reply carrying the note never landed.
+    expect(
+      linearApi.botComments.some(
+        (c) => c.parentId === "comment-lost" && c.body.includes("Lost."),
+      ),
+    ).toBe(false);
+
+    await postWebhook(
+      commentCreatedPayload({
+        id: "comment-lost-2",
+        parentId: "comment-lost",
+        body: "@centaur second?",
+      }),
+    );
+    await waitFor(
+      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length > 1,
+    );
+    codexApi.emitSessionEvent(threadKey, "session.requester_unresolved", {
+      refused: false,
+    });
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Found."));
+    await waitFor(() =>
+      linearApi.botComments.some(
+        (c) => c.parentId === "comment-lost" && c.body.includes("Found."),
+      ),
+    );
+    const second = linearApi.botComments.find(
+      (c) => c.parentId === "comment-lost" && c.body.includes("Found."),
+    )!;
+    expect(second.body).toContain("isn't connected to Centaur");
+  });
+
+  it("adds no note when the requester was bound", async () => {
+    const threadKey = `linear:${ISSUE_ID}:c:comment-linked`;
+    await postWebhook(
+      commentCreatedPayload({ id: "comment-linked", body: "@centaur status?" }),
+    );
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("On track."));
+    await waitFor(() =>
+      linearApi.botComments.some(
+        (c) => c.parentId === "comment-linked" && c.body.includes("On track."),
+      ),
+    );
+    const reply = linearApi.botComments.find(
+      (c) => c.parentId === "comment-linked" && c.body.includes("On track."),
+    )!;
+    expect(reply.body).not.toContain("isn't connected to Centaur");
+  });
+
+  it("replies with the connect instructions when api-rs refuses the turn", async () => {
+    bot = createTestBot({ consolePublicUrl: CONSOLE_URL });
+    const threadKey = `linear:${ISSUE_ID}:c:comment-refused`;
+    codexApi.refuseExecutes(threadKey);
+    await postWebhook(
+      commentCreatedPayload({ id: "comment-refused", body: "@centaur fix it" }),
+    );
+    await waitFor(() =>
+      linearApi.botComments.some(
+        (c) =>
+          c.parentId === "comment-refused" &&
+          c.body.includes("I can't work on this yet"),
+      ),
+    );
+    const reply = linearApi.botComments.find(
+      (c) => c.parentId === "comment-refused",
+    )!;
+    expect(reply.body).toContain(`${CONSOLE_URL}/console/integrations`);
+    expect(reply.body).not.toContain("I ran into an error");
+    // A refusal is final: no retry storm against api-rs.
+    expect(
+      codexApi.executes.filter((e) => e.threadKey === threadKey),
+    ).toHaveLength(1);
+  });
+});
+
 function commentCreatedPayload(input: {
   body: string;
   id: string;
@@ -865,6 +1085,7 @@ function agentSessionPromptedPayload(input: {
 function issueAssignmentPayload(input: {
   updatedAt: string;
   action?: "create" | "update";
+  actor?: { id: string; name: string; type: string };
   assigneeId?: string | null;
   delegateId?: string | null;
   updatedFrom?: Record<string, unknown>;
@@ -876,6 +1097,7 @@ function issueAssignmentPayload(input: {
     organizationId: ORG_ID,
     webhookTimestamp: Date.now(),
     webhookId: "wh-issue",
+    ...(input.actor ? { actor: input.actor } : {}),
     ...(input.updatedFrom ? { updatedFrom: input.updatedFrom } : {}),
     data: {
       id: ISSUE_ID,
@@ -1152,6 +1374,8 @@ type FakeLinearApi = {
   addUserComment(input: { body: string; parentId?: string }): string;
   botComments: RecordedBotComment[];
   close(): void;
+  /** Fail the next comment write whose body contains `text`. */
+  failNextCommentWrite(text: string): void;
   issueStateUpdates: Array<{ issueId: string; stateId: string }>;
   reactions: RecordedReaction[];
   removedReactionIds: string[];
@@ -1179,6 +1403,7 @@ function startFakeLinearApi(): FakeLinearApi {
   const issueStateUpdates: Array<{ issueId: string; stateId: string }> = [];
   let issueDelegateId: string | null = null;
   let issueStateId = "st-todo";
+  const failingCommentWrites: string[] = [];
   let idCounter = 0;
   const nextId = (prefix: string) => `${prefix}-${++idCounter}`;
 
@@ -1439,6 +1664,17 @@ function startFakeLinearApi(): FakeLinearApi {
         query: string;
         variables?: Record<string, unknown>;
       };
+      const writeBody = String(body.variables?.body ?? "");
+      const failing = /LinearbotComment(Create|Update)/.test(body.query)
+        ? failingCommentWrites.findIndex((text) => writeBody.includes(text))
+        : -1;
+      if (failing >= 0) {
+        failingCommentWrites.splice(failing, 1);
+        return Response.json(
+          { errors: [{ message: "comment write failed" }] },
+          { status: 500 },
+        );
+      }
       const data = handle(body.query, body.variables ?? {});
       if (data === undefined) {
         const operation =
@@ -1464,6 +1700,9 @@ function startFakeLinearApi(): FakeLinearApi {
     url: `http://127.0.0.1:${server.port}/graphql`,
     setIssueDelegate(userId) {
       issueDelegateId = userId;
+    },
+    failNextCommentWrite(text) {
+      failingCommentWrites.push(text);
     },
     addUserComment(input) {
       const id = nextId("comment");
@@ -1492,6 +1731,7 @@ function startFakeLinearApi(): FakeLinearApi {
       issueStateUpdates.length = 0;
       issueDelegateId = null;
       issueStateId = "st-todo";
+      failingCommentWrites.length = 0;
       idCounter = 0;
     },
   };
@@ -1524,6 +1764,8 @@ type MockSessionApi = {
     threadKey: string;
   }>;
   executes: MockSessionRequest<LinearbotExecuteSessionRequest>[];
+  /** Answer this thread's executes like api-rs refusing an unlinked requester. */
+  refuseExecutes(threadKey: string): void;
   reset(): void;
   url: string;
 };
@@ -1538,6 +1780,7 @@ function startMockCodexApi(): MockSessionApi {
     threadKey: string;
   }> = [];
   const idempotentExecutions = new Map<string, string>();
+  const refusedThreads = new Set<string>();
   type StreamHandle = {
     controller: ReadableStreamDefaultController<Uint8Array>;
     executionId?: string;
@@ -1606,6 +1849,17 @@ function startMockCodexApi(): MockSessionApi {
       if (request.method === "POST" && suffix === "execute") {
         const body = (await request.json()) as LinearbotExecuteSessionRequest;
         executes.push({ body, threadKey });
+        if (refusedThreads.has(threadKey)) {
+          return Response.json(
+            {
+              code: "requester_not_linked",
+              error: "no Console user has linked linear account user-1",
+              ok: false,
+              provider: "linear",
+            },
+            { status: 403 },
+          );
+        }
         const idempotencyKey = `${threadKey}:${body.idempotency_key ?? ""}`;
         let executionId = idempotentExecutions.get(idempotencyKey);
         if (!executionId) {
@@ -1666,6 +1920,9 @@ function startMockCodexApi(): MockSessionApi {
     emitSessionEvent(threadKey, event, data, executionId) {
       emit(threadKey, event, JSON.stringify(data), executionId);
     },
+    refuseExecutes(threadKey) {
+      refusedThreads.add(threadKey);
+    },
     close() {
       server.stop(true);
     },
@@ -1675,6 +1932,7 @@ function startMockCodexApi(): MockSessionApi {
       eventRequests.length = 0;
       executes.length = 0;
       idempotentExecutions.clear();
+      refusedThreads.clear();
       pendingEvents.clear();
       for (const handles of streams.values()) {
         for (const handle of handles) {

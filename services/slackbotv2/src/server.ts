@@ -1,4 +1,7 @@
+import pg from 'pg'
+import { startBoardDelivery } from './swarm-board'
 import { createSlackbotV2, type SlackbotV2Options } from './index'
+import { createBotRegistry } from './bot-registry'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
@@ -8,7 +11,11 @@ import {
   createOpenAiMessageOverridesStrategy
 } from './message-overrides-strategy'
 import { createOpenAiProactiveClassifier } from './proactive-classifier'
-import { loadProactivityRules } from './proactivity-rules'
+import {
+  loadProactivityRules,
+  parseProactivityChannelScope,
+  proactivityDefaultRulesIgnored
+} from './proactivity-rules'
 import { parseGenerativeUiLimits } from './generative-ui'
 
 const port = numberEnv('PORT', 3002)
@@ -79,7 +86,7 @@ const options: SlackbotV2Options = {
   harnessDefaultModels: {
     ...(optionalEnv('CLAUDE_MODEL') ? { claudecode: optionalEnv('CLAUDE_MODEL')! } : {}),
     ...(optionalEnv('CODEX_MODEL')
-      ? { codex: optionalEnv('CODEX_MODEL')!, nanocodex: optionalEnv('CODEX_MODEL')! }
+      ? { codex: optionalEnv('CODEX_MODEL')!, nanocode: optionalEnv('CODEX_MODEL')! }
       : {}),
     ...(optionalEnv('CENTAUR_PI_MODEL') ? { pi: optionalEnv('CENTAUR_PI_MODEL')! } : {}),
     ...(optionalEnv('CENTAUR_OMP_MODEL') ? { omp: optionalEnv('CENTAUR_OMP_MODEL')! } : {})
@@ -87,7 +94,7 @@ const options: SlackbotV2Options = {
   harnessDefaultReasoning: optionalEnv('CODEX_MODEL_REASONING_EFFORT')
     ? {
         codex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!,
-        nanocodex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!
+        nanocode: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!
       }
     : {},
   idleTimeoutMs: optionalNumberEnv('SESSION_IDLE_TIMEOUT_MS'),
@@ -117,8 +124,24 @@ const options: SlackbotV2Options = {
   logger: consoleLogger
 }
 options.slackHomeTeamId = await resolveSlackHomeTeamId(options)
+if (options.postgresUrl && !options.postgresPool) {
+  const sharedPool = new pg.Pool({ connectionString: options.postgresUrl })
+  sharedPool.on('error', error => {
+    consoleLogger.warn('postgres pool error', { error: String(error) })
+  })
+  options.postgresPool = sharedPool
+}
 
+const stopBoardDelivery = options.postgresPool && startBoardDelivery(
+  options.postgresPool, botToken, slackApiUrl ?? 'https://slack.com/api/', slackApiTimeoutMs ?? 10_000,
+  () => consoleLogger.warn('swarm board delivery query failed', {})
+)
 const { app, drain } = createSlackbotV2(options)
+const botRegistry = createBotRegistry({ baseOptions: options })
+botRegistry.start()
+app.post('/api/webhooks/slack/bots/:slug', c =>
+  botRegistry.handleWebhook(c.req.param('slug'), c.req.raw)
+)
 const server = Bun.serve({
   port,
   fetch: app.fetch
@@ -138,8 +161,10 @@ console.log(
     generative_ui_enabled: options.generativeUi?.enabled === true,
     generative_ui_limits: options.generativeUi?.limits,
     proactivity_classifier: options.proactivity ? proactivityClassifierBackend() : undefined,
+    proactivity_channel_scope: options.proactivity?.channelScope,
     proactivity_debounce_ms: options.proactivity?.debounceMs,
     proactivity_default_rules: options.proactivity ? options.proactivity.rules?.default?.length ?? 0 : undefined,
+    proactivity_default_rules_ignored: options.proactivity ? proactivityDefaultRulesIgnored(options.proactivity.rules, options.proactivity.channelScope) : undefined,
     proactivity_rule_channels: options.proactivity
       ? Object.keys(options.proactivity.rules?.channels ?? {})
       : undefined,
@@ -167,9 +192,14 @@ let shuttingDown = false
 const shutdown = async (signal: string): Promise<void> => {
   if (shuttingDown) return
   shuttingDown = true
+  stopBoardDelivery?.()
   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
-  const unfinished = await drain(shutdownDrainMs)
+  const [defaultUnfinished, botsUnfinished] = await Promise.all([
+    drain(shutdownDrainMs),
+    botRegistry.drain(shutdownDrainMs)
+  ])
+  const unfinished = defaultUnfinished + botsUnfinished
   // Lets requests still in progress send their responses.
   await server.stop()
   log('info', 'slackbotv2_shutdown_complete', { signal, unfinished })
@@ -242,12 +272,22 @@ function proactivityClassifierBackend(): string {
 
 function createProactivityOptions(): SlackbotV2Options['proactivity'] {
   if (!booleanEnv('SLACKBOTV2_PROACTIVITY_ENABLED', false)) return undefined
-  return {
+  const proactivity: NonNullable<SlackbotV2Options['proactivity']> = {
+    channelScope: parseProactivityChannelScope(optionalEnv('SLACKBOTV2_PROACTIVITY_CHANNEL_SCOPE')),
     classifier: createProactiveClassifier(proactivityClassifierBackend()),
     debounceMs: optionalNumberEnv('SLACKBOTV2_PROACTIVITY_DEBOUNCE_MS'),
     rules: proactivityRules(),
     timeoutMs: optionalNumberEnv('SLACKBOTV2_PROACTIVITY_TIMEOUT_MS')
   }
+  if (proactivityDefaultRulesIgnored(proactivity.rules, proactivity.channelScope)) {
+    // Kept rather than rejected, so switching the scope back restores them.
+    consoleLogger.warn('slackbotv2_proactivity_default_rules_ignored', {
+      channel_scope: proactivity.channelScope,
+      default_rules: proactivity.rules?.default?.length ?? 0,
+      reason: 'configured_channels_only uses only each channel\'s own rules'
+    })
+  }
+  return proactivity
 }
 
 function proactivityRules(): NonNullable<SlackbotV2Options['proactivity']>['rules'] {
