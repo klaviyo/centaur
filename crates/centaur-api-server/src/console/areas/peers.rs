@@ -6,6 +6,11 @@
 //! principal's peer-spawn setting and limits are re-read on every request, so
 //! turning spawning off takes effect immediately even though the token's
 //! `sessions.spawn_peer` capability lasts until proxy-sync re-mints it.
+//!
+//! Admission itself runs while the principal and proxy rows are share-locked
+//! in the Console, so a disable, a lowered limit or a proxy reassignment
+//! cannot land between the final read and the peer starting: it waits for the
+//! spawns being admitted, and every later spawn sees it.
 
 use axum::{
     Json,
@@ -19,7 +24,9 @@ use centaur_console_db::{
     model::{self, ConsoleModel},
 };
 use centaur_session_core::HarnessType;
-use centaur_session_runtime::{SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome};
+use centaur_session_runtime::{
+    PeerSpawnPreparation, SpawnPeerDenial, SpawnPeerInput, SpawnPeerOutcome,
+};
 use centaur_session_sqlx::PeerSpawnLimits;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -106,21 +113,11 @@ async fn sandbox_spawn_peer(
         None => None,
     };
     let Some(permissions) = permissions else {
-        return Ok(no_store(
-            ConsoleError::new(
-                StatusCode::UNAUTHORIZED,
-                "sandbox token is no longer assigned",
-            )
-            .into_response(),
-        ));
+        return Ok(unassigned());
     };
     let principal = &permissions.principal;
     if !principal.sandbox_peer_spawns_enabled {
-        return Ok(denied(
-            StatusCode::FORBIDDEN,
-            "spawn_peers_disabled",
-            "peer spawning is disabled for this principal",
-        ));
+        return Ok(spawning_disabled());
     }
     let principal_oid = model::Principal::oid(principal.id);
 
@@ -148,25 +145,20 @@ async fn sandbox_spawn_peer(
         ));
     }
 
-    // Re-read the proxy binding just before admission: a reassignment after
-    // authentication must not start a peer for the previous principal.
+    // Re-read the proxy binding before creating anything: a reassignment
+    // after authentication must not start a peer for the previous principal.
+    // Admission checks it again under lock.
     let proxy_oid = context.claims.proxy_id.as_str();
     let still_bound = centaur_console_db::find_console_proxy(&console, proxy_oid)
         .await
         .map_err(|error| ApiError::Internal(format!("failed to read proxy: {error}")))?
         .is_some_and(|proxy| proxy.principal_id == Some(principal.id));
     if !still_bound {
-        return Ok(no_store(
-            ConsoleError::new(
-                StatusCode::UNAUTHORIZED,
-                "sandbox token is no longer assigned",
-            )
-            .into_response(),
-        ));
+        return Ok(unassigned());
     }
 
-    let outcome = runtime
-        .spawn_peer(SpawnPeerInput {
+    let preparation = runtime
+        .prepare_peer_spawn(SpawnPeerInput {
             principal: &principal_oid,
             parent_thread_key: &parent.thread_key,
             idempotency_key: body.idempotency_key.trim(),
@@ -184,6 +176,66 @@ async fn sandbox_spawn_peer(
             sandbox_id: &context.claims.sandbox_id,
         })
         .await?;
+    let prepared = match preparation {
+        PeerSpawnPreparation::Ready(prepared) => prepared,
+        PeerSpawnPreparation::Decided(outcome) => return spawn_response(outcome),
+    };
+
+    // Admission, with the principal's policy and the proxy binding held
+    // steady. The Console transaction only reads; it ends right after.
+    let console_error = |error: sqlx::Error| {
+        ApiError::Internal(format!("failed to lock the peer-spawn policy: {error}"))
+    };
+    let mut policy_tx = console.begin().await.map_err(console_error)?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *policy_tx)
+        .await
+        .map_err(console_error)?;
+    let policy =
+        centaur_console_db::lock_peer_spawn_policy(&mut policy_tx, proxy_oid, principal.id)
+            .await
+            .map_err(|error| {
+                ApiError::Internal(format!("failed to lock the peer-spawn policy: {error}"))
+            })?;
+    let Some(policy) = policy else {
+        return Ok(unassigned());
+    };
+    if !policy.sandbox_peer_spawns_enabled {
+        return Ok(spawning_disabled());
+    }
+    let outcome = runtime
+        .admit_peer_spawn(
+            &prepared,
+            PeerSpawnLimits {
+                max_active_per_principal: i64::from(policy.sandbox_peer_spawns_max_active),
+                max_per_parent: i64::from(policy.sandbox_peer_spawns_max_per_parent),
+            },
+        )
+        .await?;
+    policy_tx.rollback().await.map_err(console_error)?;
+    runtime.dispatch_peer_spawn(&prepared, &outcome).await;
+    spawn_response(outcome)
+}
+
+fn unassigned() -> Response {
+    no_store(
+        ConsoleError::new(
+            StatusCode::UNAUTHORIZED,
+            "sandbox token is no longer assigned",
+        )
+        .into_response(),
+    )
+}
+
+fn spawning_disabled() -> Response {
+    denied(
+        StatusCode::FORBIDDEN,
+        "spawn_peers_disabled",
+        "peer spawning is disabled for this principal",
+    )
+}
+
+fn spawn_response(outcome: SpawnPeerOutcome) -> Result<Response, ApiError> {
     Ok(match outcome {
         SpawnPeerOutcome::Spawned(peer) => {
             let status = if peer.replayed {
@@ -201,6 +253,11 @@ async fn sandbox_spawn_peer(
             .map_err(|error| ApiError::Internal(error.to_string()))?;
             no_store((status, Json(DataPayload { data })).into_response())
         }
+        SpawnPeerOutcome::Denied(SpawnPeerDenial::ParentNotBound) => denied(
+            StatusCode::FORBIDDEN,
+            "no_parent_session",
+            "the sandbox is no longer bound to its session",
+        ),
         SpawnPeerOutcome::Denied(SpawnPeerDenial::PeerOfPeer) => denied(
             StatusCode::FORBIDDEN,
             "peer_of_peer",

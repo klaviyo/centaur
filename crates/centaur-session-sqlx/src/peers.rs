@@ -2,20 +2,21 @@
 //! session under its own principal.
 //!
 //! A spawn is admitted and started in one transaction holding the principal's
-//! peer-spawn advisory lock: the limits are checked, then the peer's first
-//! execution and its spawn row are written together. Concurrent spawns for one
-//! principal (from any parent, on any replica) are therefore decided one at a
-//! time against the same counts, and there is no reserved-but-not-started
-//! state that could leak, expire or be released by another attempt. The lock
-//! is per principal because the concurrency limit is per principal; the
-//! per-parent limit is checked under the same lock, since a parent belongs to
-//! exactly one principal.
+//! peer-spawn advisory lock: the parent's sandbox binding and the limits are
+//! checked, then the peer's brief, its first execution and its spawn row are
+//! written together. Concurrent spawns for one principal (from any parent, on
+//! any replica) are therefore decided one at a time against the same counts,
+//! and there is no reserved-but-not-started state that could leak, expire or
+//! be released by another attempt. The lock is per principal because the
+//! concurrency limit is per principal; the per-parent limit is checked under
+//! the same lock, since a parent belongs to exactly one principal.
 //!
 //! Only `started` rows count. Migration 9002 reconciled rows the earlier
 //! two-step admission left behind; a non-`started` row written by an older
 //! release after a rollback is ignored here and taken over by the next spawn
 //! with the same key.
 
+use centaur_session_core::SessionMessageInput;
 use serde_json::Value;
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -25,12 +26,15 @@ use crate::{PgSessionStore, SessionStoreError};
 /// The execution states that keep a peer in its concurrency slot.
 const ACTIVE_EXECUTION_STATUSES: [&str; 2] = ["queued", "running"];
 
-/// What one spawn asks for. The caller derives the principal, the parent and
-/// the child thread key; none of them come from the request body.
+/// What one spawn asks for. The caller derives the principal, the parent, its
+/// sandbox and the child thread key; none of them come from the request body.
 #[derive(Clone, Debug)]
 pub struct PeerSpawnRequest<'a> {
     pub principal: &'a str,
     pub parent_thread_key: &'a str,
+    /// The sandbox that asked. Admission re-checks, under a lock that a
+    /// sandbox detach also takes, that the parent is still bound to it.
+    pub parent_sandbox_id: &'a str,
     pub child_thread_key: &'a str,
     pub idempotency_key: &'a str,
     /// A digest of the request as the caller sent it. A replay must carry the
@@ -38,12 +42,18 @@ pub struct PeerSpawnRequest<'a> {
     pub request_digest: &'a str,
 }
 
-/// The peer's first execution, written with the spawn row.
+/// The peer's brief and first execution, written with the spawn row.
 #[derive(Clone, Debug)]
 pub struct PeerExecutionSeed<'a> {
+    /// The brief, stored under this message ID. Nothing has run on the peer
+    /// before admission, so a brief an earlier refused attempt left is
+    /// replaced, and the peer always starts on the admitted request's brief.
+    pub brief: &'a SessionMessageInput,
+    pub brief_message_id: &'a str,
     pub idempotency_key: &'a str,
     pub metadata: Value,
-    /// The persisted execute request the driver (or orphan adoption) replays.
+    /// The persisted execute request the dispatcher (or orphan adoption)
+    /// replays.
     pub request: Value,
 }
 
@@ -97,13 +107,15 @@ pub struct PeerSpawnRecord {
 pub enum PeerSpawnAdmission {
     /// `check_peer_spawn` only: the spawn fits the limits right now.
     Allowed,
-    /// `admit_and_start_peer_spawn` only: the spawn row and its execution are
-    /// written.
+    /// `admit_and_start_peer_spawn` only: the spawn row, the brief and the
+    /// execution are written.
     Started(PeerSpawn),
     /// The same request was already started. No slot is consumed.
     Replayed(PeerSpawn),
     /// The parent is itself a peer; peers cannot spawn peers.
     PeerOfPeer,
+    /// The parent session is no longer bound to the sandbox that asked.
+    ParentUnbound,
     /// The idempotency key was already used for a different request.
     KeyConflict,
     Denied {
@@ -120,27 +132,28 @@ struct PeerSpawnRow {
     parent_thread_key: String,
     child_thread_key: String,
     request_digest: String,
-    execution_id: String,
+    execution_id: Option<String>,
 }
 
 impl PeerSpawnRow {
-    fn into_record(self) -> PeerSpawnRecord {
-        PeerSpawnRecord {
+    /// `None` for a started row with no execution, which only damaged data
+    /// can hold (migration 9002 keeps such rows rather than drop them).
+    fn into_record(self) -> Option<PeerSpawnRecord> {
+        Some(PeerSpawnRecord {
             request_digest: self.request_digest,
             spawn: PeerSpawn {
                 id: self.id,
                 principal: self.principal,
                 parent_thread_key: self.parent_thread_key,
                 child_thread_key: self.child_thread_key,
-                execution_id: self.execution_id,
+                execution_id: self.execution_id?,
             },
-        }
+        })
     }
 }
 
 const SPAWN_COLUMNS: &str =
     "id, principal, parent_thread_key, child_thread_key, request_digest, execution_id";
-const STARTED: &str = "state = 'started' and execution_id is not null";
 
 impl PgSessionStore {
     /// The spawn already started under this parent and idempotency key.
@@ -151,13 +164,14 @@ impl PgSessionStore {
     ) -> Result<Option<PeerSpawnRecord>, SessionStoreError> {
         Ok(sqlx::query_as::<_, PeerSpawnRow>(&format!(
             "select {SPAWN_COLUMNS} from session_peer_spawns \
-             where parent_thread_key = $1 and idempotency_key = $2 and {STARTED}"
+             where parent_thread_key = $1 and idempotency_key = $2 \
+               and state = 'started' and execution_id is not null"
         ))
         .bind(parent_thread_key)
         .bind(idempotency_key)
         .fetch_optional(&self.pool)
         .await?
-        .map(PeerSpawnRow::into_record))
+        .and_then(PeerSpawnRow::into_record))
     }
 
     /// Decides the spawn without writing anything, so a refused spawn creates
@@ -174,9 +188,9 @@ impl PgSessionStore {
         Ok(decision)
     }
 
-    /// Admits the spawn and, when it fits, writes the peer's first execution
-    /// and its spawn row in the same transaction. The peer session (and its
-    /// brief) must already exist.
+    /// Admits the spawn and, when it fits, writes the peer's brief, its first
+    /// execution and its spawn row in the same transaction. The peer session
+    /// must already exist.
     pub async fn admit_and_start_peer_spawn(
         &self,
         request: &PeerSpawnRequest<'_>,
@@ -188,6 +202,28 @@ impl PgSessionStore {
         if decision != PeerSpawnAdmission::Allowed {
             return Ok(decision);
         }
+        // No peer execution exists yet (a started row would have replayed),
+        // so whatever brief is stored was never run.
+        sqlx::query(
+            "delete from session_messages where thread_key = $1 and client_message_id = $2",
+        )
+        .bind(request.child_thread_key)
+        .bind(seed.brief.client_message_id.as_deref())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "insert into session_messages \
+                 (message_id, thread_key, client_message_id, role, parts, metadata) \
+             values ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(seed.brief_message_id)
+        .bind(request.child_thread_key)
+        .bind(seed.brief.client_message_id.as_deref())
+        .bind(seed.brief.role.as_ref())
+        .bind(Value::Array(seed.brief.parts.clone()))
+        .bind(&seed.brief.metadata)
+        .execute(&mut *tx)
+        .await?;
         let execution_id: String = sqlx::query_scalar(
             r#"
             insert into session_executions
@@ -227,7 +263,10 @@ impl PgSessionStore {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(PeerSpawnAdmission::Started(row.into_record().spawn))
+        let record = row
+            .into_record()
+            .expect("the spawn row was just written with its execution");
+        Ok(PeerSpawnAdmission::Started(record.spawn))
     }
 
     /// Whether the session was started as someone's peer.
@@ -280,23 +319,34 @@ async fn decide(
 
     if let Some(existing) = sqlx::query_as::<_, PeerSpawnRow>(&format!(
         "select {SPAWN_COLUMNS} from session_peer_spawns \
-         where parent_thread_key = $1 and idempotency_key = $2 and {STARTED}"
+         where parent_thread_key = $1 and idempotency_key = $2 and state = 'started'"
     ))
     .bind(request.parent_thread_key)
     .bind(request.idempotency_key)
     .fetch_optional(&mut **tx)
     .await?
     {
-        return Ok(
-            if existing.request_digest == request.request_digest
-                && existing.principal == request.principal
-                && existing.child_thread_key == request.child_thread_key
-            {
-                PeerSpawnAdmission::Replayed(existing.into_record().spawn)
-            } else {
-                PeerSpawnAdmission::KeyConflict
-            },
-        );
+        let same = existing.request_digest == request.request_digest
+            && existing.principal == request.principal
+            && existing.child_thread_key == request.child_thread_key;
+        return Ok(match existing.into_record() {
+            Some(record) if same => PeerSpawnAdmission::Replayed(record.spawn),
+            // A different request, or a started row with no execution: the
+            // key is taken either way.
+            _ => PeerSpawnAdmission::KeyConflict,
+        });
+    }
+
+    // The parent must still be bound to the sandbox that asked. A sandbox
+    // detach locks this row for update, so it either finished before this
+    // read (and the spawn is refused) or waits until admission commits.
+    let parent_sandbox: Option<Option<String>> =
+        sqlx::query_scalar("select sandbox_id from sessions where thread_key = $1 for share")
+            .bind(request.parent_thread_key)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if parent_sandbox.flatten().as_deref() != Some(request.parent_sandbox_id) {
+        return Ok(PeerSpawnAdmission::ParentUnbound);
     }
 
     let per_parent: i64 = sqlx::query_scalar(
@@ -342,15 +392,22 @@ async fn decide(
 mod tests {
     use std::collections::BTreeMap;
 
-    use centaur_session_core::{HarnessType, ThreadKey};
+    use centaur_session_core::{HarnessType, MessageRole, ThreadKey};
     use futures_util::future::join_all;
     use serde_json::json;
 
     use super::*;
 
     async fn test_store() -> Option<PgSessionStore> {
-        let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
-            eprintln!("skipping: SESSION_RUNTIME_TEST_DATABASE_URL not set");
+        // CI sets the store's own variable for this crate; the runtime's is
+        // accepted too, so one local database serves both suites.
+        let Some(url) = [
+            "SESSION_SQLX_TEST_DATABASE_URL",
+            "SESSION_RUNTIME_TEST_DATABASE_URL",
+        ]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok()) else {
+            eprintln!("skipping: SESSION_SQLX_TEST_DATABASE_URL not set");
             return None;
         };
         // Concurrent migration runs on a fresh database deadlock on the
@@ -381,32 +438,54 @@ mod tests {
         }
     }
 
+    async fn ensure_session(store: &PgSessionStore, thread_key: &str) {
+        store
+            .create_or_get_session(
+                &ThreadKey::parse(thread_key.to_owned()).unwrap(),
+                &HarnessType::ClaudeCode,
+                None,
+                json!({}),
+                BTreeMap::new(),
+            )
+            .await
+            .expect("create session");
+    }
+
+    fn sandbox_of(parent: &str) -> String {
+        format!("sbx-{parent}")
+    }
+
+    async fn bind_sandbox(store: &PgSessionStore, thread_key: &str, sandbox_id: Option<&str>) {
+        sqlx::query("update sessions set sandbox_id = $2 where thread_key = $1")
+            .bind(thread_key)
+            .bind(sandbox_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
     struct Spawn {
         principal: String,
         parent: String,
+        sandbox: String,
         key: String,
         child: String,
         digest: String,
     }
 
     impl Spawn {
-        /// A spawn whose peer session already exists, as the runtime creates
-        /// it before admission.
+        /// A spawn whose parent is bound to its sandbox and whose peer session
+        /// already exists, as the runtime creates it before admission.
         async fn new(store: &PgSessionStore, principal: &str, parent: &str, key: &str) -> Self {
+            ensure_session(store, parent).await;
+            let sandbox = sandbox_of(parent);
+            bind_sandbox(store, parent, Some(&sandbox)).await;
             let child = unique("peer:");
-            store
-                .create_or_get_session(
-                    &ThreadKey::parse(child.clone()).unwrap(),
-                    &HarnessType::ClaudeCode,
-                    None,
-                    json!({}),
-                    BTreeMap::new(),
-                )
-                .await
-                .expect("create peer session");
+            ensure_session(store, &child).await;
             Self {
                 principal: principal.to_owned(),
                 parent: parent.to_owned(),
+                sandbox,
                 key: key.to_owned(),
                 child,
                 digest: "digest".to_owned(),
@@ -417,6 +496,7 @@ mod tests {
             PeerSpawnRequest {
                 principal: &self.principal,
                 parent_thread_key: &self.parent,
+                parent_sandbox_id: &self.sandbox,
                 child_thread_key: &self.child,
                 idempotency_key: &self.key,
                 request_digest: &self.digest,
@@ -424,12 +504,37 @@ mod tests {
         }
     }
 
-    fn seed() -> PeerExecutionSeed<'static> {
-        PeerExecutionSeed {
-            idempotency_key: "peer-spawn",
+    fn brief(text: &str) -> SessionMessageInput {
+        SessionMessageInput {
+            client_message_id: Some("peer-brief".to_owned()),
+            role: MessageRole::User,
+            parts: vec![json!({ "type": "text", "text": text })],
             metadata: json!({}),
-            request: json!({}),
         }
+    }
+
+    async fn start_with_brief(
+        store: &PgSessionStore,
+        spawn: &Spawn,
+        limits: PeerSpawnLimits,
+        text: &str,
+    ) -> PeerSpawnAdmission {
+        let brief = brief(text);
+        let message_id = unique("msg_");
+        store
+            .admit_and_start_peer_spawn(
+                &spawn.request(),
+                limits,
+                PeerExecutionSeed {
+                    brief: &brief,
+                    brief_message_id: &message_id,
+                    idempotency_key: "peer-spawn",
+                    metadata: json!({}),
+                    request: json!({}),
+                },
+            )
+            .await
+            .expect("admit")
     }
 
     async fn start(
@@ -437,10 +542,17 @@ mod tests {
         spawn: &Spawn,
         limits: PeerSpawnLimits,
     ) -> PeerSpawnAdmission {
-        store
-            .admit_and_start_peer_spawn(&spawn.request(), limits, seed())
-            .await
-            .expect("admit")
+        start_with_brief(store, spawn, limits, "go").await
+    }
+
+    async fn briefs(store: &PgSessionStore, thread_key: &str) -> Vec<Value> {
+        sqlx::query_scalar(
+            "select parts from session_messages where thread_key = $1 order by created_at",
+        )
+        .bind(thread_key)
+        .fetch_all(store.pool())
+        .await
+        .unwrap()
     }
 
     fn started(admission: PeerSpawnAdmission) -> PeerSpawn {
@@ -710,17 +822,28 @@ mod tests {
             .await
             .unwrap();
         }
-        // Only the migration's reconciliation statements: its DDL takes table
-        // locks that deadlock with the other tests running in parallel, and the
-        // migration suite already runs the whole file on a fresh install.
-        let migration = include_str!("../migrations/9002_session_peer_spawns_started_only.sql");
-        let reconciliation = &migration[..migration
-            .find("alter table session_peer_spawns")
-            .expect("the migration alters the table after reconciling")];
-        sqlx::raw_sql(reconciliation)
-            .execute(store.pool())
-            .await
-            .unwrap();
+        // A started row whose execution cannot be found is kept, not dropped.
+        let lost = Spawn::new(&store, &principal, &parent, "lost").await;
+        sqlx::query(
+            "insert into session_peer_spawns \
+                 (principal, parent_thread_key, child_thread_key, idempotency_key, request_digest, state) \
+             values ($1, $2, $3, $4, 'digest', 'started')",
+        )
+        .bind(&principal)
+        .bind(&parent)
+        .bind(&lost.child)
+        .bind(&lost.key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        // The migration is data only, so it can run again here alongside the
+        // other tests; the migration suite runs it on a fresh install.
+        sqlx::raw_sql(include_str!(
+            "../migrations/9002_session_peer_spawns_started_only.sql"
+        ))
+        .execute(store.pool())
+        .await
+        .unwrap();
         let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
             "select idempotency_key, state, execution_id from session_peer_spawns where parent_thread_key = $1 order by idempotency_key",
         )
@@ -730,7 +853,78 @@ mod tests {
         .unwrap();
         assert_eq!(
             rows,
-            vec![("ran".to_owned(), "started".to_owned(), Some(ran_execution))]
+            vec![
+                ("lost".to_owned(), "started".to_owned(), None),
+                ("ran".to_owned(), "started".to_owned(), Some(ran_execution)),
+            ]
+        );
+        // The kept row still holds its key: the same key is refused, not
+        // spawned a second time.
+        assert_eq!(
+            start(&store, &lost, limits(10, 10)).await,
+            PeerSpawnAdmission::KeyConflict
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parent_detached_from_its_sandbox_cannot_spawn() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let parent = unique("slack:parent-");
+        let spawn = Spawn::new(&store, &principal, &parent, "late").await;
+        bind_sandbox(&store, &parent, None).await;
+        assert_eq!(
+            start(&store, &spawn, limits(4, 10)).await,
+            PeerSpawnAdmission::ParentUnbound
+        );
+        bind_sandbox(&store, &parent, Some("sbx-someone-else")).await;
+        assert_eq!(
+            start(&store, &spawn, limits(4, 10)).await,
+            PeerSpawnAdmission::ParentUnbound
+        );
+        assert!(
+            store
+                .find_peer_spawn(&parent, "late")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(briefs(&store, &spawn.child).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_admitted_request_writes_the_only_brief() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let principal = unique("prn_");
+        let parent = unique("slack:parent-");
+        let spawn = Spawn::new(&store, &principal, &parent, "brief").await;
+        // A brief an earlier, refused attempt left behind.
+        store
+            .append_messages(
+                &ThreadKey::parse(spawn.child.clone()).unwrap(),
+                &[brief("stale")],
+            )
+            .await
+            .unwrap();
+        started(start_with_brief(&store, &spawn, limits(4, 10), "admitted").await);
+        // A concurrent request with the same key and another brief loses, and
+        // writes nothing.
+        let rival = Spawn {
+            digest: "rival".to_owned(),
+            child: spawn.child.clone(),
+            ..Spawn::new(&store, &principal, &parent, "brief").await
+        };
+        assert_eq!(
+            start_with_brief(&store, &rival, limits(4, 10), "rival").await,
+            PeerSpawnAdmission::KeyConflict
+        );
+        assert_eq!(
+            briefs(&store, &spawn.child).await,
+            vec![json!([{ "type": "text", "text": "admitted" }])]
         );
     }
 }

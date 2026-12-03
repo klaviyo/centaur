@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { errorMessage } from "@/lib/api";
 
-import { updateSandboxAccess, type SandboxAccess } from "../api";
+import { updateSandboxAccess, type SandboxAccess, type SandboxAccessUpdate } from "../api";
 import type { SectionProps } from "./types";
 
 const REPO_CACHE_OPTIONS = [
@@ -121,15 +121,17 @@ export function SandboxAccessSection({ principal }: SectionProps) {
   }, [peersEnabled, getValues, setValue]);
 
   const onSubmit = form.handleSubmit(async (values) => {
-    // Turning spawning off keeps the stored limits, whatever the hidden
-    // fields hold, so a disable always saves.
-    const access = values.sandbox_peer_spawns_enabled
-      ? values
-      : {
-          ...values,
-          sandbox_peer_spawns_max_active: principal.sandbox_peer_spawns_max_active,
-          sandbox_peer_spawns_max_per_parent: principal.sandbox_peer_spawns_max_per_parent,
-        };
+    // Turning spawning off leaves the limits out, so a disable always saves
+    // (whatever the hidden fields hold) and never overwrites limits another
+    // operator saved since this page loaded.
+    const {
+      sandbox_peer_spawns_max_active: maxActive,
+      sandbox_peer_spawns_max_per_parent: maxPerParent,
+      ...rest
+    } = values;
+    const access: SandboxAccessUpdate = values.sandbox_peer_spawns_enabled
+      ? { ...rest, sandbox_peer_spawns_max_active: maxActive, sandbox_peer_spawns_max_per_parent: maxPerParent }
+      : rest;
     try {
       await updateSandboxAccess(queryClient, principal.id, access);
       toast.success("Updated sandbox access.");
