@@ -267,6 +267,17 @@ impl SessionRuntime {
             Some(input.principal),
         )
         .await?;
+        // The peer acts for the person whose turn spawned it, so its turn
+        // binds the same requester and gets their personal credentials (for
+        // example their GitHub OAuth token). Without this the peer's proxy
+        // has only the conversation principal's grants, and GitHub calls 401.
+        let mut execution_metadata = metadata;
+        if let Some(requester) = self
+            .parent_requester_foreign_id(input.parent_thread_key)
+            .await
+        {
+            execution_metadata["requester_principal_foreign_id"] = json!(requester);
+        }
         let message = SessionMessageInput {
             client_message_id: Some(PEER_BRIEF_MESSAGE_ID.to_owned()),
             role: MessageRole::User,
@@ -285,7 +296,7 @@ impl SessionRuntime {
                 child,
                 ExecuteSessionInput {
                     idempotency_key: Some(PEER_EXECUTION_IDEMPOTENCY_KEY.to_owned()),
-                    metadata: Some(metadata),
+                    metadata: Some(execution_metadata),
                     input_lines: vec![peer_input_line(child, &message, &message_id)],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
@@ -293,6 +304,46 @@ impl SessionRuntime {
             )
             .await?;
         Ok(execution.execution_id)
+    }
+}
+
+impl SessionRuntime {
+    /// The requester principal of the parent's running turn, as a foreign id
+    /// the peer's execution metadata can name. `None` when the parent has no
+    /// active turn, its turn has no requester, or the lookup fails; the peer
+    /// then runs on the conversation principal's grants alone.
+    async fn parent_requester_foreign_id(&self, parent: &ThreadKey) -> Option<String> {
+        let execution = match self.store.active_execution_for_thread(parent).await {
+            Ok(Some(execution)) => execution,
+            Ok(None) => return None,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_peer_requester_lookup_failed",
+                    parent_thread_key = %parent,
+                    %error,
+                    "failed to read the parent's active turn"
+                );
+                return None;
+            }
+        };
+        match self
+            .iron_control
+            .register_requester(parent.as_str(), Some(&execution.metadata), false)
+            .await
+        {
+            Ok(principal) => principal.and_then(|principal| principal.foreign_id),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_peer_requester_lookup_failed",
+                    parent_thread_key = %parent,
+                    %error,
+                    "failed to resolve the parent's requester"
+                );
+                None
+            }
+        }
     }
 }
 

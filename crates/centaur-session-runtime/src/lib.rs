@@ -15932,6 +15932,119 @@ mod adoption_tests {
         reset_test_store(&store).await;
     }
 
+    /// Resolves a requester only for the parent turn that names Slack user U1.
+    struct ParentRequesterRegistrar;
+
+    #[async_trait::async_trait]
+    impl SessionPrincipalRegistrar for ParentRequesterRegistrar {
+        async fn register_session(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Principal, IronControlError> {
+            Ok(test_principal("prn_test"))
+        }
+
+        async fn register_requester(
+            &self,
+            thread_key: &str,
+            metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Option<Principal>, IronControlError> {
+            let names_u1 = metadata
+                .and_then(|metadata| metadata.get("slack_user_id"))
+                .and_then(Value::as_str)
+                == Some("U1");
+            Ok(
+                (names_u1 && thread_key.starts_with("test:peer-parent-")).then(|| Principal {
+                    id: "prn_requester".to_owned(),
+                    foreign_id: Some("slack-user-t1-u1".to_owned()),
+                    name: "Requester".to_owned(),
+                    labels: BTreeMap::new(),
+                    sandbox_observability_enabled: true,
+                }),
+            )
+        }
+
+        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+            Ok(test_principal(principal))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_peer_binds_the_parent_turns_requester() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(backend, SandboxSpec::new("mock")),
+            ParentRequesterRegistrar,
+        );
+        let principal = format!("prn_{}", uuid::Uuid::new_v4().simple());
+
+        // A parent whose running turn was prompted by U1 hands that requester
+        // to its peer's turn.
+        let parent = peer_parent(&runtime, &principal).await;
+        store
+            .create_execution(&parent, None, json!({ "slack_user_id": "U1" }))
+            .await
+            .expect("parent turn");
+        let peer = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &parent,
+                    "with-requester",
+                    peer_limits(4, 10),
+                ))
+                .await
+                .expect("spawn peer"),
+        );
+        let execution = store
+            .active_execution_for_thread(&peer.thread_key)
+            .await
+            .unwrap()
+            .expect("peer turn");
+        assert_eq!(
+            execution.metadata["requester_principal_foreign_id"],
+            json!("slack-user-t1-u1")
+        );
+        assert_eq!(
+            execution.metadata["peer"]["parent_thread_key"],
+            json!(parent.as_str())
+        );
+
+        // Without a parent turn the peer runs on the conversation principal alone.
+        let idle_parent = peer_parent(&runtime, &principal).await;
+        let peer = spawned_peer(
+            runtime
+                .spawn_peer(spawn_input(
+                    &principal,
+                    &idle_parent,
+                    "no-requester",
+                    peer_limits(4, 10),
+                ))
+                .await
+                .expect("spawn peer"),
+        );
+        let execution = store
+            .active_execution_for_thread(&peer.thread_key)
+            .await
+            .unwrap()
+            .expect("peer turn");
+        assert!(
+            execution
+                .metadata
+                .get("requester_principal_foreign_id")
+                .is_none()
+        );
+        reset_test_store(&store).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_peer_start_releases_its_slot_and_a_retry_reuses_the_peer() {
         let Some(store) = test_store().await else {
