@@ -42,6 +42,9 @@ pub struct SpawnPeerInput<'a> {
     pub brief: &'a str,
     /// `None` runs the peer on the parent's harness.
     pub harness_type: Option<HarnessType>,
+    /// The peer's model (an id or harness alias). `None` uses the harness
+    /// default. A persona-pinned model still overrides it.
+    pub model: Option<&'a str>,
     pub limits: PeerSpawnLimits,
     /// The sandbox that asked, recorded on the peer for audit.
     pub sandbox_id: &'a str,
@@ -88,8 +91,21 @@ pub fn peer_thread_key(parent: &ThreadKey, idempotency_key: &str) -> ThreadKey {
         .expect("a prefixed hex digest is a valid thread key")
 }
 
-fn request_digest(name: Option<&str>, brief: &str, harness: &HarnessType) -> String {
-    let identity = json!([name, brief, harness.as_ref()]);
+/// The longest model id a spawn accepts.
+const MAX_MODEL_LEN: usize = 200;
+
+fn request_digest(
+    name: Option<&str>,
+    brief: &str,
+    harness: &HarnessType,
+    model: Option<&str>,
+) -> String {
+    // A spawn without a model keeps its pre-model digest, so replays of
+    // requests admitted before this field existed still match.
+    let identity = match model {
+        Some(model) => json!([name, brief, harness.as_ref(), model]),
+        None => json!([name, brief, harness.as_ref()]),
+    };
     hex::encode(Sha256::digest(identity.to_string().as_bytes()))
 }
 
@@ -125,6 +141,15 @@ impl SessionRuntime {
                 "brief must not be empty".to_owned(),
             ));
         }
+        if let Some(model) = input.model
+            && (model.is_empty()
+                || model.len() > MAX_MODEL_LEN
+                || model.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(SessionRuntimeError::BadRequest(format!(
+                "model must be 1 to {MAX_MODEL_LEN} bytes with no whitespace"
+            )));
+        }
         let parent = self.store.get_session(input.parent_thread_key).await?;
         let harness = input
             .harness_type
@@ -132,7 +157,7 @@ impl SessionRuntime {
             .unwrap_or_else(|| parent.harness_type.clone());
         self.admit_harness(&harness)?;
         let child = peer_thread_key(input.parent_thread_key, input.idempotency_key);
-        let digest = request_digest(input.name, input.brief, &harness);
+        let digest = request_digest(input.name, input.brief, &harness, input.model);
 
         let admission = self
             .store
@@ -258,6 +283,10 @@ impl SessionRuntime {
                 "sandbox_id": input.sandbox_id,
             }
         });
+        let mut execution_metadata = metadata.clone();
+        if let Some(model) = input.model {
+            execution_metadata["model"] = json!(model);
+        }
         self.create_or_get_session_with_principal(
             child,
             harness,
@@ -285,8 +314,8 @@ impl SessionRuntime {
                 child,
                 ExecuteSessionInput {
                     idempotency_key: Some(PEER_EXECUTION_IDEMPOTENCY_KEY.to_owned()),
-                    metadata: Some(metadata),
-                    input_lines: vec![peer_input_line(child, &message, &message_id)],
+                    metadata: Some(execution_metadata),
+                    input_lines: vec![peer_input_line(child, &message, &message_id, input.model)],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
                 },
@@ -317,8 +346,9 @@ fn peer_input_line(
     thread_key: &ThreadKey,
     message: &SessionMessageInput,
     message_id: &str,
+    model: Option<&str>,
 ) -> String {
-    json!({
+    let mut line = json!({
         "type": "user",
         "thread_key": thread_key.as_str(),
         "trace_metadata": {
@@ -330,6 +360,55 @@ fn peer_input_line(
             "role": message.role.as_ref(),
             "content": message.parts.clone(),
         },
-    })
-    .to_string()
+    });
+    if let Some(model) = model {
+        line["model"] = json!(model);
+    }
+    line.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brief() -> SessionMessageInput {
+        SessionMessageInput {
+            client_message_id: Some(PEER_BRIEF_MESSAGE_ID.to_owned()),
+            role: MessageRole::User,
+            parts: vec![json!({ "type": "text", "text": "brief" })],
+            metadata: json!({}),
+        }
+    }
+
+    #[test]
+    fn peer_input_line_carries_the_requested_model() {
+        let child = ThreadKey::parse("peer:abc".to_owned()).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(&peer_input_line(&child, &brief(), "m1", Some("sonnet"))).unwrap();
+        assert_eq!(line["model"], "sonnet");
+        assert_eq!(line["type"], "user");
+
+        let line: serde_json::Value =
+            serde_json::from_str(&peer_input_line(&child, &brief(), "m1", None)).unwrap();
+        assert!(line.get("model").is_none());
+    }
+
+    #[test]
+    fn request_digest_keeps_model_less_digests_and_separates_models() {
+        let harness = HarnessType::ClaudeCode;
+        let legacy = hex::encode(Sha256::digest(
+            json!([Some("p"), "b", harness.as_ref()])
+                .to_string()
+                .as_bytes(),
+        ));
+        assert_eq!(request_digest(Some("p"), "b", &harness, None), legacy);
+        assert_ne!(
+            request_digest(Some("p"), "b", &harness, Some("opus")),
+            legacy
+        );
+        assert_ne!(
+            request_digest(Some("p"), "b", &harness, Some("opus")),
+            request_digest(Some("p"), "b", &harness, Some("sonnet"))
+        );
+    }
 }

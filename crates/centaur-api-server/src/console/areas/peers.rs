@@ -43,8 +43,8 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
     )
 }
 
-/// A spawn request. It carries only the peer's content and the caller's
-/// idempotency key.
+/// A spawn request. It carries only the peer's content, its harness and
+/// model choice, and the caller's idempotency key.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SpawnPeerBody {
@@ -54,6 +54,9 @@ struct SpawnPeerBody {
     name: Option<String>,
     #[serde(default)]
     harness_type: Option<HarnessType>,
+    /// A model id or harness alias for the peer; blank means the default.
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +163,11 @@ async fn sandbox_spawn_peer(
                 .filter(|name| !name.is_empty()),
             brief: &body.brief,
             harness_type: body.harness_type,
+            model: body
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty()),
             limits: PeerSpawnLimits {
                 max_active_per_principal: i64::from(principal.sandbox_peer_spawns_max_active),
                 max_per_parent: i64::from(principal.sandbox_peer_spawns_max_per_parent),
