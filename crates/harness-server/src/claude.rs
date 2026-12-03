@@ -124,12 +124,17 @@ impl ClaudeEventNormalizer {
             return Vec::new();
         }
         let token_usage = event.token_usage();
+        let turn_total = matches!(event, AnthropicStreamEvent::Result { .. });
         let message_stop_reason = event.message_stop_reason().map(str::to_string);
         let mut out = Vec::new();
         self.track_background_agents(&event, &mut out);
         let normalized = self.inner.normalize(event);
         if let Some(usage) = token_usage {
-            out.push(NormalizedEvent::TokenUsage { usage });
+            out.push(if turn_total {
+                NormalizedEvent::TurnTokenUsage { usage }
+            } else {
+                NormalizedEvent::TokenUsage { usage }
+            });
         }
         if let Some(stop_reason) = message_stop_reason {
             self.flush_pending(Some(stop_reason), &mut out);
@@ -161,7 +166,7 @@ impl ClaudeEventNormalizer {
                 self.flush_pending(None, &mut out);
                 out.push(event);
             }
-            NormalizedEvent::TokenUsage { .. } => {}
+            NormalizedEvent::TokenUsage { .. } | NormalizedEvent::TurnTokenUsage { .. } => {}
             NormalizedEvent::Ignored => {}
             event => out.push(event),
         }
