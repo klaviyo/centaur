@@ -16537,6 +16537,59 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn coordinator_board_wake_dispatches_to_root_slack_thread() {
+        use tokio::io::AsyncBufReadExt;
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with(&store, backend);
+        let root = ThreadKey::parse("slack:Ccoord:12345.123456".to_owned()).unwrap();
+        runtime
+            .create_or_get_session_with_principal(
+                &root,
+                &HarnessType::ClaudeCode,
+                None,
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+                Some("prn_channel"),
+            )
+            .await
+            .unwrap();
+        let wake = format!("exe_{}", uuid::Uuid::new_v4().simple());
+        let request = json!({
+            "input_lines": [r#"{"type":"user","message":{"content":[{"type":"text","text":"HELP Q1"}]}}"#],
+            "idempotency_key": "board-wake:prior",
+        });
+        sqlx::query(
+            "insert into session_executions(execution_id,thread_key,status,idempotency_key,request) values($1,$2,'queued','board-wake:prior',$3)",
+        )
+        .bind(&wake)
+        .bind(root.as_str())
+        .bind(request)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        runtime.dispatch_board_wake(&root, &wake).await.unwrap();
+        let mut input = tokio::io::BufReader::new(stdin).lines();
+        let line = timeout(Duration::from_secs(5), input.next_line())
+            .await
+            .expect("coordinator sandbox received board wake")
+            .unwrap()
+            .unwrap();
+        assert!(line.contains("HELP Q1"));
+        stdout
+            .write_all(&completed_output_bytes("Triaged."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &root, "session.execution_completed").await;
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn parent_stop_interrupts_a_running_peer_and_waits_for_terminal_output() {
         use tokio::io::AsyncBufReadExt;
         let Some(store) = test_store().await else {

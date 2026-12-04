@@ -530,16 +530,19 @@ impl SessionRuntime {
     /// Wake admission and execution creation have already committed together.
     pub async fn dispatch_board_wake(
         &self,
-        child: &ThreadKey,
+        thread_key: &ThreadKey,
         execution_id: &str,
     ) -> Result<(), SessionRuntimeError> {
-        if self
-            .store
-            .is_admitted_peer_execution(child.as_str(), execution_id)
-            .await?
+        if is_peer_thread_key(thread_key)
+            && !self
+                .store
+                .is_admitted_peer_execution(thread_key.as_str(), execution_id)
+                .await?
         {
-            self.dispatch_queued_execution(child, execution_id).await?;
+            return Ok(());
         }
+        self.dispatch_queued_execution(thread_key, execution_id)
+            .await?;
         Ok(())
     }
 
