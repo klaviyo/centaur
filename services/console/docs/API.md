@@ -49,6 +49,7 @@ api-rs serves this API (`crates/centaur-api-server/src/console/README.md`):
 - [Skills](#skills)
 - [Proxies](#proxies)
 - [Proxy sync](#proxy-sync)
+- [Swarm boards](#swarm-boards)
 - [Console API](#console-api)
   - [Credentials and authorization](#credentials-and-authorization)
   - [Session endpoints](#session-endpoints)
@@ -61,6 +62,7 @@ api-rs serves this API (`crates/centaur-api-server/src/console/README.md`):
   - [System settings](#system-settings)
   - [Console scheduled tasks](#console-scheduled-tasks)
   - [Workflows](#workflows)
+  - [Console swarm boards](#console-swarm-boards)
   - [Console skills](#console-skills)
   - [Personal SSH key](#personal-ssh-key)
 
@@ -1793,6 +1795,61 @@ Notes on the proxy-sync payload, which differs from the REST representation:
 - Rules use `methods` here, versus `http_methods` in the REST API. Blank rule fields are omitted.
 - The top-level `rules`, `mcp`, and `ingest_token` fields the proxy also understands are intentionally omitted; iron-control has no models for them. Rules are carried per secret instead.
 
+## Swarm boards
+
+Read-only admin endpoints for listing Slack swarm coordination boards and dumping their derived item state, peers, parked waits, and ordered event log. Authenticated with a Console admin API key (`Authorization: Bearer iak_...`, capability `operator.api`). The Console SPA calls the exact same handlers and JSON schema under [`/api/v1/console/swarm_boards`](#console-swarm-boards). Sandbox tokens — including delegated admin sandbox JWTs — are rejected with `403` on both surfaces. Responses set `Cache-Control: no-store`. If the session database is unavailable, endpoints return `503` with `details.reason = "session_database_unavailable"`.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/api/v1/swarm_boards` | List boards that have at least one event or (for valid Slack thread parents) at least one spawned peer, ordered by `last_event_id` descending then `board` ascending (`last_event` is `null` for zero-event boards). Query params: `limit` (default `50`, max `200`), `page` (default `1`) or `offset` (non-negative, mutually exclusive with `page`), `before_event_id` + optional `before_board` (composite keyset cursor over `(last_event_id DESC, board ASC)`; pass both `next_before_event_id` and `next_before_board` to traverse across zero-event boards cleanly; when a cursor is supplied, `meta.total` and `meta.total_pages` reflect the boards remaining after the cursor), and `q` (case-insensitive substring match against board `thread_key`, event `item`/`author`/`author_name`, or spawned peer key/name). Returns `{ data: [...], meta: { page, limit, offset, total, total_pages, has_more, next_before_event_id, next_before_board } }`. |
+| `GET` | `/api/v1/swarm_boards/:board` | Read one board by its `thread_key` (for example `slack:C0123456789:1796123456.123456`; both raw colons and percent-encoded `slack%3AC0123456789%3A1796123456.123456` are accepted). Query params: `after_id` (default `0`, returns events with `id > after_id` in ascending `id` order), `limit` (default `100`, max `500`), and optional `kind`, `item`, and `author` filters. Returns `404` when the board has neither events nor (for a valid Slack thread key) spawned peers. |
+
+Valid `kind` values are `ADD`, `CLAIM`, `RELEASE`, `STATUS`, `HELP`, `DONE`, `FAIL`, `VERIFIED`, `FIX`, `START`, and `STOP`; any other non-empty `kind` returns `400`.
+
+Board detail returns:
+
+- Board metadata: `board`, `slack` (`{ channel, thread_ts, url }` or `null`, where `url` is `https://slack.com/archives/<channel>/p<ts_digits>`), `session_status`, `principal`, `created_at`, `updated_at`, `event_count`, `last_event_id`, `item_counts`, and `peer_counts`.
+- `items[]`: full board-derived item summaries (`item`, `status` in `open|claimed|done|failed|help`, `verified`, `owner`, `owner_name`, `event_count`, `first_event_id`, `last_event_id`, `last_kind`, `last_author`, `last_author_name`, `last_message`), always computed over the entire board regardless of event pagination or filters.
+- `authors[]`: distinct `{ author, author_name }` entries seen on the board.
+- `peers[]` and `waits[]`: spawned peers (`session_peer_spawns`) with their derived state (`running|parked|completed|failed|stopped|cancelled|reserved`, falling back to the raw spawn `state` such as `started` when no execution status is present), execution metadata, and active parked `swarm_board_waits` filters (`after_id`, `kind`, `item`, `next_check`, `registered_at`, matching `swarm_wakes` eligibility: current execution `completed`, `state = 'started'`, `not stop_requested`).
+- `events[]` and `page`: ordered `{ id, kind, item, author, author_name, message, slack_ts }` rows plus `{ after_id, limit, has_more, next_after_id }`. When `events` is non-empty, `next_after_id` is the last returned event ID (usable both for paging while `has_more` is `true` and for incremental tailing once `has_more` is `false`); when `events` is empty, `next_after_id` is `null`.
+
+### Examples (`curl`)
+
+List the most recent swarm boards:
+
+```bash
+curl -sS \
+  -H "Authorization: Bearer $CENTAUR_API_KEY" \
+  "https://console.example.com/api/v1/swarm_boards?limit=20"
+```
+
+Dump every message on a board from start to finish using `after_id` cursor pagination (with URL-encoded colons, failing nonzero on any HTTP or schema error):
+
+```bash
+BOARD="slack%3AC0123456789%3A1796123456.123456"
+AFTER=0
+while true; do
+  RESP=$(curl -fsS \
+    -H "Authorization: Bearer $CENTAUR_API_KEY" \
+    "https://console.example.com/api/v1/swarm_boards/${BOARD}?after_id=${AFTER}&limit=200") || exit 1
+  echo "$RESP" | jq -e '(.data.events | type == "array") and (.data.page.has_more | type == "boolean")' >/dev/null || exit 1
+  echo "$RESP" | jq -c '.data.events[]'
+  HAS_MORE=$(echo "$RESP" | jq -r '.data.page.has_more')
+  [ "$HAS_MORE" = "false" ] && break
+  NEXT=$(echo "$RESP" | jq -er '.data.page.next_after_id | numbers') || exit 1
+  AFTER="$NEXT"
+done
+```
+
+Filter events on a board by `kind` and `item` (raw colons also work):
+
+```bash
+curl -sS \
+  -H "Authorization: Bearer $CENTAUR_API_KEY" \
+  "https://console.example.com/api/v1/swarm_boards/slack:C0123456789:1796123456.123456?kind=HELP&item=Q1"
+```
+
 ## Console API
 
 Everything the operator console SPA calls lives under `/api/v1/console`. These endpoints take the console session
@@ -2395,6 +2452,15 @@ or unreadable workflow views return `503` with
 
 Debug values can include run input and results, which is why the dashboard is
 admin-only.
+
+### Console swarm boards
+
+Read-only admin views (`console.admin`) for the Console SPA's Swarms pages, serving the exact same query parameters, status codes, and JSON shapes as the bearer [Swarm boards](#swarm-boards) endpoints:
+
+| Method | Path | Notes |
+| ------ | ---- | ----- |
+| `GET` | `/api/v1/console/swarm_boards` | List swarm boards ordered by `last_event_id` descending. |
+| `GET` | `/api/v1/console/swarm_boards/:board` | Read board metadata, derived items, peers, parked waits, and cursor-paginated `events`. |
 
 ### Console skills
 

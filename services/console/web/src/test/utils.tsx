@@ -26,6 +26,7 @@ export function adminMe(overrides: Partial<Me> = {}): Me {
       api_keys: true,
       settings: true,
       workflows: true,
+      swarm_boards: true,
       integrations: true,
       skills: true,
       scheduled_tasks: true,

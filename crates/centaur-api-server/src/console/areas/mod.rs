@@ -22,6 +22,7 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = oauth::console(routes);
     let routes = admin::console(routes);
     let routes = automation::console(routes);
+    let routes = swarm_board::console(routes);
     auth_pages::console(routes)
 }
 
@@ -31,6 +32,7 @@ pub(crate) fn bearer(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = oauth::bearer(routes);
     let routes = admin::bearer(routes);
     let routes = automation::bearer(routes);
+    let routes = swarm_board::bearer(routes);
     auth_pages::bearer(routes)
 }
 

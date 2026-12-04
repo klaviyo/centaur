@@ -499,6 +499,22 @@ The workflow dashboard reads `centaur_readonly_workflow_runs` through
 the runtime pool (`AppState::pool()`). Force
 start calls the in-process `WorkflowRuntime` from `AppState::workflows()`; the
 old `CENTAUR_API_URL` TCP probe is gone.
+The Swarm Boards read-only admin views (`GET /api/v1/console/swarm_boards{,/{board}}`
+under `console.admin` and `GET /api/v1/swarm_boards{,/{board}}` under `operator.api`)
+also read the runtime pool (`AppState::pool()`) against `swarm_board_events`,
+`swarm_board_waits`, `session_peer_spawns`, `sessions`, and `session_executions`
+with zero schema changes. Example bearer `curl` usage:
+
+```bash
+# List recent boards
+curl -sS -H "Authorization: Bearer $CENTAUR_API_KEY" \
+  "https://console.example.com/api/v1/swarm_boards?limit=20"
+
+# Page events in order with after_id
+curl -sS -H "Authorization: Bearer $CENTAUR_API_KEY" \
+  "https://console.example.com/api/v1/swarm_boards/slack%3AC0123456789%3A1796123456.123456?after_id=0&limit=200"
+```
+
 `centaur-console-db` changes should stay additive so the turn path keeps
 compiling against the same functions.
 
