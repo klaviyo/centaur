@@ -847,6 +847,10 @@ struct SandboxTaskData {
     cron_expression: Option<Option<String>>,
     #[serde(default)]
     enabled: Option<bool>,
+    /// Whether a channel task's run posts a root message and runs in its Slack
+    /// thread. A personal task cannot enable it.
+    #[serde(default)]
+    slack_thread: Option<bool>,
     /// `data.owner`; `"me"` asks for a personal task. Left as a `Value` so a
     /// non-string owner is a 422, not a typed-request 400.
     #[serde(default)]
@@ -866,6 +870,7 @@ async fn sandbox_draft(
         enabled: data.enabled,
         delivery_channel: data.delivery_channel.clone(),
         cron_expression: data.cron_expression.clone(),
+        slack_thread: data.slack_thread,
     };
     match (personal, owner) {
         (true, db::TaskOwner::Author(author_id)) => {

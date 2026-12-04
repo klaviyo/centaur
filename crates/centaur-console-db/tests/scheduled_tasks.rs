@@ -650,3 +650,117 @@ async fn an_author_without_a_principal_cannot_run() {
     assert!(error.message.contains("no Console principal"), "{error:?}");
     assert!(starter.requests().is_empty());
 }
+
+#[tokio::test]
+async fn only_channel_tasks_run_in_their_own_slack_thread() {
+    use centaur_console_db::areas::automation::{
+        SLACK_THREAD_CHANNEL_ONLY, TaskDraft, TaskOwner, create_task, update_task,
+    };
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let (principal, foreign_id) = fixture.channel_principal(&channel).await;
+    let draft = |name: &str| TaskDraft {
+        name: Some(name.to_owned()),
+        prompt: Some("Coordinate the fixes.".to_owned()),
+        slack_thread: Some(true),
+        ..TaskDraft::default()
+    };
+
+    let personal = create_task(
+        &fixture.pool,
+        TaskOwner::Author(fixture.author),
+        TaskDraft {
+            delivery_channel: Some(Some(fixture.slack_id('U'))),
+            ..draft("Personal")
+        },
+    )
+    .await
+    .unwrap();
+    assert!(personal.task.is_none());
+    let errors: Vec<_> = personal
+        .errors
+        .entries()
+        .map(|(attribute, messages)| (attribute.to_owned(), messages.to_vec()))
+        .collect();
+    assert_eq!(
+        errors,
+        vec![(
+            "slack_thread".to_owned(),
+            vec![SLACK_THREAD_CHANNEL_ONLY.to_owned()]
+        )]
+    );
+
+    let saved = create_task(
+        &fixture.pool,
+        TaskOwner::Channel(principal),
+        draft("Threaded"),
+    )
+    .await
+    .unwrap()
+    .task
+    .unwrap();
+    assert!(saved.slack_thread);
+    let starter = Starter::ok();
+    scheduled_tasks::run_now(
+        &fixture.pool,
+        saved.id,
+        None,
+        at("2026-08-19T12:00:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    let input = &starter.requests()[0].input;
+    assert_eq!(input["slack_thread"], json!(true));
+    assert_eq!(input["principal"], json!(foreign_id));
+    assert_eq!(input["scheduled_task_name"], json!("Threaded"));
+
+    // Omitting the flag keeps it; turning it off drops it from the run input.
+    let kept = update_task(
+        &fixture.pool,
+        TaskOwner::Channel(principal),
+        saved.id,
+        TaskDraft {
+            prompt: Some("Coordinate the fixes again.".to_owned()),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .task
+    .unwrap();
+    assert!(kept.slack_thread);
+    let off = update_task(
+        &fixture.pool,
+        TaskOwner::Channel(principal),
+        saved.id,
+        TaskDraft {
+            slack_thread: Some(false),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .task
+    .unwrap();
+    assert!(!off.slack_thread);
+    let starter = Starter::ok();
+    scheduled_tasks::run_now(
+        &fixture.pool,
+        saved.id,
+        None,
+        at("2026-08-19T12:10:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    assert!(starter.requests()[0].input.get("slack_thread").is_none());
+}

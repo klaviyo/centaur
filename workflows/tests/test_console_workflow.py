@@ -407,3 +407,94 @@ def test_handler_rejects_missing_required_input_before_starting_an_agent():
     assert context.agent_calls == []
     assert context.step_calls == []
     assert context.slack_calls == []
+
+
+THREAD_PARAMS = {
+    "prompt": "Brief the channel and start the swarm",
+    "principal": "slack-channel-C0CPD4C3HNC",
+    "channel": "C0CPD4C3HNC",
+    "scheduled_task_id": "tsk_123",
+    "scheduled_task_name": "Support fixes",
+    "slack_thread": True,
+}
+
+
+def test_handler_runs_a_slack_thread_task_in_its_own_thread():
+    context = FakeContext()
+    footer = console_workflow.SCHEDULED_TASK_FOOTER_FALLBACK
+    root_body = "*Support fixes* is running. Results and updates follow in this thread."
+
+    result = asyncio.run(console_workflow.handler(dict(THREAD_PARAMS), context))
+
+    assert context.step_calls == ["post_thread_root", *ACTION_STEPS]
+    assert context.slack_calls[0] == (
+        "C0CPD4C3HNC",
+        f"{root_body}\n\n{footer}",
+        {
+            "mrkdwn": True,
+            "client_msg_id": "task-456:slack:root",
+            "blocks": scheduled_task_blocks(root_body, footer),
+        },
+    )
+    prompt, kwargs = context.agent_calls[0]
+    assert kwargs["thread_key"] == "slack:C0CPD4C3HNC:123.1"
+    assert "Slack thread C0CPD4C3HNC / 123.1" in prompt
+    assert prompt.endswith(console_workflow.SLACK_MRKDWN_INSTRUCTIONS)
+    assert context.slack_calls[1] == (
+        "C0CPD4C3HNC",
+        f"Daily summary\n\n{footer}",
+        slack_args(
+            0,
+            thread_ts="123.1",
+            blocks=scheduled_task_blocks("Daily summary", footer),
+        ),
+    )
+    assert len(context.slack_calls) == 2
+    assert result["delivery"]["thread_ts"] == "123.1"
+
+
+def test_handler_threads_every_chunk_of_a_long_slack_thread_result():
+    response_text = "y" * (console_workflow.SLACK_MESSAGE_CHUNK_MAX_LENGTH * 2 + 25)
+    context = FakeContext(result_text=response_text)
+
+    asyncio.run(console_workflow.handler(dict(THREAD_PARAMS), context))
+
+    assert context.step_calls == [
+        "post_thread_root",
+        *ACTION_STEPS,
+        "post_result_reply_1",
+        "post_result_reply_2",
+    ]
+    assert "thread_ts" not in context.slack_calls[0][2]
+    assert all(call[2]["thread_ts"] == "123.1" for call in context.slack_calls[1:])
+
+
+def test_handler_posts_the_thread_root_once_across_retries():
+    context = FakeContext()
+
+    asyncio.run(console_workflow.handler(dict(THREAD_PARAMS), context))
+    asyncio.run(console_workflow.handler(dict(THREAD_PARAMS), context))
+
+    assert len(context.slack_calls) == 2
+    assert len(context.agent_calls) == 1
+
+
+def test_handler_keeps_the_root_but_skips_the_result_on_no_update_in_a_thread():
+    context = FakeContext(result_text="Nothing qualified. NO_UPDATE")
+
+    result = asyncio.run(console_workflow.handler(dict(THREAD_PARAMS), context))
+
+    assert context.step_calls == ["post_thread_root", "agent_result"]
+    assert len(context.slack_calls) == 1
+    assert result["delivery"] is None
+
+
+def test_handler_ignores_a_non_boolean_slack_thread_flag():
+    context = FakeContext()
+
+    asyncio.run(
+        console_workflow.handler({**THREAD_PARAMS, "slack_thread": "true"}, context)
+    )
+
+    assert context.step_calls == ACTION_STEPS
+    assert "thread_key" not in context.agent_calls[0][1]

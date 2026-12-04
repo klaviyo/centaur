@@ -31,6 +31,12 @@ Format the final response for Slack using Slack mrkdwn, not standard Markdown.
 Use *bold*, _italics_, ~strikethrough~, `inline code`, and <https://example.com|link text>.
 Use bold text instead of Markdown headings and lists instead of Markdown tables.
 Return only the message that should be posted to Slack."""
+SLACK_THREAD_ROOT_TEXT = (
+    "*{name}* is running. Results and updates follow in this thread."
+)
+SLACK_THREAD_INSTRUCTIONS = """\
+This run is rooted in Slack thread {channel} / {thread_ts}, and your final response is posted there as a reply.
+Swarm board events for this session mirror into that thread."""
 
 
 def _required_string(params: Any, key: str) -> str:
@@ -47,7 +53,10 @@ async def _deliver_to_slack(
     channel: str,
     text: str,
     slack_user_id: str,
+    thread_ts: str | None = None,
 ) -> Any:
+    """Post the result, threading long results under the first message, or
+    every chunk under `thread_ts` when the run has its own thread."""
     footer = _scheduled_task_footer(slack_user_id)
     footer_suffix = f"\n\n{footer}"
     body_limit = SLACK_MESSAGE_MAX_LENGTH - len(footer_suffix)
@@ -69,6 +78,22 @@ async def _deliver_to_slack(
         if index == len(chunks) - 1:
             args["blocks"] = _scheduled_task_blocks(final_body, footer)
         return args
+
+    if thread_ts is not None:
+        replies = []
+        for index, chunk in enumerate(chunks):
+            name = "post_result" if index == 0 else f"post_result_reply_{index}"
+            reply = await ctx.step(
+                name,
+                lambda chunk=chunk, index=index: ctx.post_to_slack(
+                    channel,
+                    chunk,
+                    thread_ts=thread_ts,
+                    **message_args(index),
+                ),
+            )
+            replies.append(reply)
+        return {"thread_ts": thread_ts, "replies": replies}
 
     root = await ctx.step(
         "post_result",
@@ -142,10 +167,44 @@ def _split_slack_text(text: str, limit: int) -> list[str]:
     return chunks
 
 
-def _prompt_for_slack(prompt: str) -> str:
+async def _post_thread_root(
+    ctx: Any,
+    channel: str,
+    name: str,
+    slack_user_id: str,
+) -> tuple[str, str]:
+    """Post the run's top-level message once and return its channel and ts."""
+    footer = _scheduled_task_footer(slack_user_id)
+    body = SLACK_THREAD_ROOT_TEXT.format(name=name or "Scheduled task")
+    root = await ctx.step(
+        "post_thread_root",
+        lambda: ctx.post_to_slack(
+            channel,
+            f"{body}\n\n{footer}",
+            mrkdwn=True,
+            client_msg_id=f"{ctx.task_id}:slack:root",
+            blocks=_scheduled_task_blocks(body, footer),
+        ),
+    )
+    if not isinstance(root, dict):
+        raise RuntimeError("Slack thread root did not return a result object")
+    thread_ts = str(root.get("ts") or "").strip()
+    if not thread_ts:
+        raise RuntimeError("Slack thread root did not return a message timestamp")
+    return str(root.get("channel") or channel).strip(), thread_ts
+
+
+def _prompt_for_slack(prompt: str, thread: tuple[str, str] | None = None) -> str:
+    thread_instructions = (
+        SLACK_THREAD_INSTRUCTIONS.format(channel=thread[0], thread_ts=thread[1])
+        + "\n\n"
+        if thread
+        else ""
+    )
     return (
         f"{SCHEDULED_TASK_EXECUTION_INSTRUCTIONS}\n\n"
         f"Task to execute:\n{prompt}\n\n"
+        f"{thread_instructions}"
         f"{SLACK_MRKDWN_INSTRUCTIONS}"
     )
 
@@ -156,18 +215,30 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     channel = _required_string(params, "channel")
     scheduled_task_id = _required_string(params, "scheduled_task_id")
     slack_user_id = str(params.get("slack_user_id") or "").strip()
+    task_name = str(params.get("scheduled_task_name") or "")
+    # A channel task can run in its own thread, as a normal Slack thread
+    # session the swarm board accepts, instead of a workflow-owned one.
+    thread = (
+        await _post_thread_root(ctx, channel, task_name, slack_user_id)
+        if params.get("slack_thread") is True
+        else None
+    )
+    turn_options: dict[str, Any] = {}
+    if thread:
+        turn_options["thread_key"] = f"slack:{thread[0]}:{thread[1]}"
 
     async def run_agent() -> dict[str, str]:
         message_id = f"absurd-workflow:{ctx.task_id}:1:user"
         result = await ctx.agent_turn(
-            _prompt_for_slack(prompt),
+            _prompt_for_slack(prompt, thread),
             principal=principal,
             message_id=message_id,
             idempotency_key=f"absurd-workflow-agent-turn:{message_id}",
             metadata={
                 "scheduled_task_id": scheduled_task_id,
-                "scheduled_task_name": str(params.get("scheduled_task_name") or ""),
+                "scheduled_task_name": task_name,
             },
+            **turn_options,
         )
         return {
             "execution_id": str(result.get("execution_id") or ""),
@@ -189,9 +260,10 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
 
     delivery = await _deliver_to_slack(
         ctx,
-        channel,
+        thread[0] if thread else channel,
         response_text,
         slack_user_id,
+        thread[1] if thread else None,
     )
 
     return {

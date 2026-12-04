@@ -49,7 +49,8 @@ const DESTINATION_UNAVAILABLE: &str =
     "Slack delivery destination is no longer available to the task owner";
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
-     cron_expression, timezone, enabled, next_run_at AT TIME ZONE 'UTC' AS next_run_at";
+     cron_expression, timezone, enabled, slack_thread, \
+     next_run_at AT TIME ZONE 'UTC' AS next_run_at";
 
 /// A workflow run to start for one occurrence of a task.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +108,7 @@ struct Task {
     cron_expression: Option<String>,
     timezone: String,
     enabled: bool,
+    slack_thread: bool,
     next_run_at: Option<DateTime<Utc>>,
 }
 
@@ -303,6 +305,11 @@ async fn run_input(
             return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
         }
         input.insert("principal".to_owned(), json!(foreign_id));
+        // Only a channel task runs in its own Slack thread: the swarm board
+        // needs the channel's principal to own the thread it is rooted in.
+        if task.slack_thread {
+            input.insert("slack_thread".to_owned(), json!(true));
+        }
     } else if let Some(author_id) = task.author_id {
         let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
             .bind(author_id)
@@ -417,6 +424,7 @@ async fn lock_task(connection: &mut PgConnection, id: i64, lock: &str) -> Result
         cron_expression: row.try_get("cron_expression")?,
         timezone: row.try_get("timezone")?,
         enabled: row.try_get("enabled")?,
+        slack_thread: row.try_get("slack_thread")?,
         next_run_at: row
             .try_get::<Option<OffsetDateTime>, _>("next_run_at")?
             .map(to_chrono),
