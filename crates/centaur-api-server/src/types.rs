@@ -1,6 +1,6 @@
 use axum::response::sse::Event;
 use centaur_session_core::{HarnessType, Session, SessionEvent, SessionMessageInput, ThreadKey};
-use centaur_session_runtime::{SESSION_OUTPUT_LINE_EVENT, SteeringOutcome};
+use centaur_session_runtime::{SESSION_OUTPUT_LINE_EVENT, SandboxFilesBody, SteeringOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -152,6 +152,34 @@ pub struct EventsQuery {
     pub execution_id: Option<String>,
 }
 
+/// `GET /api/session/{thread_key}/sandbox/entries`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SandboxEntriesQuery {
+    /// A directory relative to the agent home. Empty or omitted lists the
+    /// readable roots.
+    #[serde(default)]
+    pub path: String,
+}
+
+/// `GET /api/session/{thread_key}/sandbox/file`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SandboxFileQuery {
+    #[serde(default)]
+    pub path: String,
+    /// Parsed by the handler so a malformed value gets the
+    /// `invalid_max_bytes` code instead of a generic query rejection.
+    pub max_bytes: Option<String>,
+}
+
+/// A sandbox files response: the session's sandbox and the helper's result.
+#[derive(Clone, Debug, Serialize)]
+pub struct SandboxFilesResponse {
+    pub ok: bool,
+    pub sandbox_id: String,
+    #[serde(flatten)]
+    pub body: SandboxFilesBody,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ListWorkflowRunsQuery {
     pub limit: Option<i64>,
@@ -263,4 +291,48 @@ pub enum SessionEventConversionError {
     OutputLinePayload { event_id: i64 },
     #[error("failed to serialize session event {event_id} payload as SSE JSON: {source}")]
     JsonData { event_id: i64, source: axum::Error },
+}
+
+#[cfg(test)]
+mod tests {
+    use centaur_session_runtime::{SandboxEntries, SandboxFilesBody, SandboxGitStatus};
+    use serde_json::json;
+
+    use super::SandboxFilesResponse;
+
+    #[test]
+    fn sandbox_files_responses_flatten_the_result() {
+        let response = SandboxFilesResponse {
+            ok: true,
+            sandbox_id: "sandbox-1".to_owned(),
+            body: SandboxFilesBody::Entries(SandboxEntries {
+                path: "workspace".to_owned(),
+                entries: Vec::new(),
+                truncated: false,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            json!({
+                "ok": true,
+                "sandbox_id": "sandbox-1",
+                "path": "workspace",
+                "entries": [],
+                "truncated": false,
+            })
+        );
+
+        let response = SandboxFilesResponse {
+            ok: true,
+            sandbox_id: "sandbox-1".to_owned(),
+            body: SandboxFilesBody::GitStatus(SandboxGitStatus {
+                repos: Vec::new(),
+                truncated: true,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            json!({ "ok": true, "sandbox_id": "sandbox-1", "repos": [], "truncated": true })
+        );
+    }
 }

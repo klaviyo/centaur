@@ -21,8 +21,10 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use centaur_session_core::{ChatDestination, ThreadKey};
 use centaur_session_runtime::{
-    ExecuteSessionInput, HarnessConflictPolicy, SandboxRuntime, SessionPrincipalRegistrar,
-    SessionRuntime, SessionRuntimeError,
+    ExecuteSessionInput, HarnessConflictPolicy, SANDBOX_FILES_DEFAULT_MAX_BYTES,
+    SANDBOX_FILES_MAX_BYTES, SandboxFilesError, SandboxFilesRequest, SandboxRuntime,
+    SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError,
+    validate_sandbox_files_max_bytes,
 };
 use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use centaur_telemetry::{
@@ -59,8 +61,8 @@ use crate::{
         DiscordThreadContext, EmitWorkflowEventRequest, EventsQuery, ExecuteSessionRequest,
         ExecuteSessionResponse, GithubThreadContext, InterruptSessionExecutionRequest,
         InterruptSessionExecutionResponse, LinearThreadContext, ListWorkflowRunsQuery,
-        OnHarnessConflict, SessionContextResponse, SessionSseEvent, SlackThreadContext,
-        stream_error_sse,
+        OnHarnessConflict, SandboxEntriesQuery, SandboxFileQuery, SandboxFilesResponse,
+        SessionContextResponse, SessionSseEvent, SlackThreadContext, stream_error_sse,
     },
 };
 
@@ -328,6 +330,21 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
                 (Method::GET, Capability::SessionsRead),
                 (Method::HEAD, Capability::SessionsRead),
             ],
+        )
+        .methods(
+            "/api/session/{thread_key}/sandbox/entries",
+            get(get_sandbox_entries),
+            [(Method::GET, Capability::SessionsRead)],
+        )
+        .methods(
+            "/api/session/{thread_key}/sandbox/file",
+            get(get_sandbox_file),
+            [(Method::GET, Capability::SessionsRead)],
+        )
+        .methods(
+            "/api/session/{thread_key}/sandbox/git-status",
+            get(get_sandbox_git_status),
+            [(Method::GET, Capability::SessionsRead)],
         )
         .methods(
             "/api/session/{thread_key}/pause",
@@ -1191,6 +1208,113 @@ where
     )
 }
 
+/// List a directory in the session's running sandbox. Never starts, resumes,
+/// or records activity on the sandbox.
+async fn get_sandbox_entries(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    Path(raw_thread_key): Path<String>,
+    Query(query): Query<SandboxEntriesQuery>,
+) -> Result<Json<SandboxFilesResponse>, ApiError> {
+    inspect_sandbox_files(
+        &state,
+        &caller,
+        raw_thread_key,
+        SandboxFilesRequest::Entries { path: query.path },
+    )
+    .await
+}
+
+/// Read a file from the session's running sandbox.
+async fn get_sandbox_file(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    Path(raw_thread_key): Path<String>,
+    Query(query): Query<SandboxFileQuery>,
+) -> Result<Json<SandboxFilesResponse>, ApiError> {
+    let thread_key = authorize_sandbox_files_read(&state, &caller, raw_thread_key).await?;
+    let max_bytes = parse_sandbox_file_max_bytes(query.max_bytes.as_deref())?;
+    run_sandbox_files(
+        &state,
+        &thread_key,
+        SandboxFilesRequest::File {
+            path: query.path,
+            max_bytes,
+        },
+    )
+    .await
+}
+
+/// Summarize Git status for the workspace and branch clones in the
+/// session's running sandbox.
+async fn get_sandbox_git_status(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    Path(raw_thread_key): Path<String>,
+) -> Result<Json<SandboxFilesResponse>, ApiError> {
+    inspect_sandbox_files(
+        &state,
+        &caller,
+        raw_thread_key,
+        SandboxFilesRequest::GitStatus,
+    )
+    .await
+}
+
+async fn inspect_sandbox_files(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+    raw_thread_key: String,
+    request: SandboxFilesRequest,
+) -> Result<Json<SandboxFilesResponse>, ApiError> {
+    let thread_key = authorize_sandbox_files_read(state, caller, raw_thread_key).await?;
+    run_sandbox_files(state, &thread_key, request).await
+}
+
+/// The same checks as every other session read: a valid thread key, the
+/// principal owner when the caller is principal-bound, and the named-bot
+/// rule. API clients are also confined to their namespace by the router.
+async fn authorize_sandbox_files_read(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+    raw_thread_key: String,
+) -> Result<ThreadKey, ApiError> {
+    let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let runtime = state.runtime()?;
+    authorize_principal_session_read(&runtime, caller, &thread_key).await?;
+    SessionTarget::from_thread_key(&thread_key).admit_read(caller)?;
+    Ok(thread_key)
+}
+
+async fn run_sandbox_files(
+    state: &AppState,
+    thread_key: &ThreadKey,
+    request: SandboxFilesRequest,
+) -> Result<Json<SandboxFilesResponse>, ApiError> {
+    let output = state
+        .runtime()?
+        .inspect_sandbox_files(thread_key, request)
+        .await?;
+    Ok(Json(SandboxFilesResponse {
+        ok: true,
+        sandbox_id: output.sandbox_id,
+        body: output.body,
+    }))
+}
+
+fn parse_sandbox_file_max_bytes(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(SANDBOX_FILES_DEFAULT_MAX_BYTES);
+    };
+    let max_bytes = raw.parse::<usize>().map_err(|_| {
+        SandboxFilesError::InvalidMaxBytes(format!(
+            "max_bytes must be between 1 and {SANDBOX_FILES_MAX_BYTES}"
+        ))
+    })?;
+    validate_sandbox_files_max_bytes(max_bytes)?;
+    Ok(max_bytes)
+}
+
 async fn authorize_principal_session_read(
     runtime: &SessionRuntime,
     caller: &AuthenticatedCaller,
@@ -1227,9 +1351,32 @@ mod session_authorization_tests {
     use std::collections::BTreeSet;
 
     use super::{
-        CallerClass, LINEARBOT_IDENTITY, caller_may_start_workflow, principal_subject_owns_session,
-        sanitize_execute_metadata,
+        CallerClass, LINEARBOT_IDENTITY, caller_may_start_workflow, parse_sandbox_file_max_bytes,
+        principal_subject_owns_session, sanitize_execute_metadata,
     };
+    use crate::ApiError;
+    use centaur_session_runtime::SandboxFilesError;
+
+    #[test]
+    fn sandbox_file_max_bytes_defaults_and_is_bounded() {
+        assert_eq!(parse_sandbox_file_max_bytes(None).unwrap(), 1_048_576);
+        assert_eq!(parse_sandbox_file_max_bytes(Some("1")).unwrap(), 1);
+        assert_eq!(
+            parse_sandbox_file_max_bytes(Some("2097152")).unwrap(),
+            2_097_152
+        );
+        for raw in ["0", "2097153", "-1", "abc", "", "1.5"] {
+            assert!(
+                matches!(
+                    parse_sandbox_file_max_bytes(Some(raw)),
+                    Err(ApiError::SandboxFiles(SandboxFilesError::InvalidMaxBytes(
+                        _
+                    )))
+                ),
+                "{raw:?}"
+            );
+        }
+    }
     use serde_json::json;
 
     #[test]

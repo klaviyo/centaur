@@ -37,9 +37,9 @@ use centaur_sandbox_core::{Mount, MountKind, ResourceRequirements, SandboxSpec};
 use centaur_sandbox_manager::{SandboxReaperConfig, WarmPoolConfig};
 use centaur_session_core::{HarnessType, SandboxRepoCacheAccess};
 use centaur_session_runtime::{
-    BrainClient, LinkedRequesterPolicy, PersonaRegistry, SandboxCapacityConfig,
-    SandboxWorkloadMode, SessionEventRetentionConfig, SessionPrincipalAdmission,
-    SessionSandboxCleanupConfig, TurnTokenSigner, WarmPoolTarget,
+    BrainClient, LinkedRequesterPolicy, PersonaRegistry, SandboxCapacityConfig, SandboxExecOutput,
+    SandboxExecRequest, SandboxWorkloadMode, SessionEventRetentionConfig,
+    SessionPrincipalAdmission, SessionSandboxCleanupConfig, TurnTokenSigner, WarmPoolTarget,
 };
 use centaur_session_sqlx::TextSearchBackend;
 use centaur_workflows::{
@@ -1553,10 +1553,31 @@ impl SandboxArgs {
                 "drained sandboxes with stale pod identity or agent security contexts before enabling reuse"
             );
         }
-        Ok(SandboxRuntime::backend_with_workload(
-            backend,
-            self.container_workload_mode()?,
-        ))
+        let exec_backend = backend.clone();
+        Ok(
+            SandboxRuntime::backend_with_workload(backend, self.container_workload_mode()?)
+                .with_sandbox_exec(move |id, request: SandboxExecRequest| {
+                    let backend = exec_backend.clone();
+                    async move {
+                        let output = backend
+                            .exec_bounded(
+                                &id,
+                                request.command,
+                                request.stdout_max_bytes,
+                                request.stderr_max_bytes,
+                            )
+                            .await?;
+                        Ok(SandboxExecOutput {
+                            exit_code: output.exit_code,
+                            failure: output.failure,
+                            stdout: output.stdout,
+                            stdout_truncated: output.stdout_truncated,
+                            stderr: output.stderr,
+                            stderr_truncated: output.stderr_truncated,
+                        })
+                    }
+                }),
+        )
     }
 
     fn brain_url(&self) -> Option<String> {

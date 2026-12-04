@@ -23,7 +23,7 @@ use kube::api::{
 };
 use kube::{Api, Client, Error, Resource};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep};
 
@@ -928,6 +928,140 @@ impl SandboxBackend for AgentSandboxBackend {
             .await?;
         self.wait_until_running(id).await
     }
+}
+
+/// Output of a one-shot pod exec whose stdout and stderr were read with limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundedExecOutput {
+    /// The process exit code, when Kubernetes reported one.
+    pub exit_code: Option<i32>,
+    /// The Kubernetes status message for a failure without an exit code.
+    pub failure: Option<String>,
+    pub stdout: Vec<u8>,
+    /// True when stdout exceeded its limit and the rest was discarded.
+    pub stdout_truncated: bool,
+    pub stderr: Vec<u8>,
+    pub stderr_truncated: bool,
+}
+
+impl AgentSandboxBackend {
+    /// Run `command` in the agent container through a one-shot pod exec.
+    ///
+    /// The exec has no stdin and no TTY. It never changes the sandbox's
+    /// lifecycle or activity: callers must confirm the sandbox is running
+    /// first. Output beyond each limit is drained and discarded so a noisy
+    /// command cannot exhaust api-rs memory or stall the exec stream.
+    pub async fn exec_bounded(
+        &self,
+        id: &SandboxId,
+        command: Vec<String>,
+        stdout_max_bytes: usize,
+        stderr_max_bytes: usize,
+    ) -> SandboxResult<BoundedExecOutput> {
+        let params = AttachParams::default()
+            .container(self.config.container_name.clone())
+            .stdin(false)
+            .stdout(true)
+            .stderr(true)
+            .tty(false)
+            .max_stdout_buf_size(ATTACH_STREAM_BUF_SIZE);
+        let mut process = self
+            .pods()
+            .exec(id.as_str(), command, &params)
+            .await
+            .map_err(|error| map_kube_error("exec in sandbox pod", error))?;
+        let mut stdout = process
+            .stdout()
+            .ok_or_else(|| SandboxError::io("exec stdout was not attached"))?;
+        let mut stderr = process
+            .stderr()
+            .ok_or_else(|| SandboxError::io("exec stderr was not attached"))?;
+        let status = process
+            .take_status()
+            .ok_or_else(|| SandboxError::io("exec status was not attached"))?;
+
+        let mut output = BoundedExecOutput::default();
+        let (stdout_result, stderr_result, status) = tokio::join!(
+            read_stream_bounded(&mut stdout, &mut output.stdout, stdout_max_bytes),
+            read_stream_bounded(&mut stderr, &mut output.stderr, stderr_max_bytes),
+            status,
+        );
+        output.stdout_truncated = stdout_result
+            .map_err(|error| SandboxError::io_source("read sandbox exec stdout", error))?;
+        output.stderr_truncated = stderr_result
+            .map_err(|error| SandboxError::io_source("read sandbox exec stderr", error))?;
+        process
+            .join()
+            .await
+            .map_err(|error| SandboxError::backend_source("join sandbox exec", error))?;
+        let (exit_code, failure) = exec_exit_status(status.as_ref());
+        output.exit_code = exit_code;
+        output.failure = failure;
+        Ok(output)
+    }
+}
+
+/// Map the exec status Kubernetes sends on its error channel to an exit code.
+/// Success has no status details; a non-zero exit reports `NonZeroExitCode`
+/// with the code as an `ExitCode` cause. Anything else, such as a command the
+/// runtime could not start, is returned as a failure message.
+fn exec_exit_status(
+    status: Option<&k8s_openapi::apimachinery::pkg::apis::meta::v1::Status>,
+) -> (Option<i32>, Option<String>) {
+    let Some(status) = status else {
+        return (None, Some("exec ended without a status".to_owned()));
+    };
+    if status.status.as_deref() == Some("Success") {
+        return (Some(0), None);
+    }
+    if status.reason.as_deref() == Some("NonZeroExitCode") {
+        let code = status
+            .details
+            .as_ref()
+            .and_then(|details| details.causes.as_ref())
+            .and_then(|causes| {
+                causes
+                    .iter()
+                    .find(|cause| cause.reason.as_deref() == Some("ExitCode"))
+            })
+            .and_then(|cause| cause.message.as_deref())
+            .and_then(|message| message.trim().parse::<i32>().ok());
+        if let Some(code) = code {
+            return (Some(code), None);
+        }
+    }
+    let message = status
+        .message
+        .clone()
+        .unwrap_or_else(|| "exec failed without a message".to_owned());
+    // A missing executable is reported as a runtime error, not an exit code.
+    if message.contains("executable file not found")
+        || message.contains("no such file or directory")
+    {
+        return (Some(127), Some(message));
+    }
+    (None, Some(message))
+}
+
+/// Read `reader` to its end, keeping at most `max_bytes`. Returns whether the
+/// stream exceeded the limit. The remainder is drained so the writer is never
+/// blocked on a full pipe.
+pub async fn read_stream_bounded(
+    reader: &mut (impl AsyncRead + Unpin),
+    retained: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    let retained_limit = max_bytes.saturating_add(1) as u64;
+    (&mut *reader)
+        .take(retained_limit)
+        .read_to_end(retained)
+        .await?;
+    let exceeded = retained.len() > max_bytes;
+    if exceeded {
+        retained.truncate(max_bytes);
+    }
+    tokio::io::copy(reader, &mut tokio::io::sink()).await?;
+    Ok(exceeded)
 }
 
 fn sandbox_pause_patch(paused_at: jiff::Timestamp) -> Value {
@@ -2704,5 +2838,98 @@ mod tests {
                 .iter()
                 .any(|mount| mount["mountPath"] == "/home/agent/state")
         );
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Status, StatusCause, StatusDetails};
+    use tokio::io::AsyncWriteExt;
+
+    use super::{exec_exit_status, read_stream_bounded};
+
+    fn exit_status(code: &str) -> Status {
+        Status {
+            status: Some("Failure".to_owned()),
+            reason: Some("NonZeroExitCode".to_owned()),
+            message: Some(format!(
+                "command terminated with non-zero exit code: {code}"
+            )),
+            details: Some(StatusDetails {
+                causes: Some(vec![StatusCause {
+                    reason: Some("ExitCode".to_owned()),
+                    message: Some(code.to_owned()),
+                    field: None,
+                }]),
+                ..StatusDetails::default()
+            }),
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn exec_status_maps_success_and_exit_codes() {
+        let success = Status {
+            status: Some("Success".to_owned()),
+            ..Status::default()
+        };
+        assert_eq!(exec_exit_status(Some(&success)), (Some(0), None));
+        assert_eq!(exec_exit_status(Some(&exit_status("1"))), (Some(1), None));
+        assert_eq!(
+            exec_exit_status(Some(&exit_status("127"))),
+            (Some(127), None)
+        );
+    }
+
+    #[test]
+    fn exec_status_treats_a_missing_executable_as_exit_127() {
+        let missing = Status {
+            status: Some("Failure".to_owned()),
+            message: Some(
+                "OCI runtime exec failed: exec: \"/usr/local/bin/centaur-sandbox-files\": stat /usr/local/bin/centaur-sandbox-files: no such file or directory"
+                    .to_owned(),
+            ),
+            ..Status::default()
+        };
+        assert_eq!(exec_exit_status(Some(&missing)).0, Some(127));
+
+        let other = Status {
+            status: Some("Failure".to_owned()),
+            message: Some("container not found".to_owned()),
+            ..Status::default()
+        };
+        assert_eq!(
+            exec_exit_status(Some(&other)),
+            (None, Some("container not found".to_owned()))
+        );
+        assert_eq!(exec_exit_status(None).0, None);
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_read_caps_retained_bytes_and_drains_the_stream() {
+        let (mut writer, mut reader) = tokio::io::duplex(4);
+        let write = tokio::spawn(async move {
+            writer.write_all(b"abcdefghijkl").await.unwrap();
+        });
+        let mut retained = Vec::new();
+
+        let exceeded = read_stream_bounded(&mut reader, &mut retained, 3)
+            .await
+            .unwrap();
+        write.await.unwrap();
+
+        assert!(exceeded);
+        assert_eq!(retained, b"abc");
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_read_keeps_output_within_the_limit() {
+        let mut reader: &[u8] = b"abc";
+        let mut retained = Vec::new();
+        let exceeded = read_stream_bounded(&mut reader, &mut retained, 3)
+            .await
+            .unwrap();
+        assert!(!exceeded);
+        assert_eq!(retained, b"abc");
     }
 }

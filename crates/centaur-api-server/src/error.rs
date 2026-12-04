@@ -4,7 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use centaur_session_core::ThreadKeyError;
-use centaur_session_runtime::SessionRuntimeError;
+use centaur_session_runtime::{SandboxFilesError, SessionRuntimeError};
 use centaur_session_sqlx::SessionStoreError;
 use centaur_workflows::WorkflowRuntimeError;
 use serde_json::json;
@@ -36,6 +36,10 @@ pub enum ApiError {
     Internal(String),
     #[error(transparent)]
     Runtime(#[from] SessionRuntimeError),
+    /// A read-only sandbox files request failed. Rendered with a stable
+    /// `code` and, for a sandbox that is not running, its state.
+    #[error(transparent)]
+    SandboxFiles(SandboxFilesError),
     #[error(transparent)]
     Workflow(#[from] WorkflowRuntimeError),
     #[error(transparent)]
@@ -61,6 +65,74 @@ impl From<centaur_hands::HandsError> for ApiError {
     }
 }
 
+impl From<SandboxFilesError> for ApiError {
+    fn from(error: SandboxFilesError) -> Self {
+        match error {
+            SandboxFilesError::Runtime(error) => Self::Runtime(error),
+            error => Self::SandboxFiles(error),
+        }
+    }
+}
+
+/// The status and public message for a sandbox files failure. Server-side
+/// failures get a fixed message; their details are logged.
+fn sandbox_files_status(error: &SandboxFilesError) -> (StatusCode, String) {
+    let status = match error {
+        SandboxFilesError::InvalidPath(_) | SandboxFilesError::InvalidMaxBytes(_) => {
+            StatusCode::BAD_REQUEST
+        }
+        SandboxFilesError::NotRunning { .. } => StatusCode::CONFLICT,
+        SandboxFilesError::Busy => StatusCode::TOO_MANY_REQUESTS,
+        SandboxFilesError::Timeout { .. } => StatusCode::GATEWAY_TIMEOUT,
+        SandboxFilesError::Unsupported => StatusCode::SERVICE_UNAVAILABLE,
+        SandboxFilesError::Rejected { code, .. } => match code.as_str() {
+            "not_found" => StatusCode::NOT_FOUND,
+            "outside_root" | "not_a_directory" | "not_a_file" | "permission_denied" => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            "invalid_request" => StatusCode::BAD_REQUEST,
+            _ => StatusCode::BAD_GATEWAY,
+        },
+        SandboxFilesError::Failed(_) => StatusCode::BAD_GATEWAY,
+        SandboxFilesError::Runtime(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let message = match error {
+        SandboxFilesError::Failed(_) | SandboxFilesError::Runtime(_) => {
+            tracing::error!(
+                status = status.as_u16(),
+                error = %error_chain(error),
+                "sandbox files request failed"
+            );
+            "sandbox file inspection failed".to_owned()
+        }
+        SandboxFilesError::Rejected { .. } if status == StatusCode::BAD_GATEWAY => {
+            tracing::error!(error = %error, code = error.code(), "unexpected sandbox files rejection");
+            "sandbox file inspection failed".to_owned()
+        }
+        error => error.to_string(),
+    };
+    (status, message)
+}
+
+fn sandbox_files_response(error: &SandboxFilesError) -> Response {
+    let (status, message) = sandbox_files_status(error);
+    let code = match error {
+        SandboxFilesError::Rejected { .. } if status == StatusCode::BAD_GATEWAY => {
+            "sandbox_files_failed"
+        }
+        error => error.code(),
+    };
+    let mut body = json!({
+        "ok": false,
+        "code": code,
+        "error": message,
+    });
+    if let SandboxFilesError::NotRunning { state, sandbox_id } = error {
+        body["sandbox"] = json!({ "state": state, "sandbox_id": sandbox_id });
+    }
+    (status, Json(body)).into_response()
+}
+
 impl From<ThreadKeyError> for ApiError {
     fn from(error: ThreadKeyError) -> Self {
         Self::BadRequest(error.to_string())
@@ -69,6 +141,9 @@ impl From<ThreadKeyError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Self::SandboxFiles(error) = &self {
+            return sandbox_files_response(error);
+        }
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
@@ -106,6 +181,7 @@ impl IntoResponse for ApiError {
             Self::Workflow(WorkflowRuntimeError::NotFound(_)) => StatusCode::NOT_FOUND,
             Self::Workflow(WorkflowRuntimeError::Upstream(_)) => StatusCode::BAD_GATEWAY,
             Self::Internal(_)
+            | Self::SandboxFiles(_)
             | Self::Runtime(_)
             | Self::Workflow(_)
             | Self::Serialize(_)
@@ -250,6 +326,122 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
         assert_eq!(body["code"], "requester_not_linked");
         assert_eq!(body["provider"], "linear");
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        serde_json::from_slice(&body).expect("decode response body")
+    }
+
+    #[tokio::test]
+    async fn sandbox_not_running_reports_the_sandbox_state() {
+        let response = ApiError::from(SandboxFilesError::NotRunning {
+            state: centaur_session_runtime::SandboxFilesState::Paused,
+            sandbox_id: Some("sandbox-1".to_owned()),
+        })
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], json!(false));
+        assert_eq!(body["code"], json!("sandbox_not_running"));
+        assert_eq!(
+            body["sandbox"],
+            json!({ "state": "paused", "sandbox_id": "sandbox-1" })
+        );
+        assert!(body["error"].is_string());
+
+        let absent = ApiError::from(SandboxFilesError::NotRunning {
+            state: centaur_session_runtime::SandboxFilesState::Absent,
+            sandbox_id: None,
+        })
+        .into_response();
+        let body = response_json(absent).await;
+        assert_eq!(
+            body["sandbox"],
+            json!({ "state": "absent", "sandbox_id": null })
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_files_errors_have_stable_statuses_and_codes() {
+        let cases = [
+            (
+                SandboxFilesError::InvalidPath("bad".to_owned()),
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+            ),
+            (
+                SandboxFilesError::InvalidMaxBytes("bad".to_owned()),
+                StatusCode::BAD_REQUEST,
+                "invalid_max_bytes",
+            ),
+            (
+                SandboxFilesError::Busy,
+                StatusCode::TOO_MANY_REQUESTS,
+                "sandbox_files_busy",
+            ),
+            (
+                SandboxFilesError::Timeout { seconds: 10 },
+                StatusCode::GATEWAY_TIMEOUT,
+                "sandbox_files_timeout",
+            ),
+            (
+                SandboxFilesError::Unsupported,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sandbox_files_unsupported",
+            ),
+            (
+                SandboxFilesError::Rejected {
+                    code: "outside_root".to_owned(),
+                    message: "path resolves outside the readable roots".to_owned(),
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "outside_root",
+            ),
+            (
+                SandboxFilesError::Rejected {
+                    code: "not_found".to_owned(),
+                    message: "path does not exist".to_owned(),
+                },
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            (
+                SandboxFilesError::Rejected {
+                    code: "surprise".to_owned(),
+                    message: "internal detail".to_owned(),
+                },
+                StatusCode::BAD_GATEWAY,
+                "sandbox_files_failed",
+            ),
+            (
+                SandboxFilesError::Failed("pod exec: secret detail".to_owned()),
+                StatusCode::BAD_GATEWAY,
+                "sandbox_files_failed",
+            ),
+        ];
+        for (error, status, code) in cases {
+            let response = ApiError::from(error).into_response();
+            assert_eq!(response.status(), status, "{code}");
+            let body = response_json(response).await;
+            assert_eq!(body["code"], json!(code));
+            assert_eq!(body["ok"], json!(false));
+            assert!(!body["error"].as_str().unwrap().contains("detail"));
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_files_runtime_errors_keep_their_mapping() {
+        let response = ApiError::from(SandboxFilesError::Runtime(SessionRuntimeError::Store(
+            SessionStoreError::NotFound {
+                thread_key: "api:client:missing".to_owned(),
+            },
+        )))
+        .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

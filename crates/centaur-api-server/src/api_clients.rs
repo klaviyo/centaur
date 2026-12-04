@@ -560,6 +560,30 @@ mod tests {
     }
 
     #[test]
+    fn clients_inspect_only_sandboxes_of_their_own_sessions() {
+        let client = ApiClientContext {
+            id: 1,
+            client_id: "acl_abc".to_owned(),
+        };
+        for route in [
+            "/api/session/{thread_key}/sandbox/entries",
+            "/api/session/{thread_key}/sandbox/file",
+            "/api/session/{thread_key}/sandbox/git-status",
+        ] {
+            let may_read = |key: &str| {
+                crate::routes::api_client_may_touch(
+                    &client,
+                    route,
+                    Some(ThreadKey::parse(key).unwrap()),
+                )
+            };
+            assert!(may_read("api:acl_abc:eval-1"), "{route}");
+            assert!(!may_read("api:acl_other:eval-1"), "{route}");
+            assert!(!may_read("slack:T1:C1:1.2"), "{route}");
+        }
+    }
+
+    #[test]
     fn api_client_metadata_nests_caller_keys() {
         assert_eq!(
             api_client_metadata(

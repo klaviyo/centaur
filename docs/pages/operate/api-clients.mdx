@@ -96,5 +96,57 @@ This stops and deletes the sandbox and its state, and needs `sessions:write`.
 It returns `409` while a turn is queued or running. The transcript and events
 remain; a later turn starts in a fresh sandbox.
 
+## Inspect sandbox files
+
+A client with `sessions:read` can browse its session's sandbox while the
+sandbox is running. These reads never start, resume, or keep a sandbox awake,
+and they add no session events.
+
+```bash
+# Readable roots, then a directory, a file, and Git status.
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$API/api/session/$THREAD_PATH/sandbox/entries"
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$API/api/session/$THREAD_PATH/sandbox/entries?path=workspace/src"
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$API/api/session/$THREAD_PATH/sandbox/file?path=workspace/README.md&max_bytes=65536"
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$API/api/session/$THREAD_PATH/sandbox/git-status"
+```
+
+Paths are relative to the agent home and must start with `workspace`,
+`branches`, or `uploads`. They may be at most 512 bytes and must not contain
+empty, `.`, `..`, or `.git` segments, a backslash, or a leading `/`. Only
+`entries` accepts the empty path, which lists the readable roots. A symlink
+that resolves outside those roots returns `422` with `outside_root`.
+
+- `entries` returns up to 2,000 entries, directories first, each with its
+  `kind`, size, modification time, and whether Git ignores it. FIFOs, sockets,
+  devices, and escaping symlinks are left out.
+- `file` returns up to `max_bytes` (default 1,048,576, at most 2,097,152) of a
+  regular file as UTF-8 `content`. A file containing NUL or invalid UTF-8 is
+  reported as `binary` with no content. `truncated` is set when the file is
+  longer than `max_bytes`.
+- `git-status` covers `workspace` and each `branches/<org>/<repo>` clone, up
+  to 20 repositories, most recently changed first, and up to 1,000 changed
+  files each.
+
+When the sandbox is not running, the response is `409`:
+
+```json
+{
+  "ok": false,
+  "code": "sandbox_not_running",
+  "error": "the session sandbox is not running",
+  "sandbox": { "state": "paused", "sandbox_id": "centaur-sandbox-1" }
+}
+```
+
+`state` is `absent`, `paused`, `starting`, or `unavailable`. Start a turn to
+wake the sandbox if you need it. Other failures carry a `code`:
+`sandbox_files_busy` (`429`, too many concurrent reads),
+`sandbox_files_timeout` (`504`), and `sandbox_files_unsupported` (`503`, the
+sandbox image predates these routes).
+
 Metadata a client sends with a session or turn is stored under
 `client_metadata`. It is never treated as a Slack user or requester identity.

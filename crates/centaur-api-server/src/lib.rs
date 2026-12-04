@@ -833,6 +833,21 @@ mod tests {
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
+                .method(Method::GET)
+                .uri("/api/session/slack%3AC123%3A123.456/sandbox/entries?path=workspace")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/session/slack%3AC123%3A123.456/sandbox/file?path=workspace%2Fa.txt")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/session/slack%3AC123%3A123.456/sandbox/git-status")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
                 .method(Method::POST)
                 .uri("/api/sandboxes/drain")
                 .body(Body::empty())

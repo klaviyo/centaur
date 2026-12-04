@@ -5,6 +5,7 @@ mod codemode;
 mod fake_brain;
 mod peers;
 mod retention;
+mod sandbox_files;
 mod title_generator;
 
 use std::{
@@ -26,7 +27,8 @@ use centaur_iron_control::{
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
     SandboxBackend, SandboxCapabilities as BackendSandboxCapabilities, SandboxError, SandboxFile,
-    SandboxId, SandboxIoGuard, SandboxRead, SandboxSpec, SandboxStatus, SandboxWrite,
+    SandboxId, SandboxIoGuard, SandboxRead, SandboxResult, SandboxSpec, SandboxStatus,
+    SandboxWrite,
 };
 use centaur_sandbox_manager::{
     SandboxManager, SandboxReaper, SandboxReaperConfig, WarmClaim, WarmPool, WarmPoolConfig,
@@ -72,6 +74,14 @@ pub use peers::{
     is_peer_thread_key, peer_thread_key,
 };
 pub use retention::SessionEventRetentionConfig;
+pub use sandbox_files::{
+    SANDBOX_FILES_DEFAULT_MAX_BYTES, SANDBOX_FILES_MAX_BYTES, SandboxEntries, SandboxEntry,
+    SandboxEntryKind, SandboxExecOutput, SandboxExecRequest, SandboxFileContents, SandboxFilesBody,
+    SandboxFilesError, SandboxFilesOutput, SandboxFilesRequest, SandboxFilesState, SandboxGitFile,
+    SandboxGitRepo, SandboxGitStatus, validate_sandbox_files_max_bytes,
+    validate_sandbox_files_path,
+};
+use sandbox_files::{SandboxExecFn, SandboxFilesLimiter, boxed_sandbox_exec};
 pub use title_generator::SessionTitleGenerationError;
 use title_generator::{
     OpenAiSessionTitleGenerator, sanitize_session_title, session_title_source_from_parts,
@@ -285,6 +295,8 @@ pub struct SessionRuntime {
     /// MCP Code Mode configuration, endpoint cache, and single-flight table.
     /// `None` means Code Mode is disabled on this control plane.
     codemode: Option<codemode::CodemodeState>,
+    /// Concurrency limits for read-only sandbox file requests.
+    sandbox_files_limiter: SandboxFilesLimiter,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -463,6 +475,10 @@ pub struct SandboxRuntime {
     warm_spec_factory: Option<WarmHarnessSpecFactory>,
     /// The deployment's default harness (`SESSION_SANDBOX_HARNESS`).
     default_harness: Option<HarnessType>,
+    /// One-shot command transport for read-only file inspection, supplied by
+    /// backends that support it. It is not part of the portable backend
+    /// contract and never starts or resumes a sandbox.
+    sandbox_exec: Option<SandboxExecFn>,
 }
 
 type WarmHarnessSpecFactory =
@@ -816,6 +832,7 @@ impl SessionRuntime {
             shutting_down: Arc::new(AtomicBool::new(false)),
             execution_admission: Arc::new(RwLock::new(())),
             codemode: None,
+            sandbox_files_limiter: SandboxFilesLimiter::default(),
         }
     }
 
@@ -4841,6 +4858,7 @@ impl SandboxRuntime {
             spec_factory: Arc::new(spec_factory),
             warm_spec_factory: None,
             default_harness: None,
+            sandbox_exec: None,
         }
     }
 
@@ -4861,7 +4879,18 @@ impl SandboxRuntime {
             spec_factory: Arc::new(spec_factory),
             warm_spec_factory: Some(Arc::new(warm_spec_factory)),
             default_harness: None,
+            sandbox_exec: None,
         }
+    }
+
+    /// Add a bounded exec transport for read-only sandbox file inspection.
+    pub fn with_sandbox_exec<F, Fut>(mut self, exec: F) -> Self
+    where
+        F: Fn(SandboxId, SandboxExecRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = SandboxResult<SandboxExecOutput>> + Send + 'static,
+    {
+        self.sandbox_exec = Some(boxed_sandbox_exec(exec));
+        self
     }
 }
 
@@ -11608,6 +11637,97 @@ mod adoption_tests {
             )
             .unwrap(),
         )
+    }
+
+    /// Sandbox file reads look but never touch: a paused sandbox stays paused,
+    /// nothing is created or attached, and no event is appended.
+    #[tokio::test]
+    async fn sandbox_file_reads_never_start_or_resume_a_sandbox() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:sandbox-files-{}", uuid::Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Suspended, Vec::new()));
+        let execs = Arc::new(AtomicUsize::new(0));
+        let exec_count = execs.clone();
+        let runtime = SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(backend.clone(), SandboxSpec::new("mock")).with_sandbox_exec(
+                move |_id, _request| {
+                    exec_count.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        Ok(SandboxExecOutput {
+                            exit_code: Some(0),
+                            stdout: br#"{"ok":true,"repos":[],"truncated":false}"#.to_vec(),
+                            ..SandboxExecOutput::default()
+                        })
+                    }
+                },
+            ),
+            TestSessionPrincipalRegistrar,
+        );
+
+        let absent = runtime
+            .inspect_sandbox_files(&thread_key, SandboxFilesRequest::GitStatus)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            absent,
+            SandboxFilesError::NotRunning {
+                state: SandboxFilesState::Absent,
+                sandbox_id: None
+            }
+        ));
+
+        store
+            .update_sandbox_id(&thread_key, Some("sandbox-files-1"))
+            .await
+            .expect("set sandbox id");
+        let before = store.get_session(&thread_key).await.unwrap();
+        let paused = runtime
+            .inspect_sandbox_files(&thread_key, SandboxFilesRequest::GitStatus)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            paused,
+            SandboxFilesError::NotRunning {
+                state: SandboxFilesState::Paused,
+                sandbox_id: Some(ref id),
+            } if id == "sandbox-files-1"
+        ));
+        assert_eq!(execs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            backend
+                .status(&SandboxId::new("sandbox-files-1"))
+                .await
+                .unwrap(),
+            SandboxStatus::Suspended
+        );
+
+        backend.set_status(SandboxStatus::Running);
+        let output = runtime
+            .inspect_sandbox_files(&thread_key, SandboxFilesRequest::GitStatus)
+            .await
+            .expect("inspect running sandbox");
+        assert_eq!(output.sandbox_id, "sandbox-files-1");
+        assert_eq!(execs.load(Ordering::SeqCst), 1);
+        assert!(backend.created_specs().is_empty());
+        assert_eq!(backend.opens(), 0);
+        let after = store.get_session(&thread_key).await.unwrap();
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(after.sandbox_last_active_at, before.sandbox_last_active_at);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
