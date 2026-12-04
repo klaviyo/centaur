@@ -14,7 +14,11 @@ const LIST_FIXTURE: SwarmBoardListResponse = {
   data: [
     {
       board: SAMPLE_BOARD,
-      slack: { channel: "C09SWARM", thread_ts: "1796123456.000100" },
+      slack: {
+        channel: "C09SWARM",
+        thread_ts: "1796123456.000100",
+        url: "https://slack.com/archives/C09SWARM/p1796123456000100",
+      },
       session_status: "executing",
       principal: "prn_chan1",
       created_at: "2026-12-03T18:00:00.000Z",
@@ -42,12 +46,17 @@ const LIST_FIXTURE: SwarmBoardListResponse = {
     total_pages: 1,
     has_more: false,
     next_before_event_id: null,
+    next_before_board: null,
   },
 };
 
 const DETAIL_PAGE_1: SwarmBoardDetail = {
   board: SAMPLE_BOARD,
-  slack: { channel: "C09SWARM", thread_ts: "1796123456.000100" },
+  slack: {
+    channel: "C09SWARM",
+    thread_ts: "1796123456.000100",
+    url: "https://slack.com/archives/C09SWARM/p1796123456000100",
+  },
   session_status: "executing",
   principal: "prn_chan1",
   created_at: "2026-12-03T18:00:00.000Z",
@@ -251,6 +260,9 @@ describe("Swarm Boards UI", () => {
     });
 
     expect(await screen.findByText("C09SWARM · 1796123456.000100")).toBeInTheDocument();
+    const slackLink = screen.getByRole("link", { name: /Open in Slack/i });
+    expect(slackLink).toHaveAttribute("href", "https://slack.com/archives/C09SWARM/p1796123456000100");
+    expect(slackLink).toHaveAttribute("rel", "noopener noreferrer");
     expect(screen.getByText("Parked wait filter")).toBeInTheDocument();
     expect(screen.getByText("after_id=102 · kind=DONE · item=Q2")).toBeInTheDocument();
     expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
@@ -261,6 +273,82 @@ describe("Swarm Boards UI", () => {
 
     await user.click(screen.getByRole("button", { name: "Load more" }));
     await waitFor(() => expect(screen.getByText("Pending Slack")).toBeInTheDocument());
+  });
+
+  it("recovers from a tail error via Retry and refreshes tail + pending Slack delivery when auto-refresh is paused", async () => {
+    const user = userEvent.setup();
+    const encoded = encodeURIComponent(SAMPLE_BOARD);
+    let phase = 1;
+    let tailCalls = 0;
+
+    mockApi({
+      [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
+        const afterId = Number(url.searchParams.get("after_id") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "100");
+        if (limit === 1) {
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              event_count: phase === 1 ? 3 : 4,
+              last_event_id: phase === 1 ? 103 : 104,
+              events: DETAIL_PAGE_1.events.slice(0, 1),
+            },
+          };
+        }
+        if (afterId === 0) return { data: DETAIL_PAGE_1 };
+        if (phase === 1) return { data: DETAIL_PAGE_2 };
+
+        tailCalls += 1;
+        if (tailCalls === 1) {
+          return apiResponse(500, { error: { message: "transient tail error" } });
+        }
+        // Returns updated event 103 (now Slack delivered) plus new event 104.
+        return {
+          data: {
+            ...DETAIL_PAGE_2,
+            event_count: 4,
+            last_event_id: 104,
+            events: [
+              { ...DETAIL_PAGE_2.events[0], slack_ts: "1796.103" },
+              {
+                id: 104,
+                kind: "DONE",
+                item: "Q2",
+                author: "peer:alpha",
+                author_name: "worker-alpha",
+                message: "Completed Q2 cleanly",
+                slack_ts: "1796.104",
+              },
+            ],
+            page: { after_id: afterId, limit: 100, has_more: false, next_after_id: 104 },
+          },
+        };
+      },
+    });
+
+    renderRoute(<SwarmBoardDetailPage />, {
+      path: "/console/swarm_boards/:board",
+      url: `/console/swarm_boards/${encoded}`,
+      me: adminMe(),
+    });
+
+    expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
+    // Pause auto-refresh, then page to tail.
+    await user.click(screen.getByRole("button", { name: /Auto-refresh: 10s/i }));
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(screen.getByText("Pending Slack")).toBeInTheDocument());
+
+    // Advance server state; manual Refresh triggers tail fetch -> fails first with 500 while board stays visible.
+    phase = 2;
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/Could not load board events: transient tail error/)).toBeInTheDocument();
+    expect(screen.getByText("C09SWARM · 1796123456.000100")).toBeInTheDocument();
+
+    // Clicking Retry re-runs tail fetch -> clears error, updates #103 to delivered, appends #104.
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Completed Q2 cleanly")).toBeInTheDocument();
+    expect(screen.queryByText(/transient tail error/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Pending Slack")).not.toBeInTheDocument();
   });
 
   it("renders zero-event boards with spawned peers cleanly in list view", async () => {

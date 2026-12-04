@@ -1,4 +1,4 @@
-import { Clock, Download, Pause, Play, RefreshCw } from "lucide-react";
+import { Clock, Download, ExternalLink, Pause, Play, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 
@@ -34,6 +34,7 @@ import {
   AUTO_REFRESH_INTERVAL_MS,
   boardDisplayLabel,
   itemStatusLabel,
+  safeSlackThreadUrl,
   SESSION_DB_UNAVAILABLE,
 } from "../sections/format";
 import { LinkifiedText } from "../sections/LinkifiedText";
@@ -74,21 +75,17 @@ function emptyExtraState(filterKey: string): ExtraTimelineState {
   };
 }
 
-function mergeEvents(base: SwarmBoardEvent[], extra: SwarmBoardEvent[]): SwarmBoardEvent[] {
-  if (extra.length === 0) return base;
-  const seen = new Set<number>();
-  const out: SwarmBoardEvent[] = [];
-  for (const event of base) {
-    if (seen.has(event.id)) continue;
-    seen.add(event.id);
-    out.push(event);
-  }
-  for (const event of extra) {
-    if (seen.has(event.id)) continue;
-    seen.add(event.id);
-    out.push(event);
-  }
-  return out;
+/**
+ * Merges base and updated/appended events in ascending ID order, allowing newer
+ * fetches to replace cached rows by ID (e.g. when `slack_ts` transitions from
+ * pending `null` to delivered).
+ */
+function mergeEvents(base: SwarmBoardEvent[], updates: SwarmBoardEvent[]): SwarmBoardEvent[] {
+  if (updates.length === 0) return base;
+  const byId = new Map<number, SwarmBoardEvent>();
+  for (const event of base) byId.set(event.id, event);
+  for (const event of updates) byId.set(event.id, event);
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
 function SwarmBoardDetailRoute({ board }: { board: string }) {
@@ -105,6 +102,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
 
   const runGenRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const lastPolledSummaryAtRef = useRef(0);
 
   const cancelInFlightPagination = useCallback(() => {
     runGenRef.current += 1;
@@ -116,6 +114,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
 
   useEffect(() => {
     cancelInFlightPagination();
+    lastPolledSummaryAtRef.current = 0;
     setExtra(emptyExtraState(filterKey));
     return () => {
       cancelInFlightPagination();
@@ -140,81 +139,153 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     [firstPageData, activeExtra.events],
   );
 
-  const hasMore = activeExtra.hasMore ?? Boolean(firstPage.data?.page.has_more);
+  const hasMore = activeExtra.hasMore ?? Boolean(firstPageData?.page.has_more);
   const nextAfterId =
     activeExtra.nextAfterId ??
-    firstPage.data?.page.next_after_id ??
-    (events.length > 0 ? events[events.length - 1]?.id ?? null : null);
+    firstPageData?.page.next_after_id ??
+    (events.length > 0 ? (events[events.length - 1]?.id ?? null) : null);
 
   const lastObservedBoardEventId = Math.max(
     activeExtra.lastObservedBoardEventId,
-    firstPage.data?.last_event_id ?? 0,
+    firstPageData?.last_event_id ?? 0,
   );
   const summaryLastEventId = summary.data?.last_event_id ?? 0;
 
-  // Tail-only auto-refresh: when the viewer is at the tail and the O(1) summary
-  // poll sees new events (including across a full 100-event page boundary),
-  // fetch only events after the last displayed ID and append them.
-  const tailAfterId = nextAfterId ?? 0;
-  useEffect(() => {
-    if (!autoRefresh || loadingMore || loadingAll || firstPage.isLoading || firstPage.isError) return;
-    if (hasMore || summaryLastEventId <= lastObservedBoardEventId) return;
+  const earliestPendingId = useMemo(() => {
+    for (const event of events) {
+      if (event.slack_ts === null) return event.id;
+    }
+    return null;
+  }, [events]);
 
-    const gen = runGenRef.current;
-    const controller = new AbortController();
-    void (async () => {
+  // Shared cursor fetcher for Load more (one page), Load all, and Tail catch-up
+  // (multi-page across bursts + revalidation of any pending Slack rows).
+  const fetchPages = useCallback(
+    async (mode: "one" | "all" | "tail") => {
+      if (loadingMore || loadingAll || firstPage.isLoading) return;
+      const tailCursor = nextAfterId ?? 0;
+      const startAfterId =
+        mode === "tail"
+          ? earliestPendingId !== null
+            ? Math.min(tailCursor, Math.max(0, earliestPendingId - 1))
+            : tailCursor
+          : nextAfterId;
+
+      if (startAfterId === null) return;
+      if (mode !== "tail" && !hasMore) return;
+
+      const gen = ++runGenRef.current;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setLoadingMore(mode !== "all");
+      setLoadingAll(mode === "all");
+      setExtra((prev) =>
+        prev.filterKey === filterKey ? { ...prev, error: null } : emptyExtraState(filterKey),
+      );
+
+      let cursor = startAfterId;
+      let remaining = mode === "one" ? 1 : MAX_LOAD_ALL_PAGES;
+
       try {
-        const page = await fetchSwarmBoardPage(
-          board,
-          {
-            after_id: tailAfterId,
-            limit: TIMELINE_PAGE_SIZE,
-            kind: kindFilter || undefined,
-            item: itemFilter || undefined,
-            author: authorFilter || undefined,
-          },
-          controller.signal,
-        );
-        if (runGenRef.current !== gen) return;
-        setExtra((prev) => {
-          const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
-          const merged = mergeEvents(base.events, page.events);
-          return {
-            filterKey,
-            events: merged,
-            hasMore: page.page.has_more,
-            nextAfterId: page.page.next_after_id ?? base.nextAfterId,
-            lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
-            error: null,
-          };
-        });
+        while (remaining > 0 && runGenRef.current === gen && !controller.signal.aborted) {
+          const page = await fetchSwarmBoardPage(
+            board,
+            {
+              after_id: cursor,
+              limit: TIMELINE_PAGE_SIZE,
+              kind: kindFilter || undefined,
+              item: itemFilter || undefined,
+              author: authorFilter || undefined,
+            },
+            controller.signal,
+          );
+          if (controller.signal.aborted || runGenRef.current !== gen) return;
+          setExtra((prev) => {
+            const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
+            const merged = mergeEvents(base.events, page.events);
+            const highestLoaded =
+              merged.length > 0 ? (merged[merged.length - 1]?.id ?? null) : base.nextAfterId;
+            const nextCursor =
+              page.page.next_after_id !== null
+                ? Math.max(highestLoaded ?? 0, page.page.next_after_id)
+                : highestLoaded;
+            return {
+              filterKey,
+              events: merged,
+              hasMore: page.page.has_more,
+              nextAfterId: nextCursor,
+              lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
+              error: null,
+            };
+          });
+          remaining -= 1;
+          if (
+            !page.page.has_more ||
+            page.page.next_after_id === null ||
+            page.page.next_after_id <= cursor
+          ) {
+            break;
+          }
+          cursor = page.page.next_after_id;
+        }
       } catch (error) {
         if (controller.signal.aborted || runGenRef.current !== gen) return;
         setExtra((prev) => ({
           ...(prev.filterKey === filterKey ? prev : emptyExtraState(filterKey)),
           error,
         }));
+      } finally {
+        if (runGenRef.current === gen) {
+          setLoadingMore(false);
+          setLoadingAll(false);
+          abortRef.current = null;
+        }
       }
-    })();
+    },
+    [
+      authorFilter,
+      board,
+      earliestPendingId,
+      filterKey,
+      firstPage.isLoading,
+      hasMore,
+      itemFilter,
+      kindFilter,
+      loadingAll,
+      loadingMore,
+      nextAfterId,
+    ],
+  );
 
-    return () => {
-      controller.abort();
-    };
+  // Automatic tail catch-up & pending-Slack revalidation driven by the O(1)
+  // summary poll tick (runs at most once per summary `dataUpdatedAt` tick).
+  useEffect(() => {
+    if (!autoRefresh || loadingMore || loadingAll || firstPage.isLoading || firstPage.isError) return;
+    if (hasMore || summary.dataUpdatedAt === 0) return;
+
+    const hasNewEvents = summaryLastEventId > lastObservedBoardEventId;
+    const shouldRevalidatePending =
+      earliestPendingId !== null && summary.dataUpdatedAt > lastPolledSummaryAtRef.current;
+
+    if (!hasNewEvents && !shouldRevalidatePending) return;
+    if (summary.dataUpdatedAt <= lastPolledSummaryAtRef.current && activeExtra.error !== null) return;
+
+    lastPolledSummaryAtRef.current = summary.dataUpdatedAt;
+    void fetchPages("tail");
   }, [
+    activeExtra.error,
     autoRefresh,
-    board,
-    filterKey,
+    earliestPendingId,
+    fetchPages,
     firstPage.isError,
     firstPage.isLoading,
     hasMore,
-    itemFilter,
-    kindFilter,
-    authorFilter,
     lastObservedBoardEventId,
     loadingAll,
     loadingMore,
+    summary.dataUpdatedAt,
     summaryLastEventId,
-    tailAfterId,
   ]);
 
   const detail = summary.data;
@@ -256,74 +327,28 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     );
   }
 
-  const fetchNext = async (mode: "one" | "all") => {
-    if (loadingMore || loadingAll || firstPage.isLoading || !hasMore || nextAfterId === null) return;
-    const gen = ++runGenRef.current;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setLoadingMore(mode === "one");
-    setLoadingAll(mode === "all");
-
-    let cursor: number | null = nextAfterId;
-    let remaining = mode === "all" ? MAX_LOAD_ALL_PAGES : 1;
-
-    try {
-      while (remaining > 0 && cursor !== null && runGenRef.current === gen) {
-        const page = await fetchSwarmBoardPage(
-          board,
-          {
-            after_id: cursor,
-            limit: TIMELINE_PAGE_SIZE,
-            kind: kindFilter || undefined,
-            item: itemFilter || undefined,
-            author: authorFilter || undefined,
-          },
-          controller.signal,
-        );
-        if (runGenRef.current !== gen) return;
-        setExtra((prev) => {
-          const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
-          return {
-            filterKey,
-            events: mergeEvents(base.events, page.events),
-            hasMore: page.page.has_more,
-            nextAfterId: page.page.next_after_id ?? base.nextAfterId,
-            lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
-            error: null,
-          };
-        });
-        remaining -= 1;
-        if (!page.page.has_more || page.page.next_after_id === null || page.page.next_after_id <= cursor) {
-          break;
-        }
-        cursor = page.page.next_after_id;
-      }
-    } catch (error) {
-      if (controller.signal.aborted || runGenRef.current !== gen) return;
-      setExtra((prev) => ({
-        ...(prev.filterKey === filterKey ? prev : emptyExtraState(filterKey)),
-        error,
-      }));
-    } finally {
-      if (runGenRef.current === gen) {
-        setLoadingMore(false);
-        setLoadingAll(false);
-        abortRef.current = null;
-      }
+  const handleManualRefresh = () => {
+    void summary.refetch();
+    if (!hasMore && (activeExtra.events.length > 0 || activeExtra.error !== null || earliestPendingId !== null)) {
+      void fetchPages("tail");
+    } else {
+      setExtra((prev) =>
+        prev.filterKey === filterKey ? { ...prev, error: null } : emptyExtraState(filterKey),
+      );
+      void firstPage.refetch();
     }
   };
 
-  const handleManualRefresh = () => {
-    void summary.refetch();
-    if (!hasMore && nextAfterId !== null && events.length > 0) {
-      // Tail poll will automatically pick up anything new when summary updates;
-      // if no extra pages were appended yet, also refetch the first page cleanly.
-      if (activeExtra.events.length === 0) {
-        void firstPage.refetch();
-      }
-    } else {
+  const handleRetryTimeline = () => {
+    if (firstPage.isError) {
+      setExtra((prev) =>
+        prev.filterKey === filterKey ? { ...prev, error: null } : emptyExtraState(filterKey),
+      );
       void firstPage.refetch();
+    } else if (hasMore) {
+      void fetchPages("one");
+    } else {
+      void fetchPages("tail");
     }
   };
 
@@ -333,6 +358,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
       events={events}
       timelineLoading={firstPage.isLoading}
       timelineError={firstPage.error ?? activeExtra.error}
+      onRetryTimeline={handleRetryTimeline}
       statusFilter={statusFilter}
       onStatusFilterChange={setStatusFilter}
       kindFilter={kindFilter}
@@ -348,8 +374,8 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
       hasNextPage={hasMore && !firstPage.isLoading}
       isFetchingNextPage={loadingMore}
       loadingAll={loadingAll}
-      onLoadMore={() => void fetchNext("one")}
-      onLoadAll={() => void fetchNext("all")}
+      onLoadMore={() => void fetchPages("one")}
+      onLoadAll={() => void fetchPages("all")}
     />
   );
 }
@@ -359,6 +385,7 @@ interface SwarmBoardViewProps {
   events: SwarmBoardEvent[];
   timelineLoading: boolean;
   timelineError: unknown;
+  onRetryTimeline: () => void;
   statusFilter: ItemStatus | "all";
   onStatusFilterChange: (next: ItemStatus | "all") => void;
   kindFilter: string;
@@ -383,6 +410,7 @@ function SwarmBoardView({
   events,
   timelineLoading,
   timelineError,
+  onRetryTimeline,
   statusFilter,
   onStatusFilterChange,
   kindFilter,
@@ -402,6 +430,7 @@ function SwarmBoardView({
   onLoadAll,
 }: SwarmBoardViewProps) {
   const label = boardDisplayLabel(detail.board, detail.slack);
+  const slackUrl = safeSlackThreadUrl(detail.slack);
 
   const visibleItems = useMemo(
     () => (statusFilter === "all" ? detail.items : detail.items.filter((item) => item.status === statusFilter)),
@@ -512,6 +541,14 @@ function SwarmBoardView({
             {truncateMiddle(label.primary, 64)}
           </h1>
           <CopyButton value={detail.board} label="Copy board key" />
+          {slackUrl && (
+            <Button asChild variant="outline" size="sm">
+              <a href={slackUrl} target="_blank" rel="noopener noreferrer">
+                <ExternalLink className="size-3.5" aria-hidden="true" />
+                Open in Slack
+              </a>
+            </Button>
+          )}
           <Badge variant="outline" className="text-xs font-normal text-muted-foreground">
             Read-only
           </Badge>
@@ -713,12 +750,7 @@ function SwarmBoardView({
           <ErrorAlert className="mb-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span>Could not load board events: {errorMessage(timelineError)}</span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={hasNextPage ? onLoadMore : onRefresh}
-              >
+              <Button type="button" variant="outline" size="sm" onClick={onRetryTimeline}>
                 Retry
               </Button>
             </div>

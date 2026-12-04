@@ -3251,12 +3251,17 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
         ),
     );
 
-    // Seed three swarm boards scoped by `f.unique`:
-    // board_a (1 event), board_b (11 events + peers/waits), board_c (0 events + 1 spawned peer).
+    // Seed four parent sessions scoped by `f.unique`:
+    // - board_a (1 event)
+    // - board_b (11 events + peers/waits)
+    // - board_c & board_d (0 events + 1 spawned peer each, testing composite cursor traversal)
+    // - non_slack_parent (0 events + 1 spawned peer, NOT a Slack thread -> excluded from swarm boards)
     let board_a = format!("slack:C{}A:1796123456.000100", f.unique);
     let board_b = format!("slack:C{}B:1796123457.000200", f.unique);
     let board_c = format!("slack:C{}C:1796123458.000300", f.unique);
-    for board in [&board_a, &board_b, &board_c] {
+    let board_d = format!("slack:C{}D:1796123459.000400", f.unique);
+    let non_slack_parent = format!("discord:D{}:1796123460", f.unique);
+    for board in [&board_a, &board_b, &board_c, &board_d, &non_slack_parent] {
         sqlx::query(
             "INSERT INTO sessions (thread_key, iron_control_principal, harness_type, status) \
              VALUES ($1, $2, 'claudecode', 'executing')",
@@ -3268,41 +3273,48 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
         .unwrap();
     }
 
-    // Seed a zero-event board's spawned peer on board_c.
-    let peer_c = format!("peer:zero-{}", f.unique);
-    let exe_c = f.name("exe_zero");
-    sqlx::query(
-        "INSERT INTO sessions (thread_key, iron_control_principal, harness_type, status, metadata) \
-         VALUES ($1, $2, 'claudecode', 'executing', $3)",
-    )
-    .bind(&peer_c)
-    .bind(&principal)
-    .bind(json!({"peer": {"name": "worker-zero"}}))
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO session_executions (execution_id, thread_key, status) \
-         VALUES ($1, $2, 'running')",
-    )
-    .bind(&exe_c)
-    .bind(&peer_c)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO session_peer_spawns \
-         (principal, parent_thread_key, child_thread_key, idempotency_key, request_digest, \
-          state, execution_id) \
-         VALUES ($1, $2, $3, 'zero', 'digest', 'started', $4)",
-    )
-    .bind(&principal)
-    .bind(&board_c)
-    .bind(&peer_c)
-    .bind(&exe_c)
-    .execute(pool)
-    .await
-    .unwrap();
+    // Seed spawned peers on zero-event Slack boards (board_c, board_d) and non-Slack parent.
+    for (parent, tag) in [
+        (&board_c, "zero-c"),
+        (&board_d, "zero-d"),
+        (&non_slack_parent, "non-slack"),
+    ] {
+        let peer_key = format!("peer:{tag}-{}", f.unique);
+        let exe_id = f.name(&format!("exe_{tag}"));
+        sqlx::query(
+            "INSERT INTO sessions (thread_key, iron_control_principal, harness_type, status, metadata) \
+             VALUES ($1, $2, 'claudecode', 'executing', $3)",
+        )
+        .bind(&peer_key)
+        .bind(&principal)
+        .bind(json!({"peer": {"name": format!("worker-{tag}")}}))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_executions (execution_id, thread_key, status) \
+             VALUES ($1, $2, 'running')",
+        )
+        .bind(&exe_id)
+        .bind(&peer_key)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_peer_spawns \
+             (principal, parent_thread_key, child_thread_key, idempotency_key, request_digest, \
+              state, execution_id) \
+             VALUES ($1, $2, $3, $4, 'digest', 'started', $5)",
+        )
+        .bind(&principal)
+        .bind(parent)
+        .bind(&peer_key)
+        .bind(tag)
+        .bind(&exe_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
 
     // Seed peers on board_b:
     // - running peer (with a pre-completion wait that must NOT be counted as parked yet)
@@ -3622,6 +3634,7 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
     )
     .await;
     assert_eq!(delegated_me["data"]["auth_method"], "sandbox");
+    assert_eq!(delegated_me["data"]["nav"]["settings"], true);
     assert_eq!(delegated_me["data"]["nav"]["swarm_boards"], false);
     for path in [
         &console_list_path,
@@ -3741,12 +3754,20 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
     let bearer_list = json_body(bearer_list_resp).await;
     assert_eq!(console_list, bearer_list);
 
-    // Boards ordered by last_event_id desc, board asc (board_b -> board_a -> zero-event board_c).
+    // Boards ordered by last_event_id desc, board asc (board_b -> board_a -> board_c -> board_d).
+    // non_slack_parent is excluded because peer-only discovery requires a valid Slack thread.
     let boards = bearer_list["data"].as_array().unwrap();
-    assert_eq!(boards.len(), 3);
+    assert_eq!(boards.len(), 4);
     assert_eq!(boards[0]["board"], board_b);
     assert_eq!(boards[0]["slack"]["channel"], format!("C{}B", f.unique));
     assert_eq!(boards[0]["slack"]["thread_ts"], "1796123457.000200");
+    assert_eq!(
+        boards[0]["slack"]["url"],
+        format!(
+            "https://slack.com/archives/C{}B/p1796123457000200",
+            f.unique
+        )
+    );
     assert_eq!(boards[0]["event_count"], 11);
     assert_eq!(boards[0]["last_event_id"], *board_b_ids.last().unwrap());
     assert_eq!(
@@ -3773,8 +3794,29 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
             "total": 1, "active": 1, "parked": 0, "stopped": 0
         })
     );
+    assert_eq!(boards[3]["board"], board_d);
+    assert_eq!(boards[3]["event_count"], 0);
 
-    // Zero-event board with spawned peers also resolves on detail.
+    // Non-Slack peer-only parent returns 404 on detail.
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &format!(
+                    "/api/v1/swarm_boards/{}",
+                    urlencoding::encode(&non_slack_parent)
+                ),
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            ),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Zero-event Slack board with spawned peers resolves on detail.
     let board_c_detail = json_body(
         send(
             &app,
@@ -3791,41 +3833,61 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
     assert_eq!(board_c_detail["data"]["event_count"], 0);
     assert_eq!(board_c_detail["data"]["peers"].as_array().unwrap().len(), 1);
 
-    // List pagination via limit + offset and cursor before_event_id.
-    let list_page1 = json_body(
-        send(
-            &app,
-            request(
-                Method::GET,
-                &format!("{bearer_list_path}&limit=1&offset=0"),
-                &[("authorization", &format!("Bearer {admin_key}"))],
-                Body::empty(),
+    // Composite keyset cursor (before_event_id + before_board) traverses all 4 boards
+    // including the boundary between two zero-event boards (board_c -> board_d) with limit=1.
+    let mut visited_boards = Vec::new();
+    let mut next_event_id: Option<i64> = None;
+    let mut next_board: Option<String> = None;
+    loop {
+        let uri = match (next_event_id, &next_board) {
+            (Some(eid), Some(b)) => format!(
+                "{bearer_list_path}&limit=1&before_event_id={eid}&before_board={}",
+                urlencoding::encode(b)
             ),
+            _ => format!("{bearer_list_path}&limit=1"),
+        };
+        let page_json = json_body(
+            send(
+                &app,
+                request(
+                    Method::GET,
+                    &uri,
+                    &[("authorization", &format!("Bearer {admin_key}"))],
+                    Body::empty(),
+                ),
+            )
+            .await,
         )
-        .await,
-    )
-    .await;
-    assert_eq!(list_page1["data"].as_array().unwrap().len(), 1);
-    assert_eq!(list_page1["data"][0]["board"], board_b);
-    assert_eq!(list_page1["meta"]["has_more"], true);
-    let cursor = list_page1["meta"]["next_before_event_id"].as_i64().unwrap();
-    let list_page2 = json_body(
-        send(
-            &app,
-            request(
-                Method::GET,
-                &format!("{bearer_list_path}&limit=2&before_event_id={cursor}"),
-                &[("authorization", &format!("Bearer {admin_key}"))],
-                Body::empty(),
-            ),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(list_page2["data"].as_array().unwrap().len(), 2);
-    assert_eq!(list_page2["data"][0]["board"], board_a);
-    assert_eq!(list_page2["data"][1]["board"], board_c);
-    assert_eq!(list_page2["meta"]["has_more"], false);
+        .await;
+        let rows = page_json["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        visited_boards.push(rows[0]["board"].as_str().unwrap().to_owned());
+        if !page_json["meta"]["has_more"].as_bool().unwrap() {
+            assert_eq!(page_json["meta"]["next_before_event_id"], Value::Null);
+            assert_eq!(page_json["meta"]["next_before_board"], Value::Null);
+            break;
+        }
+        next_event_id = Some(
+            page_json["meta"]["next_before_event_id"]
+                .as_i64()
+                .expect("has_more implies next_before_event_id"),
+        );
+        next_board = Some(
+            page_json["meta"]["next_before_board"]
+                .as_str()
+                .expect("has_more implies next_before_board")
+                .to_owned(),
+        );
+    }
+    assert_eq!(
+        visited_boards,
+        vec![
+            board_b.clone(),
+            board_a.clone(),
+            board_c.clone(),
+            board_d.clone()
+        ]
+    );
 
     // Detail parity: ConsoleAdmin encoded == OperatorApi encoded == OperatorApi raw colons.
     let console_detail = json_body(

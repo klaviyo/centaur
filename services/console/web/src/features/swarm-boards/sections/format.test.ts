@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
 
-import { boardDisplayLabel, splitTextWithSafeUrls, swarmBoardPath } from "./format";
+import { boardDisplayLabel, safeSlackThreadUrl, splitTextWithSafeUrls, swarmBoardPath } from "./format";
 
 describe("swarm board format helpers", () => {
   it("formats Slack and non-Slack board labels cleanly", () => {
-    expect(boardDisplayLabel("slack:C0123:1796123456.123456", { channel: "C0123", thread_ts: "1796123456.123456" })).toEqual({
+    const slack = {
+      channel: "C0123",
+      thread_ts: "1796123456.123456",
+      url: "https://slack.com/archives/C0123/p1796123456123456",
+    };
+    expect(boardDisplayLabel("slack:C0123:1796123456.123456", slack)).toEqual({
       primary: "C0123 · 1796123456.123456",
       secondary: "slack:C0123:1796123456.123456",
     });
+    expect(safeSlackThreadUrl(slack)).toBe("https://slack.com/archives/C0123/p1796123456123456");
+    expect(safeSlackThreadUrl({ ...slack, url: "javascript:alert(1)" })).toBeNull();
     expect(boardDisplayLabel("custom:board-1", null)).toEqual({
       primary: "custom:board-1",
       secondary: null,

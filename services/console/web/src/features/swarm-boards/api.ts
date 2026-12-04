@@ -25,6 +25,7 @@ export type ItemStatus = "open" | "claimed" | "done" | "failed" | "help";
 export interface SlackThreadRef {
   channel: string;
   thread_ts: string;
+  url: string;
 }
 
 export interface ItemStatusCounts {
@@ -71,6 +72,7 @@ export interface SwarmBoardListMeta extends PageMeta {
   offset: number;
   has_more: boolean;
   next_before_event_id: number | null;
+  next_before_board: string | null;
 }
 
 export interface SwarmBoardListResponse {

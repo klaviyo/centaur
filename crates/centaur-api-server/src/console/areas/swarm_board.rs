@@ -268,6 +268,7 @@ fn valid_item(item: &str) -> bool {
 struct SlackThreadRef {
     channel: String,
     thread_ts: String,
+    url: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -335,6 +336,7 @@ struct ListMeta {
     total_pages: i64,
     has_more: bool,
     next_before_event_id: Option<i64>,
+    next_before_board: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -541,6 +543,7 @@ struct ListBoardsParams {
     offset: i64,
     search: Option<String>,
     before_event_id: Option<i64>,
+    before_board: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -616,13 +619,32 @@ fn parse_list_params(query: &HashMap<String, String>) -> Result<ListBoardsParams
         (None, None) => (1, 0),
         (Some(_), Some(_)) => unreachable!(),
     };
-    let before_event_id =
-        match non_empty_param(query, "before_event_id") {
-            None => None,
-            Some(raw) => Some(parse_plain_i64(raw).filter(|value| *value > 0).ok_or_else(
-                || ConsoleError::bad_request("before_event_id must be a positive integer"),
-            )?),
-        };
+    let before_board = non_empty_param(query, "before_board").map(str::to_owned);
+    let before_event_id = match non_empty_param(query, "before_event_id") {
+        None => {
+            if before_board.is_some() {
+                return Err(ConsoleError::bad_request(
+                    "before_board requires before_event_id",
+                ));
+            }
+            None
+        }
+        Some(raw) => {
+            let parsed = parse_plain_i64(raw).ok_or_else(|| {
+                ConsoleError::bad_request("before_event_id must be a non-negative integer")
+            })?;
+            let min = if before_board.is_some() { 0 } else { 1 };
+            if parsed < min {
+                let msg = if before_board.is_some() {
+                    "before_event_id must be a non-negative integer"
+                } else {
+                    "before_event_id must be a positive integer"
+                };
+                return Err(ConsoleError::bad_request(msg));
+            }
+            Some(parsed)
+        }
+    };
     let search = non_empty_param(query, "q").map(escape_ilike);
     Ok(ListBoardsParams {
         page,
@@ -630,6 +652,7 @@ fn parse_list_params(query: &HashMap<String, String>) -> Result<ListBoardsParams
         offset,
         search,
         before_event_id,
+        before_board,
     })
 }
 
@@ -662,15 +685,33 @@ fn parse_show_params(query: &HashMap<String, String>) -> Result<ShowBoardParams,
     })
 }
 
+fn is_valid_slack_ts(ts: &str) -> bool {
+    ts.split_once('.').is_some_and(|(secs, micros)| {
+        !secs.is_empty()
+            && micros.len() == 6
+            && secs
+                .bytes()
+                .chain(micros.bytes())
+                .all(|c| c.is_ascii_digit())
+    })
+}
+
 fn parse_slack_thread(board: &str) -> Option<SlackThreadRef> {
     let mut parts = board.split(':');
     let platform = parts.next()?;
     let channel = parts.next()?;
     let thread_ts = parts.next()?;
-    if platform != "slack" || parts.next().is_some() || channel.is_empty() || thread_ts.is_empty() {
+    if platform != "slack"
+        || parts.next().is_some()
+        || channel.is_empty()
+        || !channel.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !is_valid_slack_ts(thread_ts)
+    {
         return None;
     }
+    let ts_digits = thread_ts.replace('.', "");
     Some(SlackThreadRef {
+        url: format!("https://slack.com/archives/{channel}/p{ts_digits}"),
         channel: channel.to_owned(),
         thread_ts: thread_ts.to_owned(),
     })
@@ -795,7 +836,10 @@ fn derive_items_and_authors<'a>(
             "FIX" => {
                 if entry.owner.is_some() {
                     entry.status = ItemStatus::Claimed;
-                } else if matches!(entry.status, ItemStatus::Failed | ItemStatus::Help) {
+                } else if matches!(
+                    entry.status,
+                    ItemStatus::Failed | ItemStatus::Help | ItemStatus::Done
+                ) {
                     entry.status = ItemStatus::Open;
                 }
             }
@@ -870,7 +914,8 @@ async fn begin_read_only_tx(
     let mut tx = pool.begin().await.map_err(map_begin_tx_error)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(map_begin_tx_error)?;
     Ok(tx)
 }
 
@@ -888,12 +933,14 @@ async fn list_boards(
         "WITH board_keys AS (
             SELECT board FROM swarm_board_events
             UNION
-            SELECT parent_thread_key AS board FROM session_peer_spawns
+            SELECT parent_thread_key AS board
+            FROM session_peer_spawns
+            WHERE parent_thread_key ~ '^slack:[A-Za-z0-9]+:[0-9]+\\.[0-9]{6}$'
          ),
          board_activity AS (
             SELECT
                 k.board,
-                coalesce(count(e.id), 0)::bigint AS event_count,
+                count(e.id)::bigint AS event_count,
                 coalesce(max(e.id), 0) AS last_event_id
             FROM board_keys k
             LEFT JOIN swarm_board_events e ON e.board = k.board
@@ -901,7 +948,11 @@ async fn list_boards(
          )
          SELECT count(*)::bigint
          FROM board_activity a
-         WHERE ($2::bigint IS NULL OR a.last_event_id < $2)
+         WHERE (
+               $2::bigint IS NULL
+               OR a.last_event_id < $2
+               OR ($3::text IS NOT NULL AND a.last_event_id = $2 AND a.board > $3)
+           )
            AND (
                $1::text IS NULL
                OR a.board ILIKE $1 ESCAPE '\\'
@@ -927,6 +978,7 @@ async fn list_boards(
     )
     .bind(params.search.as_deref())
     .bind(params.before_event_id)
+    .bind(params.before_board.as_deref())
     .fetch_one(&mut *tx)
     .await?;
 
@@ -934,12 +986,14 @@ async fn list_boards(
         "WITH board_keys AS (
             SELECT board FROM swarm_board_events
             UNION
-            SELECT parent_thread_key AS board FROM session_peer_spawns
+            SELECT parent_thread_key AS board
+            FROM session_peer_spawns
+            WHERE parent_thread_key ~ '^slack:[A-Za-z0-9]+:[0-9]+\\.[0-9]{6}$'
          ),
          board_activity AS (
             SELECT
                 k.board,
-                coalesce(count(e.id), 0)::bigint AS event_count,
+                count(e.id)::bigint AS event_count,
                 coalesce(max(e.id), 0) AS last_event_id
             FROM board_keys k
             LEFT JOIN swarm_board_events e ON e.board = k.board
@@ -948,7 +1002,11 @@ async fn list_boards(
          ranked AS (
             SELECT a.board, a.event_count, a.last_event_id
             FROM board_activity a
-            WHERE ($2::bigint IS NULL OR a.last_event_id < $2)
+            WHERE (
+                  $2::bigint IS NULL
+                  OR a.last_event_id < $2
+                  OR ($3::text IS NOT NULL AND a.last_event_id = $2 AND a.board > $3)
+              )
               AND (
                   $1::text IS NULL
                   OR a.board ILIKE $1 ESCAPE '\\'
@@ -972,7 +1030,7 @@ async fn list_boards(
                   )
               )
             ORDER BY a.last_event_id DESC, a.board ASC
-            LIMIT $3 OFFSET $4
+            LIMIT $4 OFFSET $5
          )
          SELECT
             r.board,
@@ -995,6 +1053,7 @@ async fn list_boards(
     )
     .bind(params.search.as_deref())
     .bind(params.before_event_id)
+    .bind(params.before_board.as_deref())
     .bind(params.limit)
     .bind(params.offset)
     .fetch_all(&mut *tx)
@@ -1129,12 +1188,13 @@ async fn list_boards(
         total.saturating_add(params.limit - 1) / params.limit
     };
     let has_more = params.offset.saturating_add(data.len() as i64) < total;
-    let next_before_event_id = if has_more {
-        data.last()
-            .map(|board| board.last_event_id)
-            .filter(|id| *id > 0)
+    let (next_before_event_id, next_before_board) = if has_more {
+        match data.last() {
+            Some(last) => (Some(last.last_event_id), Some(last.board.clone())),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
     let body = ListBoardsResponse {
@@ -1147,6 +1207,7 @@ async fn list_boards(
             total_pages,
             has_more,
             next_before_event_id,
+            next_before_board,
         },
     };
     Ok(no_store(Json(body).into_response()))
@@ -1179,7 +1240,8 @@ async fn show_board(
     .fetch_one(&mut *tx)
     .await?;
 
-    if meta.event_count == 0 && !meta.has_peers {
+    let is_slack_board = parse_slack_thread(&board).is_some();
+    if meta.event_count == 0 && !(meta.has_peers && is_slack_board) {
         return Err(ConsoleError::not_found("SwarmBoard not found"));
     }
 
@@ -1420,12 +1482,15 @@ mod tests {
             Some(SlackThreadRef {
                 channel: "C012345".to_owned(),
                 thread_ts: "1796123456.123456".to_owned(),
+                url: "https://slack.com/archives/C012345/p1796123456123456".to_owned(),
             })
         );
         assert_eq!(parse_slack_thread("discord:123:456"), None);
         assert_eq!(parse_slack_thread("slack:C012345"), None);
         assert_eq!(parse_slack_thread("slack::1796.000001"), None);
         assert_eq!(parse_slack_thread("slack:C012345:1:extra"), None);
+        assert_eq!(parse_slack_thread("slack:C012345:not-a-ts"), None);
+        assert_eq!(parse_slack_thread("slack:C-bad:1796123456.123456"), None);
     }
 
     #[test]
@@ -1486,7 +1551,7 @@ mod tests {
 
         assert_eq!(authors.len(), 3);
 
-        // Verified clears if an item later leaves Done (e.g. CLAIM -> VERIFIED -> FIX).
+        // Verified clears if an item later leaves Done (owned FIX or unowned RELEASE -> FIX).
         let reopened = [
             (1, "CLAIM", "R1", "peer:p1", "worker-1", "Taking R1"),
             (
@@ -1505,10 +1570,37 @@ mod tests {
                 "worker-1",
                 "Reopening R1 for fix",
             ),
+            (4, "CLAIM", "R2", "peer:p1", "worker-1", "Taking R2"),
+            (
+                5,
+                "VERIFIED",
+                "R2",
+                "slack:C:1.1",
+                "coordinator",
+                "Verified R2",
+            ),
+            (
+                6,
+                "RELEASE",
+                "R2",
+                "peer:p1",
+                "worker-1",
+                "Done releasing R2",
+            ),
+            (
+                7,
+                "FIX",
+                "R2",
+                "slack:C:1.1",
+                "coordinator",
+                "Needs follow-up fix",
+            ),
         ];
         let (reopened_items, _, _) = derive_items_and_authors(reopened);
         assert_eq!(reopened_items[0].status, ItemStatus::Claimed);
         assert!(!reopened_items[0].verified);
+        assert_eq!(reopened_items[1].status, ItemStatus::Open);
+        assert!(!reopened_items[1].verified);
     }
 
     #[test]

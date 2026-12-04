@@ -24,6 +24,22 @@ export function boardDisplayLabel(
   return { primary: board, secondary: null };
 }
 
+export function safeSlackThreadUrl(slack: SlackThreadRef | null): string | null {
+  if (!slack) return null;
+  const candidate =
+    slack.url ||
+    (slack.channel && slack.thread_ts
+      ? `https://slack.com/archives/${encodeURIComponent(slack.channel)}/p${slack.thread_ts.replace(".", "")}`
+      : "");
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export function itemStatusTone(status: ItemStatus): StatusTone {
   switch (status) {
     case "done":
