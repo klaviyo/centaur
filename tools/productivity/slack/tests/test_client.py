@@ -2027,3 +2027,160 @@ def test_remove_reaction_handles_slack_errors(monkeypatch, error) -> None:
         with pytest.raises(expected):
             client.remove_reaction("C1234567890", "123.456", "pencil2")
     assert len(calls) == 1
+
+
+def _make_message_client(
+    *, bot_id: str | None = "B_SELF", message: dict | None = None
+) -> tuple[SlackClient, _FakeWebClient, list[tuple[str, dict]]]:
+    client, web_client = _make_client()
+    calls: list[tuple[str, dict]] = []
+    target = {"ts": "1789546423.000001", "bot_id": "B_SELF", "text": "old"} if message is None else message
+
+    def auth_test(**kwargs):
+        calls.append(("auth.test", kwargs))
+        return {"ok": True, "user_id": "U_SELF", **({"bot_id": bot_id} if bot_id else {})}
+
+    def conversations_replies(**kwargs):
+        calls.append(("conversations.replies", kwargs))
+        parent = {"ts": "1789546000.000001", "bot_id": "B_SELF"}
+        return {"ok": True, "messages": [parent, target] if target else [parent]}
+
+    def chat_update(**kwargs):
+        calls.append(("chat.update", kwargs))
+        return {"ok": True}
+
+    def chat_delete(**kwargs):
+        calls.append(("chat.delete", kwargs))
+        return {"ok": True}
+
+    web_client.auth_test = auth_test
+    web_client.conversations_replies = conversations_replies
+    web_client.chat_update = chat_update
+    web_client.chat_delete = chat_delete
+    return client, web_client, calls
+
+
+def test_update_message_edits_own_bot_message() -> None:
+    client, _, calls = _make_message_client()
+
+    result = client.update_message(" c1234567890 ", "1789546423.000001", "new\\ntext")
+
+    assert calls[1] == (
+        "conversations.replies",
+        {
+            "channel": "C1234567890",
+            "ts": "1789546423.000001",
+            "oldest": "1789546423.000001",
+            "latest": "1789546423.000001",
+            "inclusive": True,
+            "limit": 2,
+        },
+    )
+    assert calls[2] == (
+        "chat.update",
+        {"channel": "C1234567890", "ts": "1789546423.000001", "text": "new\ntext"},
+    )
+    assert result["ok"] is True
+    assert result["ts"] == "1789546423.000001"
+    assert "C1234567890" in result["permalink"]
+
+
+def test_update_message_keeps_requester_attribution() -> None:
+    client, _, calls = _make_message_client()
+    client._format_requester_attribution = lambda: "\n\n_(requested by <@U1>)_"  # type: ignore[method-assign]
+
+    client.update_message("C1234567890", "1789546423.000001", "new")
+    assert calls[-1][1]["text"] == "new\n\n_(requested by <@U1>)_"
+
+    client.update_message("C1234567890", "1789546423.000001", "new", no_attribution=True)
+    assert calls[-1][1]["text"] == "new"
+
+
+@pytest.mark.parametrize("method", ["update_message", "delete_message"])
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"ts": "1789546423.000001", "user": "U_HUMAN", "text": "hi"},
+        {"ts": "1789546423.000001", "bot_id": "B_OTHER", "text": "hi"},
+    ],
+)
+def test_message_changes_refuse_messages_from_others(method, message) -> None:
+    client, _, calls = _make_message_client(message=message)
+    args = ("C1234567890", "1789546423.000001") + (("new",) if method == "update_message" else ())
+
+    with pytest.raises(RuntimeError, match="only changes messages this bot posted"):
+        getattr(client, method)(*args)
+    assert [name for name, _ in calls] == ["auth.test", "conversations.replies"]
+
+
+@pytest.mark.parametrize("method", ["update_message", "delete_message"])
+def test_message_changes_refuse_user_tokens(method) -> None:
+    # A user token (no bot_id) could be an admin's, which Slack lets change anyone's messages.
+    client, _, calls = _make_message_client(
+        bot_id=None, message={"ts": "1789546423.000001", "user": "U_SELF"}
+    )
+    args = ("C1234567890", "1789546423.000001") + (("new",) if method == "update_message" else ())
+
+    with pytest.raises(RuntimeError, match="needs a bot token"):
+        getattr(client, method)(*args)
+    assert [name for name, _ in calls] == ["auth.test"]
+
+
+@pytest.mark.parametrize(
+    ("channel", "timestamp", "text"),
+    [
+        ("general", "123.456", "new"),
+        ("U1234567890", "123.456", "new"),
+        ("C1234567890", "not-a-timestamp", "new"),
+        ("C1234567890", "123.456", "   "),
+    ],
+)
+def test_update_message_rejects_invalid_input_before_request(channel, timestamp, text) -> None:
+    client, _, calls = _make_message_client()
+    with pytest.raises(ValueError):
+        client.update_message(channel, timestamp, text)
+    assert calls == []
+
+
+def test_update_message_reports_missing_message() -> None:
+    client, _, calls = _make_message_client(message={})
+    with pytest.raises(RuntimeError, match="message_not_found"):
+        client.update_message("C1234567890", "1789546423.000001", "new")
+    assert "chat.update" not in [name for name, _ in calls]
+
+
+def test_delete_message_deletes_own_bot_message() -> None:
+    client, _, calls = _make_message_client()
+
+    result = client.delete_message("C1234567890", "1789546423.000001")
+
+    assert calls[-1] == ("chat.delete", {"channel": "C1234567890", "ts": "1789546423.000001"})
+    assert result == {"ok": True, "channel": "C1234567890", "ts": "1789546423.000001", "deleted": True}
+
+
+def test_delete_message_is_noop_when_already_gone(monkeypatch) -> None:
+    client, web_client, calls = _make_message_client(message={})
+    assert client.delete_message("C1234567890", "1789546423.000001")["deleted"] is False
+
+    def thread_not_found(**kwargs):
+        raise _make_slack_error(error="thread_not_found", status_code=200)
+
+    monkeypatch.setattr(web_client, "conversations_replies", thread_not_found)
+    assert client.delete_message("C1234567890", "1789546423.000001")["deleted"] is False
+    assert "chat.delete" not in [name for name, _ in calls]
+
+
+@pytest.mark.parametrize("error", ["message_not_found", "missing_scope", "cant_delete_message"])
+def test_delete_message_handles_slack_errors(monkeypatch, error) -> None:
+    client, web_client, _ = _make_message_client()
+
+    def fail(**kwargs):
+        raise _make_slack_error(error=error, status_code=200)
+
+    monkeypatch.setattr(web_client, "chat_delete", fail)
+    if error == "message_not_found":
+        assert client.delete_message("C1234567890", "1789546423.000001")["deleted"] is False
+    else:
+        expected = SlackAuthError if error == "missing_scope" else RuntimeError
+        with pytest.raises(expected):
+            client.delete_message("C1234567890", "1789546423.000001")

@@ -1896,6 +1896,130 @@ class SlackClient:
                 )
         return {"ok": True, "channel": channel_id, "ts": timestamp, "name": name, "removed": removed}
 
+    def _own_bot_message(self, channel_id: str, timestamp: str, *, slack_method: str) -> dict:
+        """Return the target message after confirming this bot posted it.
+
+        Slack lets a workspace admin's user token edit or delete other people's
+        messages, so ownership is checked here rather than left to Slack. Only a
+        bot token qualifies, and only messages carrying that bot's ``bot_id``.
+        """
+        try:
+            identity = self._retry_on_ratelimit(self._client.auth_test, method_key="auth.test")
+        except SlackApiError as error:
+            self._raise_slack_api_error(error, slack_method="auth.test", access_path="slack_api")
+        bot_id = str(identity.get("bot_id") or "")
+        if not bot_id:
+            raise RuntimeError(f"{slack_method} needs a bot token; refusing to change messages as a user")
+
+        try:
+            response = self._retry_on_ratelimit(
+                self._client.conversations_replies,
+                method_key="conversations.replies",
+                channel=channel_id,
+                ts=timestamp,
+                oldest=timestamp,
+                latest=timestamp,
+                inclusive=True,
+                limit=2,
+            )
+        except SlackApiError as error:
+            if self._slack_error_code(error) in {"thread_not_found", "message_not_found"}:
+                raise RuntimeError("Slack API error: message_not_found") from error
+            self._raise_slack_api_error(
+                error,
+                slack_method="conversations.replies",
+                access_path="slack_api",
+                requested_channel=channel_id,
+                resolved_channel=channel_id,
+            )
+        message = next(
+            (msg for msg in response.get("messages") or [] if str(msg.get("ts")) == timestamp),
+            None,
+        )
+        if message is None:
+            raise RuntimeError("Slack API error: message_not_found")
+        if str(message.get("bot_id") or "") != bot_id:
+            raise RuntimeError(f"{slack_method} only changes messages this bot posted")
+        return message
+
+    def _validate_message_target(self, channel_id: str, timestamp: str) -> tuple[str, str]:
+        channel_id = self._normalize_explicit_channel_id(channel_id)
+        timestamp = timestamp.strip()
+        if not re.fullmatch(r"\d+\.\d+", timestamp):
+            raise ValueError("timestamp must be a Slack message timestamp like 1234567890.123456")
+        return channel_id, timestamp
+
+    def update_message(
+        self, channel_id: str, timestamp: str, text: str, no_attribution: bool = False
+    ) -> dict:
+        """Replace the text of a message this bot posted, with Slack's chat.update.
+
+        Text is normalized and attributed the same way as ``send_message``, so an
+        edited message keeps its requester attribution unless ``no_attribution``.
+        """
+        channel_id, timestamp = self._validate_message_target(channel_id, timestamp)
+        message_text = self._normalize_message_text(text)
+        if not message_text.strip():
+            raise ValueError("message text must not be empty")
+        self._own_bot_message(channel_id, timestamp, slack_method="chat.update")
+        if not no_attribution:
+            message_text += self._format_requester_attribution()
+        try:
+            self._retry_on_ratelimit(
+                self._client.chat_update,
+                method_key="chat.update",
+                channel=channel_id,
+                ts=timestamp,
+                text=message_text,
+            )
+        except SlackApiError as error:
+            self._raise_slack_api_error(
+                error,
+                slack_method="chat.update",
+                access_path="slack_api",
+                requested_channel=channel_id,
+                resolved_channel=channel_id,
+            )
+        return {
+            "ok": True,
+            "channel": channel_id,
+            "ts": timestamp,
+            "permalink": self._canonical_message_permalink(channel_id, timestamp),
+        }
+
+    def delete_message(self, channel_id: str, timestamp: str) -> dict:
+        """Delete a message this bot posted, with Slack's chat.delete.
+
+        A message that is already gone is a successful no-op.
+        """
+        channel_id, timestamp = self._validate_message_target(channel_id, timestamp)
+        try:
+            self._own_bot_message(channel_id, timestamp, slack_method="chat.delete")
+        except RuntimeError as error:
+            if str(error) == "Slack API error: message_not_found":
+                return {"ok": True, "channel": channel_id, "ts": timestamp, "deleted": False}
+            raise
+        deleted = True
+        try:
+            self._retry_on_ratelimit(
+                self._client.chat_delete,
+                method_key="chat.delete",
+                channel=channel_id,
+                ts=timestamp,
+            )
+        except SlackApiError as error:
+            if self._slack_error_code(error) == "message_not_found":
+                deleted = False
+            else:
+                self._raise_slack_api_error(
+                    error,
+                    slack_method="chat.delete",
+                    access_path="slack_api",
+                    requested_channel=channel_id,
+                    resolved_channel=channel_id,
+                )
+        return {"ok": True, "channel": channel_id, "ts": timestamp, "deleted": deleted}
+
     def send_dm(
         self,
         user_id: str,
@@ -2754,3 +2878,11 @@ def get_user_profile(*args, **kwargs):
 
 def remove_reaction(*args, **kwargs):
     return _client().remove_reaction(*args, **kwargs)
+
+
+def update_message(*args, **kwargs):
+    return _client().update_message(*args, **kwargs)
+
+
+def delete_message(*args, **kwargs):
+    return _client().delete_message(*args, **kwargs)

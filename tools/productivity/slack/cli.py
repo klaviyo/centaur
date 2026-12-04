@@ -142,6 +142,58 @@ def unreact(
 
 
 @app.command()
+def edit(
+    channel_id: str = typer.Argument(..., help="Slack conversation ID, e.g. C1234567890"),
+    timestamp: str = typer.Argument(..., help="Timestamp of the bot's message to edit"),
+    message: str = typer.Argument(..., help="Replacement message text"),
+    no_attribution: bool = typer.Option(
+        False,
+        "--no-attribution",
+        help="Skip auto-adding requester attribution (from SLACK_REQUESTER_ID)",
+    ),
+):
+    """Replace the text of a message this bot posted (chat.update).
+
+    Only messages posted by this bot can be edited.
+
+    Example: slack edit C1234567890 1234567890.123456 "Corrected text"
+    """
+    from .client import update_message
+
+    try:
+        result = update_message(channel_id, timestamp, message, no_attribution=no_attribution)
+        console.print("[green]✓ Message edited[/]")
+        console.print(f"[dim]{result['permalink']}[/]")
+    except (RuntimeError, ValueError) as e:
+        stderr_console.print(f"[red]Error: {e}[/]")
+        raise typer.Exit(1) from e
+
+
+@app.command()
+def delete(
+    channel_id: str = typer.Argument(..., help="Slack conversation ID, e.g. C1234567890"),
+    timestamp: str = typer.Argument(..., help="Timestamp of the bot's message to delete"),
+):
+    """Delete a message this bot posted (chat.delete).
+
+    Only messages posted by this bot can be deleted.
+
+    Example: slack delete C1234567890 1234567890.123456
+    """
+    from .client import delete_message
+
+    try:
+        result = delete_message(channel_id, timestamp)
+        if result["deleted"]:
+            console.print("[green]✓ Message deleted[/]")
+        else:
+            console.print("[green]✓ Message already absent[/]")
+    except (RuntimeError, ValueError) as e:
+        stderr_console.print(f"[red]Error: {e}[/]")
+        raise typer.Exit(1) from e
+
+
+@app.command()
 def dm(
     user_id: str = typer.Argument(..., help="Slack user ID, e.g. U12345678"),
     message: str = typer.Argument(..., help="Message text to send"),
