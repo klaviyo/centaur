@@ -343,7 +343,8 @@ async fn exchange_code(
         ("code".to_owned(), code.to_owned()),
         ("redirect_uri".to_owned(), redirect_uri.to_owned()),
     ];
-    let mut headers: Vec<(String, String)> = Vec::new();
+    // GitHub defaults to a form-encoded response unless JSON is requested.
+    let mut headers = vec![http::header("Accept", "application/json")];
     match provider.token_endpoint_auth_method() {
         "client_secret_basic" => {
             let Some(secret) = client_secret.filter(|value| !value.is_empty()) else {
@@ -1048,6 +1049,86 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn token_exchange_requests_json() {
+        use axum::{Router, routing::post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/token",
+            post(|headers: HeaderMap| async move {
+                // Mirror GitHub's content negotiation: without an explicit
+                // JSON request, the token body is form-encoded.
+                if headers.get("accept").and_then(|value| value.to_str().ok())
+                    == Some("application/json")
+                {
+                    axum::Json(json!({
+                        "access_token": "test-access-token",
+                        "refresh_token": "test-refresh-token",
+                        "scope": "repo,read:org",
+                        "token_type": "bearer"
+                    }))
+                    .into_response()
+                } else {
+                    (
+                        [("content-type", "application/x-www-form-urlencoded")],
+                        "access_token=test-access-token&scope=repo%2Cread%3Aorg&token_type=bearer",
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        // A custom provider lets the real exchange path use a loopback token
+        // endpoint without changing GitHub's production endpoint.
+        let app = DbOauthApp {
+            id: 1,
+            slug: "test-token-exchange".to_owned(),
+            description: None,
+            labels: Map::new(),
+            provider: "custom".to_owned(),
+            client_id: "test-client".to_owned(),
+            client_secret: None,
+            allowed_scopes: vec![],
+            provider_config: json!({"token_endpoint": endpoint})
+                .as_object()
+                .unwrap()
+                .clone(),
+            enabled: true,
+            always_available: false,
+            shared: false,
+            owner_only: false,
+            created_by_id: 1,
+            created_at: time::PrimitiveDateTime::MIN,
+            updated_at: time::PrimitiveDateTime::MIN,
+        };
+        let provider = Provider::from_app(&app).unwrap();
+        let result = exchange_code(
+            &provider,
+            &app,
+            "test-code",
+            "test-verifier",
+            "https://console.example.test/oauth/custom/callback",
+            None,
+        )
+        .await;
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+
+        let result = result.unwrap();
+        assert_eq!(result.access_token, "test-access-token");
+        assert_eq!(result.scope, Some(json!("repo,read:org")));
     }
 
     #[test]
