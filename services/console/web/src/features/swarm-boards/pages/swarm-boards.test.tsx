@@ -298,18 +298,30 @@ describe("Swarm Boards UI", () => {
         if (afterId === 0) return { data: DETAIL_PAGE_1 };
         if (phase === 1) return { data: DETAIL_PAGE_2 };
 
+        // Bounded pending revalidation for #103 (after_id=102) returns updated slack_ts.
+        if (afterId === 102) {
+          return {
+            data: {
+              ...DETAIL_PAGE_2,
+              event_count: 4,
+              last_event_id: 104,
+              events: [{ ...DETAIL_PAGE_2.events[0], slack_ts: "1796.103" }],
+              page: { after_id: 102, limit: 100, has_more: true, next_after_id: 103 },
+            },
+          };
+        }
+
+        // Tail fetch after #103 fails on first attempt, then succeeds on Retry with #104.
         tailCalls += 1;
         if (tailCalls === 1) {
           return apiResponse(500, { error: { message: "transient tail error" } });
         }
-        // Returns updated event 103 (now Slack delivered) plus new event 104.
         return {
           data: {
             ...DETAIL_PAGE_2,
             event_count: 4,
             last_event_id: 104,
             events: [
-              { ...DETAIL_PAGE_2.events[0], slack_ts: "1796.103" },
               {
                 id: 104,
                 kind: "DONE",
@@ -349,6 +361,55 @@ describe("Swarm Boards UI", () => {
     expect(await screen.findByText("Completed Q2 cleanly")).toBeInTheDocument();
     expect(screen.queryByText(/transient tail error/)).not.toBeInTheDocument();
     expect(screen.queryByText("Pending Slack")).not.toBeInTheDocument();
+  });
+
+  it("keeps loaded board visible on summary refresh failure and revalidates pending Slack while hasMore is true", async () => {
+    const user = userEvent.setup();
+    const encoded = encodeURIComponent(SAMPLE_BOARD);
+    let summaryCalls = 0;
+    let delivered = false;
+
+    mockApi({
+      [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
+        const afterId = Number(url.searchParams.get("after_id") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "100");
+        if (limit === 1) {
+          summaryCalls += 1;
+          if (summaryCalls === 2) {
+            return apiResponse(503, { error: { message: "db outage", details: { reason: "session_database_unavailable" } } });
+          }
+          return { data: { ...DETAIL_PAGE_1, event_count: 4, last_event_id: 104, events: DETAIL_PAGE_1.events.slice(0, 1) } };
+        }
+        if (afterId === 0) return { data: DETAIL_PAGE_1 };
+        // Page 2 has pending Slack on #103 AND still hasMore=true (#104 not loaded yet).
+        return {
+          data: {
+            ...DETAIL_PAGE_2,
+            events: [{ ...DETAIL_PAGE_2.events[0], slack_ts: delivered ? "1796.103" : null }],
+            page: { after_id: afterId, limit: 100, has_more: true, next_after_id: 103 },
+          },
+        };
+      },
+    });
+
+    renderRoute(<SwarmBoardDetailPage />, {
+      path: "/console/swarm_boards/:board",
+      url: `/console/swarm_boards/${encoded}`,
+      me: adminMe(),
+    });
+
+    expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Auto-refresh: 10s/i }));
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(screen.getByText("Pending Slack")).toBeInTheDocument());
+
+    // Delivery completes while hasMore is still true, AND summary poll fails with 503:
+    // loaded board stays visible with inline warning, and bounded pending revalidation clears Pending Slack!
+    delivered = true;
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/Showing last loaded board state/)).toBeInTheDocument();
+    expect(screen.getByText("C09SWARM · 1796123456.000100")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("Pending Slack")).not.toBeInTheDocument());
   });
 
   it("renders zero-event boards with spawned peers cleanly in list view", async () => {

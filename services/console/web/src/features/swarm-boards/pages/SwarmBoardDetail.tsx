@@ -55,6 +55,10 @@ export default function SwarmBoardDetailPage() {
   );
 }
 
+type FailedTimelineOp =
+  | { kind: "one" | "all" | "tail"; cursor: number }
+  | { kind: "pending"; cursor: number };
+
 interface ExtraTimelineState {
   filterKey: string;
   events: SwarmBoardEvent[];
@@ -62,6 +66,7 @@ interface ExtraTimelineState {
   nextAfterId: number | null;
   lastObservedBoardEventId: number;
   error: unknown;
+  failedOp: FailedTimelineOp | null;
 }
 
 function emptyExtraState(filterKey: string): ExtraTimelineState {
@@ -72,6 +77,7 @@ function emptyExtraState(filterKey: string): ExtraTimelineState {
     nextAfterId: null,
     lastObservedBoardEventId: 0,
     error: null,
+    failedOp: null,
   };
 }
 
@@ -99,27 +105,34 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
   const [extra, setExtra] = useState<ExtraTimelineState>(() => emptyExtraState(filterKey));
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadingAll, setLoadingAll] = useState(false);
+  const [revalidatingPending, setRevalidatingPending] = useState(false);
 
   const runGenRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const pendingGenRef = useRef(0);
+  const pendingAbortRef = useRef<AbortController | null>(null);
   const lastPolledSummaryAtRef = useRef(0);
 
-  const cancelInFlightPagination = useCallback(() => {
+  const cancelInFlight = useCallback(() => {
     runGenRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    pendingGenRef.current += 1;
+    pendingAbortRef.current?.abort();
+    pendingAbortRef.current = null;
     setLoadingMore(false);
     setLoadingAll(false);
+    setRevalidatingPending(false);
   }, []);
 
   useEffect(() => {
-    cancelInFlightPagination();
+    cancelInFlight();
     lastPolledSummaryAtRef.current = 0;
     setExtra(emptyExtraState(filterKey));
     return () => {
-      cancelInFlightPagination();
+      cancelInFlight();
     };
-  }, [filterKey, cancelInFlightPagination]);
+  }, [filterKey, cancelInFlight]);
 
   const summary = useSwarmBoardSummary(board, {
     refetchInterval: autoRefresh ? AUTO_REFRESH_INTERVAL_MS : false,
@@ -158,21 +171,94 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     return null;
   }, [events]);
 
-  // Shared cursor fetcher for Load more (one page), Load all, and Tail catch-up
-  // (multi-page across bursts + revalidation of any pending Slack rows).
-  const fetchPages = useCallback(
-    async (mode: "one" | "all" | "tail") => {
-      if (loadingMore || loadingAll || firstPage.isLoading) return;
-      const tailCursor = nextAfterId ?? 0;
-      const startAfterId =
-        mode === "tail"
-          ? earliestPendingId !== null
-            ? Math.min(tailCursor, Math.max(0, earliestPendingId - 1))
-            : tailCursor
-          : nextAfterId;
+  const loadedEventIds = useMemo(() => new Set(events.map((event) => event.id)), [events]);
 
+  // Bounded O(1) revalidation of visible `Pending Slack` rows: fetches at most
+  // one page starting just before the earliest pending loaded event and updates
+  // ONLY already-loaded event rows in place, never mutating `hasMore` or
+  // `nextAfterId` and working regardless of whether more history exists.
+  const revalidatePending = useCallback(
+    async (explicitCursor?: number) => {
+      if (revalidatingPending || firstPage.isLoading) return;
+      const cursor =
+        explicitCursor ?? (earliestPendingId !== null ? Math.max(0, earliestPendingId - 1) : null);
+      if (cursor === null) return;
+
+      const gen = ++pendingGenRef.current;
+      pendingAbortRef.current?.abort();
+      const controller = new AbortController();
+      pendingAbortRef.current = controller;
+      setRevalidatingPending(true);
+      setExtra((prev) =>
+        prev.filterKey === filterKey && prev.failedOp?.kind === "pending"
+          ? { ...prev, error: null, failedOp: null }
+          : prev,
+      );
+
+      try {
+        const page = await fetchSwarmBoardPage(
+          board,
+          {
+            after_id: cursor,
+            limit: TIMELINE_PAGE_SIZE,
+            kind: kindFilter || undefined,
+            item: itemFilter || undefined,
+            author: authorFilter || undefined,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || pendingGenRef.current !== gen) return;
+        const updates = page.events.filter((event) => loadedEventIds.has(event.id));
+        if (updates.length > 0) {
+          setExtra((prev) => {
+            const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
+            return {
+              ...base,
+              events: mergeEvents(base.events, updates),
+              error: base.failedOp?.kind === "pending" ? null : base.error,
+              failedOp: base.failedOp?.kind === "pending" ? null : base.failedOp,
+            };
+          });
+        }
+      } catch (error) {
+        if (controller.signal.aborted || pendingGenRef.current !== gen) return;
+        setExtra((prev) => {
+          const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
+          return {
+            ...base,
+            error,
+            failedOp: { kind: "pending", cursor },
+          };
+        });
+      } finally {
+        if (pendingGenRef.current === gen) {
+          setRevalidatingPending(false);
+          pendingAbortRef.current = null;
+        }
+      }
+    },
+    [
+      authorFilter,
+      board,
+      earliestPendingId,
+      filterKey,
+      firstPage.isLoading,
+      itemFilter,
+      kindFilter,
+      loadedEventIds,
+      revalidatingPending,
+    ],
+  );
+
+  // Forward cursor fetcher for Load more ("one"), Load all ("all"), and tail
+  // catch-up ("tail"). Saves the exact failed operation and request cursor so
+  // Retry resumes from the exact point of failure without losing progress.
+  const fetchPages = useCallback(
+    async (mode: "one" | "all" | "tail", resumeCursor?: number) => {
+      if (loadingMore || loadingAll || firstPage.isLoading) return;
+      const startAfterId = resumeCursor ?? (mode === "tail" ? (nextAfterId ?? 0) : nextAfterId);
       if (startAfterId === null) return;
-      if (mode !== "tail" && !hasMore) return;
+      if (mode !== "tail" && !hasMore && resumeCursor === undefined) return;
 
       const gen = ++runGenRef.current;
       abortRef.current?.abort();
@@ -181,7 +267,9 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
       setLoadingMore(mode !== "all");
       setLoadingAll(mode === "all");
       setExtra((prev) =>
-        prev.filterKey === filterKey ? { ...prev, error: null } : emptyExtraState(filterKey),
+        prev.filterKey === filterKey && prev.failedOp?.kind !== "pending"
+          ? { ...prev, error: null, failedOp: null }
+          : prev,
       );
 
       let cursor = startAfterId;
@@ -216,7 +304,8 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
               hasMore: page.page.has_more,
               nextAfterId: nextCursor,
               lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
-              error: null,
+              error: base.failedOp?.kind === "pending" ? base.error : null,
+              failedOp: base.failedOp?.kind === "pending" ? base.failedOp : null,
             };
           });
           remaining -= 1;
@@ -234,6 +323,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
         setExtra((prev) => ({
           ...(prev.filterKey === filterKey ? prev : emptyExtraState(filterKey)),
           error,
+          failedOp: { kind: mode, cursor },
         }));
       } finally {
         if (runGenRef.current === gen) {
@@ -246,7 +336,6 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     [
       authorFilter,
       board,
-      earliestPendingId,
       filterKey,
       firstPage.isLoading,
       hasMore,
@@ -258,23 +347,22 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     ],
   );
 
-  // Automatic tail catch-up & pending-Slack revalidation driven by the O(1)
-  // summary poll tick (runs at most once per summary `dataUpdatedAt` tick).
+  // Automatic tail catch-up (when at tail) AND bounded pending-Slack
+  // revalidation (independent of `hasMore`) driven by the O(1) summary poll.
   useEffect(() => {
-    if (!autoRefresh || loadingMore || loadingAll || firstPage.isLoading || firstPage.isError) return;
-    if (hasMore || summary.dataUpdatedAt === 0) return;
+    if (!autoRefresh || firstPage.isLoading || firstPage.isError || summary.dataUpdatedAt === 0) {
+      return;
+    }
+    if (summary.dataUpdatedAt <= lastPolledSummaryAtRef.current) return;
 
-    const hasNewEvents = summaryLastEventId > lastObservedBoardEventId;
-    const shouldRevalidatePending =
-      earliestPendingId !== null && summary.dataUpdatedAt > lastPolledSummaryAtRef.current;
-
-    if (!hasNewEvents && !shouldRevalidatePending) return;
-    if (summary.dataUpdatedAt <= lastPolledSummaryAtRef.current && activeExtra.error !== null) return;
+    const needsTail = !hasMore && summaryLastEventId > lastObservedBoardEventId && !loadingMore && !loadingAll;
+    const needsPending = earliestPendingId !== null && !revalidatingPending;
+    if (!needsTail && !needsPending) return;
 
     lastPolledSummaryAtRef.current = summary.dataUpdatedAt;
-    void fetchPages("tail");
+    if (needsTail) void fetchPages("tail");
+    if (needsPending) void revalidatePending();
   }, [
-    activeExtra.error,
     autoRefresh,
     earliestPendingId,
     fetchPages,
@@ -284,6 +372,8 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     lastObservedBoardEventId,
     loadingAll,
     loadingMore,
+    revalidatingPending,
+    revalidatePending,
     summary.dataUpdatedAt,
     summaryLastEventId,
   ]);
@@ -300,14 +390,6 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
 
   if (summary.isLoading) return <p className="text-sm text-muted-foreground">Loading…</p>;
 
-  if (summary.error instanceof ApiError && summary.error.reason === "session_database_unavailable") {
-    return (
-      <>
-        {back}
-        <WarningAlert className="mb-4 px-4 py-3">{SESSION_DB_UNAVAILABLE}</WarningAlert>
-      </>
-    );
-  }
   if (summary.error instanceof ApiError && summary.error.status === 404) {
     return (
       <>
@@ -318,7 +400,15 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
       </>
     );
   }
-  if (summary.isError || !detail) {
+  if (!detail) {
+    if (summary.error instanceof ApiError && summary.error.reason === "session_database_unavailable") {
+      return (
+        <>
+          {back}
+          <WarningAlert className="mb-4 px-4 py-3">{SESSION_DB_UNAVAILABLE}</WarningAlert>
+        </>
+      );
+    }
     return (
       <>
         {back}
@@ -328,12 +418,16 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
   }
 
   const handleManualRefresh = () => {
+    lastPolledSummaryAtRef.current = Date.now();
     void summary.refetch();
-    if (!hasMore && (activeExtra.events.length > 0 || activeExtra.error !== null || earliestPendingId !== null)) {
+    if (earliestPendingId !== null) {
+      void revalidatePending();
+    }
+    if (!hasMore && (activeExtra.events.length > 0 || activeExtra.failedOp?.kind === "tail")) {
       void fetchPages("tail");
-    } else {
+    } else if (activeExtra.events.length === 0 || firstPage.isError) {
       setExtra((prev) =>
-        prev.filterKey === filterKey ? { ...prev, error: null } : emptyExtraState(filterKey),
+        prev.filterKey === filterKey ? { ...prev, error: null, failedOp: null } : emptyExtraState(filterKey),
       );
       void firstPage.refetch();
     }
@@ -342,10 +436,21 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
   const handleRetryTimeline = () => {
     if (firstPage.isError) {
       setExtra((prev) =>
-        prev.filterKey === filterKey ? { ...prev, error: null } : emptyExtraState(filterKey),
+        prev.filterKey === filterKey ? { ...prev, error: null, failedOp: null } : emptyExtraState(filterKey),
       );
       void firstPage.refetch();
-    } else if (hasMore) {
+      return;
+    }
+    const failedOp = activeExtra.failedOp;
+    if (failedOp) {
+      if (failedOp.kind === "pending") {
+        void revalidatePending(failedOp.cursor);
+      } else {
+        void fetchPages(failedOp.kind, failedOp.cursor);
+      }
+      return;
+    }
+    if (hasMore) {
       void fetchPages("one");
     } else {
       void fetchPages("tail");
@@ -355,6 +460,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
   return (
     <SwarmBoardView
       detail={detail}
+      summaryError={summary.isError ? summary.error : null}
       events={events}
       timelineLoading={firstPage.isLoading}
       timelineError={firstPage.error ?? activeExtra.error}
@@ -369,7 +475,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
       onAuthorFilterChange={setAuthorFilter}
       autoRefresh={autoRefresh}
       onToggleAutoRefresh={() => setAutoRefresh((current) => !current)}
-      isFetching={summary.isFetching || firstPage.isFetching || loadingMore || loadingAll}
+      isFetching={summary.isFetching || firstPage.isFetching || loadingMore || loadingAll || revalidatingPending}
       onRefresh={handleManualRefresh}
       hasNextPage={hasMore && !firstPage.isLoading}
       isFetchingNextPage={loadingMore}
@@ -382,6 +488,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
 
 interface SwarmBoardViewProps {
   detail: SwarmBoardDetail;
+  summaryError: unknown;
   events: SwarmBoardEvent[];
   timelineLoading: boolean;
   timelineError: unknown;
@@ -407,6 +514,7 @@ interface SwarmBoardViewProps {
 
 function SwarmBoardView({
   detail,
+  summaryError,
   events,
   timelineLoading,
   timelineError,
@@ -431,6 +539,8 @@ function SwarmBoardView({
 }: SwarmBoardViewProps) {
   const label = boardDisplayLabel(detail.board, detail.slack);
   const slackUrl = safeSlackThreadUrl(detail.slack);
+  const summaryUnavailable =
+    summaryError instanceof ApiError && summaryError.reason === "session_database_unavailable";
 
   const visibleItems = useMemo(
     () => (statusFilter === "all" ? detail.items : detail.items.filter((item) => item.status === statusFilter)),
@@ -601,6 +711,27 @@ function SwarmBoardView({
           )}
         </div>
       </div>
+
+      {Boolean(summaryError) &&
+        (summaryUnavailable ? (
+          <WarningAlert className="mb-6 px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>{SESSION_DB_UNAVAILABLE} Showing last loaded board state.</span>
+              <Button type="button" variant="outline" size="sm" disabled={isFetching} onClick={onRefresh}>
+                Retry refresh
+              </Button>
+            </div>
+          </WarningAlert>
+        ) : (
+          <ErrorAlert className="mb-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>Could not refresh swarm board summary: {errorMessage(summaryError)}</span>
+              <Button type="button" variant="outline" size="sm" disabled={isFetching} onClick={onRefresh}>
+                Retry refresh
+              </Button>
+            </div>
+          </ErrorAlert>
+        ))}
 
       {/* Section 1: Items Board / Table */}
       <section className="mb-8" aria-label="Items">

@@ -630,18 +630,15 @@ fn parse_list_params(query: &HashMap<String, String>) -> Result<ListBoardsParams
             None
         }
         Some(raw) => {
-            let parsed = parse_plain_i64(raw).ok_or_else(|| {
-                ConsoleError::bad_request("before_event_id must be a non-negative integer")
-            })?;
             let min = if before_board.is_some() { 0 } else { 1 };
-            if parsed < min {
-                let msg = if before_board.is_some() {
-                    "before_event_id must be a non-negative integer"
-                } else {
-                    "before_event_id must be a positive integer"
-                };
-                return Err(ConsoleError::bad_request(msg));
-            }
+            let err_msg = if before_board.is_some() {
+                "before_event_id must be a non-negative integer"
+            } else {
+                "before_event_id must be a positive integer"
+            };
+            let parsed = parse_plain_i64(raw)
+                .filter(|value| *value >= min)
+                .ok_or_else(|| ConsoleError::bad_request(err_msg))?;
             Some(parsed)
         }
     };
