@@ -412,6 +412,95 @@ describe("Swarm Boards UI", () => {
     await waitFor(() => expect(screen.queryByText("Pending Slack")).not.toBeInTheDocument());
   });
 
+  it("preserves independent retry slots when tail catch-up and pending revalidation both fail", async () => {
+    const user = userEvent.setup();
+    const encoded = encodeURIComponent(SAMPLE_BOARD);
+    let phase = 1;
+    let tailAttempts = 0;
+    let pendingAttempts = 0;
+
+    mockApi({
+      [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
+        const afterId = Number(url.searchParams.get("after_id") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "100");
+        if (limit === 1) {
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              event_count: phase === 1 ? 3 : 4,
+              last_event_id: phase === 1 ? 103 : 104,
+              events: DETAIL_PAGE_1.events.slice(0, 1),
+            },
+          };
+        }
+        if (afterId === 0) return { data: DETAIL_PAGE_1 };
+        if (phase === 1) return { data: DETAIL_PAGE_2 };
+
+        if (afterId === 102) {
+          pendingAttempts += 1;
+          if (pendingAttempts === 1) {
+            return apiResponse(500, { error: { message: "pending check failed" } });
+          }
+          return {
+            data: {
+              ...DETAIL_PAGE_2,
+              events: [{ ...DETAIL_PAGE_2.events[0], slack_ts: "1796.103" }],
+              page: { after_id: 102, limit: 100, has_more: true, next_after_id: 103 },
+            },
+          };
+        }
+        tailAttempts += 1;
+        if (tailAttempts === 1) {
+          return apiResponse(500, { error: { message: "tail fetch failed" } });
+        }
+        return {
+          data: {
+            ...DETAIL_PAGE_2,
+            event_count: 4,
+            last_event_id: 104,
+            events: [
+              {
+                id: 104,
+                kind: "DONE",
+                item: "Q2",
+                author: "peer:alpha",
+                author_name: "worker-alpha",
+                message: "Tail recovered #104",
+                slack_ts: "1796.104",
+              },
+            ],
+            page: { after_id: 103, limit: 100, has_more: false, next_after_id: 104 },
+          },
+        };
+      },
+    });
+
+    renderRoute(<SwarmBoardDetailPage />, {
+      path: "/console/swarm_boards/:board",
+      url: `/console/swarm_boards/${encoded}`,
+      me: adminMe(),
+    });
+
+    expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Auto-refresh: 10s/i }));
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(screen.getByText("Pending Slack")).toBeInTheDocument());
+
+    // Both concurrent fetches fail on Refresh; first Retry recovers tail (#104) while keeping pending error visible.
+    phase = 2;
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(/Could not load board events: tail fetch failed/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Tail recovered #104")).toBeInTheDocument();
+    expect(await screen.findByText(/Could not load board events: pending check failed/)).toBeInTheDocument();
+
+    // Second Retry recovers pending revalidation (#103 -> delivered) and clears all errors.
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("Pending Slack")).not.toBeInTheDocument());
+    expect(screen.queryByText(/Could not load board events/)).not.toBeInTheDocument();
+  });
+
   it("renders zero-event boards with spawned peers cleanly in list view", async () => {
     mockApi({
       "GET /api/v1/console/swarm_boards": {

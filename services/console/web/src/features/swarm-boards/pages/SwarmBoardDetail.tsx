@@ -55,9 +55,16 @@ export default function SwarmBoardDetailPage() {
   );
 }
 
-type FailedTimelineOp =
-  | { kind: "one" | "all" | "tail"; cursor: number }
-  | { kind: "pending"; cursor: number };
+interface ForwardFailure {
+  kind: "one" | "all" | "tail";
+  cursor: number;
+  error: unknown;
+}
+
+interface PendingFailure {
+  cursor: number;
+  error: unknown;
+}
 
 interface ExtraTimelineState {
   filterKey: string;
@@ -65,8 +72,8 @@ interface ExtraTimelineState {
   hasMore: boolean | null;
   nextAfterId: number | null;
   lastObservedBoardEventId: number;
-  error: unknown;
-  failedOp: FailedTimelineOp | null;
+  forwardFailure: ForwardFailure | null;
+  pendingFailure: PendingFailure | null;
 }
 
 function emptyExtraState(filterKey: string): ExtraTimelineState {
@@ -76,21 +83,28 @@ function emptyExtraState(filterKey: string): ExtraTimelineState {
     hasMore: null,
     nextAfterId: null,
     lastObservedBoardEventId: 0,
-    error: null,
-    failedOp: null,
+    forwardFailure: null,
+    pendingFailure: null,
   };
 }
 
 /**
- * Merges base and updated/appended events in ascending ID order, allowing newer
- * fetches to replace cached rows by ID (e.g. when `slack_ts` transitions from
- * pending `null` to delivered).
+ * Merges base and updated/appended events in ascending ID order. Confirmed
+ * Slack delivery timestamps (`slack_ts !== null`) are monotonic so an older
+ * snapshot can never mask a confirmed delivery with `null`.
  */
 function mergeEvents(base: SwarmBoardEvent[], updates: SwarmBoardEvent[]): SwarmBoardEvent[] {
   if (updates.length === 0) return base;
   const byId = new Map<number, SwarmBoardEvent>();
   for (const event of base) byId.set(event.id, event);
-  for (const event of updates) byId.set(event.id, event);
+  for (const event of updates) {
+    const existing = byId.get(event.id);
+    if (existing && existing.slack_ts !== null && event.slack_ts === null) {
+      byId.set(event.id, { ...event, slack_ts: existing.slack_ts });
+    } else {
+      byId.set(event.id, event);
+    }
+  }
   return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
@@ -190,9 +204,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
       pendingAbortRef.current = controller;
       setRevalidatingPending(true);
       setExtra((prev) =>
-        prev.filterKey === filterKey && prev.failedOp?.kind === "pending"
-          ? { ...prev, error: null, failedOp: null }
-          : prev,
+        prev.filterKey === filterKey ? { ...prev, pendingFailure: null } : prev,
       );
 
       try {
@@ -208,26 +220,26 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
           controller.signal,
         );
         if (controller.signal.aborted || pendingGenRef.current !== gen) return;
-        const updates = page.events.filter((event) => loadedEventIds.has(event.id));
-        if (updates.length > 0) {
-          setExtra((prev) => {
-            const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
-            return {
-              ...base,
-              events: mergeEvents(base.events, updates),
-              error: base.failedOp?.kind === "pending" ? null : base.error,
-              failedOp: base.failedOp?.kind === "pending" ? null : base.failedOp,
-            };
-          });
-        }
+        // Apply only confirmed (non-null) Slack timestamps to already-loaded rows
+        // so an older snapshot can never shadow a confirmed delivery.
+        const updates = page.events.filter(
+          (event) => loadedEventIds.has(event.id) && event.slack_ts !== null,
+        );
+        setExtra((prev) => {
+          const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
+          return {
+            ...base,
+            events: updates.length > 0 ? mergeEvents(base.events, updates) : base.events,
+            pendingFailure: null,
+          };
+        });
       } catch (error) {
         if (controller.signal.aborted || pendingGenRef.current !== gen) return;
         setExtra((prev) => {
           const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
           return {
             ...base,
-            error,
-            failedOp: { kind: "pending", cursor },
+            pendingFailure: { cursor, error },
           };
         });
       } finally {
@@ -267,9 +279,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
       setLoadingMore(mode !== "all");
       setLoadingAll(mode === "all");
       setExtra((prev) =>
-        prev.filterKey === filterKey && prev.failedOp?.kind !== "pending"
-          ? { ...prev, error: null, failedOp: null }
-          : prev,
+        prev.filterKey === filterKey ? { ...prev, forwardFailure: null } : prev,
       );
 
       let cursor = startAfterId;
@@ -299,13 +309,13 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
                 ? Math.max(highestLoaded ?? 0, page.page.next_after_id)
                 : highestLoaded;
             return {
+              ...base,
               filterKey,
               events: merged,
               hasMore: page.page.has_more,
               nextAfterId: nextCursor,
               lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
-              error: base.failedOp?.kind === "pending" ? base.error : null,
-              failedOp: base.failedOp?.kind === "pending" ? base.failedOp : null,
+              forwardFailure: null,
             };
           });
           remaining -= 1;
@@ -322,8 +332,7 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
         if (controller.signal.aborted || runGenRef.current !== gen) return;
         setExtra((prev) => ({
           ...(prev.filterKey === filterKey ? prev : emptyExtraState(filterKey)),
-          error,
-          failedOp: { kind: mode, cursor },
+          forwardFailure: { kind: mode, cursor, error },
         }));
       } finally {
         if (runGenRef.current === gen) {
@@ -420,34 +429,38 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
   const handleManualRefresh = () => {
     lastPolledSummaryAtRef.current = Date.now();
     void summary.refetch();
-    if (earliestPendingId !== null) {
-      void revalidatePending();
-    }
-    if (!hasMore && (activeExtra.events.length > 0 || activeExtra.failedOp?.kind === "tail")) {
-      void fetchPages("tail");
-    } else if (activeExtra.events.length === 0 || firstPage.isError) {
-      setExtra((prev) =>
-        prev.filterKey === filterKey ? { ...prev, error: null, failedOp: null } : emptyExtraState(filterKey),
-      );
+    const shouldRefetchFirstPage = activeExtra.events.length === 0 || firstPage.isError;
+    if (shouldRefetchFirstPage) {
       void firstPage.refetch();
+      // If we are still on page 1, firstPage.refetch() already reloads all
+      // visible rows; only re-run tail/pending if a prior failure remains.
+      if (activeExtra.forwardFailure) {
+        void fetchPages(activeExtra.forwardFailure.kind, activeExtra.forwardFailure.cursor);
+      }
+      if (activeExtra.pendingFailure) {
+        void revalidatePending(activeExtra.pendingFailure.cursor);
+      }
+      return;
+    }
+    if (earliestPendingId !== null || activeExtra.pendingFailure) {
+      void revalidatePending(activeExtra.pendingFailure?.cursor);
+    }
+    if (!hasMore || activeExtra.forwardFailure?.kind === "tail") {
+      void fetchPages("tail", activeExtra.forwardFailure?.kind === "tail" ? activeExtra.forwardFailure.cursor : undefined);
     }
   };
 
   const handleRetryTimeline = () => {
     if (firstPage.isError) {
-      setExtra((prev) =>
-        prev.filterKey === filterKey ? { ...prev, error: null, failedOp: null } : emptyExtraState(filterKey),
-      );
       void firstPage.refetch();
       return;
     }
-    const failedOp = activeExtra.failedOp;
-    if (failedOp) {
-      if (failedOp.kind === "pending") {
-        void revalidatePending(failedOp.cursor);
-      } else {
-        void fetchPages(failedOp.kind, failedOp.cursor);
-      }
+    if (activeExtra.forwardFailure) {
+      void fetchPages(activeExtra.forwardFailure.kind, activeExtra.forwardFailure.cursor);
+      return;
+    }
+    if (activeExtra.pendingFailure) {
+      void revalidatePending(activeExtra.pendingFailure.cursor);
       return;
     }
     if (hasMore) {
@@ -457,13 +470,16 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     }
   };
 
+  const timelineError =
+    firstPage.error ?? activeExtra.forwardFailure?.error ?? activeExtra.pendingFailure?.error ?? null;
+
   return (
     <SwarmBoardView
       detail={detail}
       summaryError={summary.isError ? summary.error : null}
       events={events}
       timelineLoading={firstPage.isLoading}
-      timelineError={firstPage.error ?? activeExtra.error}
+      timelineError={timelineError}
       onRetryTimeline={handleRetryTimeline}
       statusFilter={statusFilter}
       onStatusFilterChange={setStatusFilter}
