@@ -73,6 +73,8 @@ export interface ScheduledTask {
   timezone: string;
   schedule_label: string;
   enabled: boolean;
+  /** Channel tasks only: each run posts a root message and runs in that Slack thread. */
+  slack_thread?: boolean;
   next_run_at?: string | null;
   last_enqueued_at?: string | null;
   last_run_id?: string | null;
@@ -394,7 +396,10 @@ export async function scheduled_task(
  * defaults to true. Pass `owner: "me"` in a Slack channel thread to create the task for the person
  * who sent the current message instead of the channel: it runs with their permissions and always
  * delivers to their DM (any other `delivery_channel` is refused). It cannot target anyone else, and
- * such tasks are listed and managed from that person's DM, not the channel.
+ * such tasks are listed and managed from that person's DM, not the channel. Pass
+ * `slack_thread: true` on a channel task to have each run post a top-level message in the channel
+ * and run in its thread, so the agent can work there, for example as a swarm board root. Personal
+ * tasks cannot enable it.
  */
 export async function create_scheduled_task(
   args: {
@@ -404,6 +409,7 @@ export async function create_scheduled_task(
     delivery_channel?: string;
     enabled?: boolean;
     owner?: "me";
+    slack_thread?: boolean;
   },
   ctx: Ctx,
 ): Promise<{ task: ScheduledTask }> {
@@ -415,6 +421,7 @@ export async function create_scheduled_task(
   };
   if (args.delivery_channel !== undefined) data.delivery_channel = args.delivery_channel;
   if (args.owner !== undefined) data.owner = args.owner;
+  if (args.slack_thread !== undefined) data.slack_thread = args.slack_thread;
   return {
     task: dataObject(
       await request(ctx, SCHEDULED_TASKS_PATH, {
@@ -430,7 +437,8 @@ export async function create_scheduled_task(
 /**
  * Update selected fields of an owned scheduled task; omitted fields are kept. Pass
  * `cron_expression: ""` to remove the schedule and leave a manual task. Channel tasks always keep
- * delivering to their channel.
+ * delivering to their channel. `slack_thread` (channel tasks only) makes each run post a root
+ * message and run in its thread.
  */
 export async function update_scheduled_task(
   args: {
@@ -440,11 +448,13 @@ export async function update_scheduled_task(
     cron_expression?: string;
     delivery_channel?: string;
     enabled?: boolean;
+    slack_thread?: boolean;
   },
   ctx: Ctx,
 ): Promise<{ task: ScheduledTask }> {
   const data: Record<string, unknown> = {};
-  for (const key of ["name", "prompt", "cron_expression", "delivery_channel", "enabled"] as const) {
+  const keys = ["name", "prompt", "cron_expression", "delivery_channel", "enabled", "slack_thread"] as const;
+  for (const key of keys) {
     const value = args[key];
     if (value !== undefined) data[key] = value;
   }

@@ -52,10 +52,13 @@ const SCHEDULE_INVALID: &str = "is not a valid five-field cron schedule";
 const DELIVERY_UNAVAILABLE: &str = "is not available to the author";
 const NAME_TAKEN: &str = "has already been taken";
 const TIMEZONE_INVALID: &str = "must be an IANA timezone name";
+/// The swarm board needs a Slack channel principal whose channel is the
+/// thread's, so a personal task cannot run in its own thread.
+pub const SLACK_THREAD_CHANNEL_ONLY: &str = "is only available for Slack channel tasks";
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
      cron_expression, timezone, enabled, next_run_at, last_enqueued_at, last_run_id, \
-     last_run_at, last_error, created_at, updated_at";
+     last_run_at, last_error, created_at, updated_at, slack_thread";
 
 /// A `scheduled_tasks` row. Timestamps are naive UTC.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -76,6 +79,8 @@ pub struct ScheduledTask {
     pub last_error: Option<String>,
     pub created_at: PrimitiveDateTime,
     pub updated_at: PrimitiveDateTime,
+    /// Whether a run posts a root message and runs in its Slack thread.
+    pub slack_thread: bool,
 }
 
 /// The task `id` when `author_id` owns it, which is Console's `owned_scope`.
@@ -225,6 +230,7 @@ pub struct ConsoleTaskPayload {
     pub custom_days: Vec<String>,
     pub custom_time: String,
     pub enabled: bool,
+    pub slack_thread: bool,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -272,6 +278,7 @@ impl ConsoleTaskPayload {
             custom_days: task.custom_schedule_days(),
             custom_time: task.custom_schedule_time(),
             enabled: task.enabled,
+            slack_thread: task.slack_thread,
             next_run_at: task.next_run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
@@ -310,6 +317,7 @@ pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTask
         custom_days,
         custom_time,
         enabled: true,
+        slack_thread: false,
         next_run_at: None,
         last_enqueued_at: None,
         last_run_id: None,
@@ -339,6 +347,7 @@ pub struct NewTaskPayload {
     pub custom_days: Vec<String>,
     pub custom_time: String,
     pub enabled: bool,
+    pub slack_thread: bool,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -416,6 +425,7 @@ pub struct SandboxTaskPayload {
     pub timezone: Option<String>,
     pub schedule_label: String,
     pub enabled: bool,
+    pub slack_thread: bool,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -441,6 +451,7 @@ impl From<&ScheduledTask> for SandboxTaskPayload {
             timezone: task.timezone.clone(),
             schedule_label: schedule_label(task.cron_expression.as_deref()),
             enabled: task.enabled,
+            slack_thread: task.slack_thread,
             next_run_at: task.next_run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
@@ -675,6 +686,7 @@ pub struct TaskDraft {
     pub enabled: Option<bool>,
     pub delivery_channel: Option<Option<String>>,
     pub cron_expression: Option<Option<String>>,
+    pub slack_thread: Option<bool>,
 }
 
 /// Who owns the task being written.
@@ -1089,6 +1101,9 @@ async fn save_task(
     if let Some(enabled) = draft.enabled {
         candidate.enabled = enabled;
     }
+    if let Some(slack_thread) = draft.slack_thread {
+        candidate.slack_thread = slack_thread;
+    }
     if let Some(delivery_channel) = draft.delivery_channel {
         candidate.delivery_channel = delivery_channel.unwrap_or_default().trim().to_owned();
     }
@@ -1164,6 +1179,7 @@ async fn save_task(
                 || existing.cron_expression != candidate.cron_expression
                 || existing.timezone != candidate.timezone
                 || existing.enabled != candidate.enabled
+                || existing.slack_thread != candidate.slack_thread
                 || existing.next_run_at != candidate.next_run_at
         }
         None => true,
@@ -1188,6 +1204,7 @@ async fn save_task(
                         "timezone",
                         "enabled",
                         "next_run_at",
+                        "slack_thread",
                     ],
                 )
             );
@@ -1199,6 +1216,7 @@ async fn save_task(
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
                 .bind(candidate.next_run_at)
+                .bind(candidate.slack_thread)
                 .bind(existing.id)
                 .fetch_one(&mut *tx)
                 .await?
@@ -1221,6 +1239,7 @@ async fn save_task(
                     "timezone",
                     "enabled",
                     "next_run_at",
+                    "slack_thread",
                 ],
                 TASK_COLUMNS,
             );
@@ -1234,6 +1253,7 @@ async fn save_task(
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
                 .bind(candidate.next_run_at)
+                .bind(candidate.slack_thread)
                 .fetch_one(&mut *tx)
                 .await?
         }
@@ -1275,6 +1295,9 @@ struct Candidate {
     timezone: Option<String>,
     #[garde(skip)]
     enabled: bool,
+    // Checked against the owner in [`validate`].
+    #[garde(skip)]
+    slack_thread: bool,
     #[garde(skip)]
     next_run_at: Option<PrimitiveDateTime>,
 }
@@ -1289,6 +1312,7 @@ impl From<Option<ScheduledTask>> for Candidate {
                 cron_expression: task.cron_expression,
                 timezone: task.timezone,
                 enabled: task.enabled,
+                slack_thread: task.slack_thread,
                 next_run_at: task.next_run_at,
             },
             None => Self {
@@ -1298,6 +1322,7 @@ impl From<Option<ScheduledTask>> for Candidate {
                 cron_expression: None,
                 timezone: None,
                 enabled: true,
+                slack_thread: false,
                 next_run_at: None,
             },
         }
@@ -1385,6 +1410,9 @@ async fn validate(
         && !delivery_destination_available(&mut *tx, owner, &candidate.delivery_channel).await?
     {
         validation.add("delivery_channel", DELIVERY_UNAVAILABLE);
+    }
+    if candidate.slack_thread && matches!(owner, TaskOwner::Author(_)) {
+        validation.add("slack_thread", SLACK_THREAD_CHANNEL_ONLY);
     }
     let errors = validation.errors().clone();
     Ok(errors)
@@ -3610,6 +3638,7 @@ mod tests {
             cron_expression: Some("0 9 * * *".to_owned()),
             timezone: Some(DEFAULT_TIMEZONE.to_owned()),
             enabled: true,
+            slack_thread: false,
             next_run_at: None,
         }
     }
