@@ -5,6 +5,7 @@ pub mod client;
 mod console;
 mod console_session;
 mod error;
+mod grant_revocation;
 mod hands;
 mod mcp;
 mod routes;

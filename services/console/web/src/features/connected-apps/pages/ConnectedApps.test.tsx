@@ -4,8 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 
 import { oauthGrant } from "@/test/oauth-fixtures";
-import { mockApi, operatorMe, renderRoute } from "@/test/utils";
+import { apiResponse, mockApi, operatorMe, renderRoute } from "@/test/utils";
 
+import { connectedAppsKeys } from "../api";
 import ConnectedAppsPage from "./ConnectedApps";
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -75,6 +76,24 @@ describe("connected apps", () => {
     mockApi({ "GET /api/v1/console/oauth_grants": { data: [], meta: { total: 0 } } });
     renderPage();
     expect(await screen.findByText(/No connected apps/)).toBeInTheDocument();
+  });
+
+  it("shows the error, not a stale empty state, when a refetch fails", async () => {
+    let fail = false;
+    mockApi({
+      "GET /api/v1/console/oauth_grants": () =>
+        fail
+          ? apiResponse(500, { error: { message: "grants are unavailable" } })
+          : { data: [], meta: { total: 0 } },
+    });
+    const { queryClient } = renderPage();
+    expect(await screen.findByText(/No connected apps/)).toBeInTheDocument();
+
+    fail = true;
+    await queryClient.refetchQueries({ queryKey: connectedAppsKeys.all });
+
+    expect(await screen.findByText("grants are unavailable")).toBeInTheDocument();
+    expect(screen.queryByText(/No connected apps/)).not.toBeInTheDocument();
   });
 
   it("shows an error, not the empty state, when the list fails", async () => {

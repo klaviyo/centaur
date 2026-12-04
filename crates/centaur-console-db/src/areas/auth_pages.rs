@@ -420,6 +420,25 @@ impl McpClient {
         self.disabled_at.is_some()
     }
 
+    /// The scopes this client may be granted: its registered scopes. A
+    /// dynamically registered public client stored with no scopes (Console
+    /// rows predating scope registration) keeps the [`DEFAULT_SCOPES`] it was
+    /// always granted; an admin-registered or confidential client gets exactly
+    /// what it was registered for, so a `sessions:*` client never gets
+    /// `mcp:tools`.
+    pub fn allowed_scopes(&self) -> Vec<String> {
+        if self.scopes.is_empty() && !self.is_admin_registered() && !self.is_confidential() {
+            return DEFAULT_SCOPES.map(str::to_owned).to_vec();
+        }
+        self.scopes.clone()
+    }
+
+    /// Whether every one of `scopes` is in [`Self::allowed_scopes`].
+    pub fn allows_scopes(&self, scopes: &[String]) -> bool {
+        let allowed = self.allowed_scopes();
+        scopes.iter().all(|scope| allowed.contains(scope))
+    }
+
     /// Compares `presented` with the stored secret digest in constant time. A
     /// public client has no secret, so nothing verifies for it.
     pub fn verify_secret(&self, presented: &str) -> bool {
@@ -628,15 +647,36 @@ pub async fn rotate_client_secret(pool: &PgPool, id: i64) -> Result<String> {
     Ok(secret)
 }
 
-/// Updates an admin-registered client. Changing its redirect URIs or scopes
-/// revokes every grant it holds, so no consent outlives the terms it was given
-/// under.
+/// A PATCH to an admin-registered client: `None` keeps the stored value. Each
+/// present value is already validated.
+#[derive(Clone, Debug, Default)]
+pub struct ConfidentialClientPatch {
+    pub name: Option<String>,
+    pub redirect_uris: Option<Vec<String>>,
+    pub scopes: Option<Vec<String>>,
+}
+
+/// What [`update_confidential_client`] did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClientUpdate {
+    /// The client was updated; these grants were revoked because its redirect
+    /// URIs or scopes changed.
+    Updated { revoked_grant_ids: Vec<i64> },
+    /// The client is not admin-registered, so it cannot be edited.
+    NotAdminRegistered,
+}
+
+/// Updates an admin-registered client. Only the fields the patch carries are
+/// written, merged onto the row while it is locked, so two concurrent edits of
+/// different fields both land. Changing its redirect URIs or scopes spends its
+/// pending authorization codes and revokes every grant it holds, so no consent
+/// outlives the terms it was given under.
 pub async fn update_confidential_client(
     pool: &PgPool,
     id: i64,
-    client: &NewConfidentialClient,
+    patch: &ConfidentialClientPatch,
     updated_by_id: i64,
-) -> Result<()> {
+) -> Result<ClientUpdate> {
     let mut tx = pool.begin().await?;
     let current: Option<McpClient> = sqlx::query_as(&format!(
         "SELECT {MCP_CLIENT_COLUMNS} FROM mcp_oauth_clients c WHERE c.id = $1 FOR UPDATE"
@@ -647,34 +687,54 @@ pub async fn update_confidential_client(
     let Some(current) = current else {
         return Err(McpOauthClient::not_found());
     };
+    if !current.is_admin_registered() {
+        tx.rollback().await?;
+        return Ok(ClientUpdate::NotAdminRegistered);
+    }
+    let name = patch.name.clone().unwrap_or_else(|| current.name.clone());
+    let redirect_uris = patch
+        .redirect_uris
+        .clone()
+        .unwrap_or_else(|| current.redirect_uris.clone());
+    let scopes = patch
+        .scopes
+        .clone()
+        .unwrap_or_else(|| current.scopes.clone());
     sqlx::query(&write::update_sql(
         McpOauthClient::TABLE,
         &["name", "redirect_uris", "scopes"],
     ))
-    .bind(&client.name)
-    .bind(Value::from(client.redirect_uris.clone()))
-    .bind(Value::from(client.scopes.clone()))
+    .bind(&name)
+    .bind(Value::from(redirect_uris.clone()))
+    .bind(Value::from(scopes.clone()))
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    let reason = if current.redirect_uris != client.redirect_uris {
+    let reason = if current.redirect_uris != redirect_uris {
         Some(RevokeReason::RedirectUrisChanged)
-    } else if current.scopes != client.scopes {
+    } else if current.scopes != scopes {
         Some(RevokeReason::ScopesChanged)
     } else {
         None
     };
+    let mut revoked_grant_ids = Vec::new();
     if let Some(reason) = reason {
-        revoke_grants_for_client(&mut tx, id, reason, Some(updated_by_id)).await?;
+        spend_authorization_codes(&mut tx, id).await?;
+        revoked_grant_ids =
+            revoke_grants_for_client(&mut tx, id, reason, Some(updated_by_id)).await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(ClientUpdate::Updated { revoked_grant_ids })
 }
 
 /// Disables a client: it can no longer authorize, exchange, or refresh, its
 /// outstanding authorization codes are spent, and every grant it holds is
-/// revoked with `client_disabled`.
-pub async fn disable_client(pool: &PgPool, id: i64, disabled_by_id: Option<i64>) -> Result<()> {
+/// revoked with `client_disabled`. Returns the revoked grants.
+pub async fn disable_client(
+    pool: &PgPool,
+    id: i64,
+    disabled_by_id: Option<i64>,
+) -> Result<Vec<i64>> {
     let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE mcp_oauth_clients SET disabled_at = COALESCE(disabled_at, now()), \
@@ -684,9 +744,10 @@ pub async fn disable_client(pool: &PgPool, id: i64, disabled_by_id: Option<i64>)
     .execute(&mut *tx)
     .await?;
     spend_authorization_codes(&mut tx, id).await?;
-    revoke_grants_for_client(&mut tx, id, RevokeReason::ClientDisabled, disabled_by_id).await?;
+    let revoked =
+        revoke_grants_for_client(&mut tx, id, RevokeReason::ClientDisabled, disabled_by_id).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(revoked)
 }
 
 /// Re-enables a client. Grants revoked while it was disabled stay revoked.
@@ -702,10 +763,15 @@ pub async fn enable_client(pool: &PgPool, id: i64) -> Result<()> {
 
 /// Deletes a client with its codes, grants, and refresh tokens. Its grants are
 /// revoked first, in the same transaction, so nothing can refresh while the
-/// delete runs.
-pub async fn delete_client(pool: &PgPool, id: i64, deleted_by_id: Option<i64>) -> Result<u64> {
+/// delete runs. Returns the number of clients deleted and the grants revoked.
+pub async fn delete_client(
+    pool: &PgPool,
+    id: i64,
+    deleted_by_id: Option<i64>,
+) -> Result<(u64, Vec<i64>)> {
     let mut tx = pool.begin().await?;
-    revoke_grants_for_client(&mut tx, id, RevokeReason::ClientDeleted, deleted_by_id).await?;
+    let revoked =
+        revoke_grants_for_client(&mut tx, id, RevokeReason::ClientDeleted, deleted_by_id).await?;
     sqlx::query("DELETE FROM mcp_oauth_authorization_codes WHERE mcp_oauth_client_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -720,7 +786,7 @@ pub async fn delete_client(pool: &PgPool, id: i64, deleted_by_id: Option<i64>) -
         .await?;
     let deleted = model::delete::<McpOauthClient, _>(&mut *tx, id).await?;
     tx.commit().await?;
-    Ok(deleted)
+    Ok((deleted, revoked))
 }
 
 async fn spend_authorization_codes(conn: &mut PgConnection, client_id: i64) -> Result<()> {
@@ -852,6 +918,128 @@ pub async fn consume_authorization_code(pool: &PgPool, id: i64) -> Result<bool> 
     .execute(pool)
     .await?;
     Ok(result.rows_affected() == 1)
+}
+
+/// The grant an authorization-code exchange should create.
+#[derive(Clone, Copy, Debug)]
+pub struct CodeExchange {
+    /// The authorization code row.
+    pub code_id: i64,
+    /// The authenticated client the code must belong to.
+    pub client_id: i64,
+    /// The grant's absolute lifetime. `None` keeps an uncapped `mcp:tools`
+    /// grant.
+    pub max_lifetime_seconds: Option<i64>,
+    /// The first refresh token's lifetime.
+    pub refresh_ttl_seconds: i64,
+}
+
+/// What [`exchange_authorization_code`] did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CodeExchangeOutcome {
+    /// The code was consumed into a new grant with its first refresh token.
+    Issued {
+        grant_id: i64,
+        refresh_token: String,
+        /// The grant's absolute cap as Unix seconds, when it has one.
+        grant_expires_at: Option<i64>,
+    },
+    /// The code was already consumed or expired, or is not this client's.
+    CodeUnusable,
+    /// The client was disabled, or its redirect URIs or scopes no longer
+    /// cover the code. The code is spent.
+    ClientChanged,
+    /// The user is no longer active. The code is spent and every grant of the
+    /// user is revoked.
+    UserInactive,
+}
+
+/// Exchanges an authorization code for a grant in one transaction.
+///
+/// The client row is locked (shared) and re-read, so a concurrent edit,
+/// disable, or delete either lands first, and the code is refused against the
+/// client's current redirect URIs, scopes, and `disabled_at`, or waits for this
+/// exchange and then revokes the grant it created. The user row is locked
+/// (`FOR UPDATE`) and re-checked for `active`, so a concurrent `disable_user`
+/// either commits first and this exchange refuses, or commits after and
+/// revokes the new grant; no live grant is left behind for a disabled user.
+pub async fn exchange_authorization_code(
+    pool: &PgPool,
+    exchange: &CodeExchange,
+) -> Result<CodeExchangeOutcome> {
+    let mut tx = pool.begin().await?;
+    let client: Option<McpClient> = sqlx::query_as(&format!(
+        "SELECT {MCP_CLIENT_COLUMNS} FROM mcp_oauth_clients c WHERE c.id = $1 FOR SHARE"
+    ))
+    .bind(exchange.client_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let code: Option<StoredAuthorizationCode> = sqlx::query_as(
+        "SELECT id, mcp_oauth_client_id AS client_id, user_id, principal_id, redirect_uri, \
+         resource, scopes, code_challenge \
+         FROM mcp_oauth_authorization_codes \
+         WHERE id = $1 AND consumed_at IS NULL AND expires_at > now() FOR UPDATE",
+    )
+    .bind(exchange.code_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(code) = code.filter(|code| code.client_id == exchange.client_id) else {
+        tx.rollback().await?;
+        return Ok(CodeExchangeOutcome::CodeUnusable);
+    };
+    sqlx::query(
+        "UPDATE mcp_oauth_authorization_codes SET consumed_at = now(), updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(code.id)
+    .execute(&mut *tx)
+    .await?;
+    let client_still_covers_code = client.is_some_and(|client| {
+        !client.is_disabled()
+            && client.redirect_uri_allowed(&code.redirect_uri)
+            && client.allows_scopes(&code.scopes)
+    });
+    if !client_still_covers_code {
+        tx.commit().await?;
+        return Ok(CodeExchangeOutcome::ClientChanged);
+    }
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM users WHERE id = $1 FOR UPDATE")
+            .bind(code.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if status.as_deref() != Some("active") {
+        revoke_grants_for_user(&mut tx, code.user_id).await?;
+        tx.commit().await?;
+        return Ok(CodeExchangeOutcome::UserInactive);
+    }
+    let grant_id = create_grant(
+        &mut tx,
+        &NewGrant {
+            client_id: exchange.client_id,
+            user_id: code.user_id,
+            principal_id: code.principal_id,
+            resource: &code.resource,
+            scopes: &code.scopes,
+            max_lifetime_seconds: exchange.max_lifetime_seconds,
+        },
+    )
+    .await?;
+    let (_, refresh_token) =
+        create_refresh_token(&mut tx, grant_id, exchange.refresh_ttl_seconds).await?;
+    let grant_expires_at: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM expires_at)) AS bigint) \
+         FROM mcp_oauth_grants WHERE id = $1",
+    )
+    .bind(grant_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(CodeExchangeOutcome::Issued {
+        grant_id,
+        refresh_token,
+        grant_expires_at,
+    })
 }
 
 /// Why a grant or refresh token stopped working. The values are the schema's
@@ -1019,6 +1207,8 @@ pub struct StoredRefreshToken {
     pub grant_expired: bool,
     /// Seconds until the grant's absolute cap, when it has one.
     pub grant_remaining_seconds: Option<i64>,
+    /// The grant's absolute cap as Unix seconds, when it has one.
+    pub grant_expires_at: Option<i64>,
 }
 
 impl StoredRefreshToken {
@@ -1033,20 +1223,73 @@ const REFRESH_TOKEN_SELECT: &str = "SELECT t.id, t.mcp_oauth_grant_id AS grant_i
      (t.revoked_at IS NOT NULL) AS revoked, t.revoked_reason, (t.expires_at <= now()) AS expired, \
      (g.revoked_at IS NOT NULL) AS grant_revoked, \
      (g.expires_at IS NOT NULL AND g.expires_at <= now()) AS grant_expired, \
-     CAST(EXTRACT(EPOCH FROM (g.expires_at - now())) AS bigint) AS grant_remaining_seconds \
+     CAST(EXTRACT(EPOCH FROM (g.expires_at - now())) AS bigint) AS grant_remaining_seconds, \
+     CAST(FLOOR(EXTRACT(EPOCH FROM g.expires_at)) AS bigint) AS grant_expires_at \
      FROM mcp_oauth_refresh_tokens t JOIN mcp_oauth_grants g ON g.id = t.mcp_oauth_grant_id";
 
 /// The refresh token whose plaintext is `plaintext`, in any state.
+///
+/// A token with no grant was issued by an api-rs release that predates grants
+/// while a rolling upgrade was in flight; it is adopted into a grant of its
+/// own first, exactly as migration 9003 backfilled the tokens that existed
+/// then, so it keeps working.
 pub async fn find_refresh_token_by_hash(
     pool: &PgPool,
     plaintext: &str,
 ) -> Result<Option<StoredRefreshToken>> {
+    let digest = hash_token(plaintext);
+    adopt_legacy_refresh_token(pool, &digest).await?;
     Ok(
         sqlx::query_as(&format!("{REFRESH_TOKEN_SELECT} WHERE t.token_hash = $1"))
-            .bind(hash_token(plaintext))
+            .bind(&digest)
             .fetch_optional(pool)
             .await?,
     )
+}
+
+/// Gives the grantless refresh token with digest `digest`, if there is one, a
+/// grant of its own: uncapped, with the token's client, user, principal,
+/// resource, and scopes, and revoked (`legacy`) when the token already is. The
+/// token row is locked, so concurrent adoptions create one grant.
+async fn adopt_legacy_refresh_token(pool: &PgPool, digest: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let legacy: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM mcp_oauth_refresh_tokens \
+         WHERE token_hash = $1 AND mcp_oauth_grant_id IS NULL FOR UPDATE",
+    )
+    .bind(digest)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(token_id) = legacy else {
+        tx.rollback().await?;
+        return Ok(());
+    };
+    let grant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO mcp_oauth_grants \
+         (mcp_oauth_client_id, user_id, principal_id, resource, scopes, expires_at, \
+          last_used_at, revoked_at, revoked_reason, created_at, updated_at) \
+         SELECT t.mcp_oauth_client_id, t.user_id, t.principal_id, t.resource, t.scopes, NULL, \
+          t.last_used_at, t.revoked_at, \
+          CASE WHEN t.revoked_at IS NULL THEN NULL ELSE 'legacy' END, now(), now() \
+         FROM mcp_oauth_refresh_tokens t WHERE t.id = $1 \
+         RETURNING id",
+    )
+    .bind(token_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE mcp_oauth_refresh_tokens \
+         SET mcp_oauth_grant_id = $2, \
+             revoked_reason = CASE WHEN revoked_at IS NULL THEN revoked_reason \
+                                   ELSE COALESCE(revoked_reason, 'legacy') END \
+         WHERE id = $1",
+    )
+    .bind(token_id)
+    .bind(grant_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The result of presenting a refresh token for rotation.
@@ -1158,39 +1401,45 @@ async fn revoke_grant_in_tx(
     Ok(revoked)
 }
 
-/// Revokes every grant (and refresh token) of client `client_id`.
+/// Revokes every grant (and refresh token) of client `client_id`. Returns the
+/// grants this call revoked.
 async fn revoke_grants_for_client(
     conn: &mut PgConnection,
     client_id: i64,
     reason: RevokeReason,
     revoked_by_id: Option<i64>,
-) -> Result<()> {
-    sqlx::query(
+) -> Result<Vec<i64>> {
+    let revoked: Vec<i64> = sqlx::query_scalar(
         "UPDATE mcp_oauth_grants \
          SET revoked_at = now(), revoked_reason = $2, revoked_by_id = $3, updated_at = now() \
-         WHERE mcp_oauth_client_id = $1 AND revoked_at IS NULL",
+         WHERE mcp_oauth_client_id = $1 AND revoked_at IS NULL RETURNING id",
     )
     .bind(client_id)
     .bind(reason.as_str())
     .bind(revoked_by_id)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    revoke_family_tokens(conn, "mcp_oauth_client_id = $1", client_id).await
+    revoke_family_tokens(conn, "mcp_oauth_client_id = $1", client_id).await?;
+    Ok(revoked)
 }
 
 /// Revokes every grant (and refresh token) of user `user_id` with
 /// `account_disabled`. `disable_user` and the inactive-user token paths share
-/// it.
-pub(crate) async fn revoke_grants_for_user(conn: &mut PgConnection, user_id: i64) -> Result<()> {
-    sqlx::query(
+/// it. Returns the grants this call revoked.
+pub(crate) async fn revoke_grants_for_user(
+    conn: &mut PgConnection,
+    user_id: i64,
+) -> Result<Vec<i64>> {
+    let revoked: Vec<i64> = sqlx::query_scalar(
         "UPDATE mcp_oauth_grants \
          SET revoked_at = now(), revoked_reason = 'account_disabled', updated_at = now() \
-         WHERE user_id = $1 AND revoked_at IS NULL",
+         WHERE user_id = $1 AND revoked_at IS NULL RETURNING id",
     )
     .bind(user_id)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    revoke_family_tokens(conn, "user_id = $1", user_id).await
+    revoke_family_tokens(conn, "user_id = $1", user_id).await?;
+    Ok(revoked)
 }
 
 /// `revoked_at` is a server clock value, so this stays plain SQL. `filter` is
@@ -1208,12 +1457,12 @@ async fn revoke_family_tokens(conn: &mut PgConnection, filter: &str, id: i64) ->
 }
 
 /// Revokes every grant and refresh token of the user. Called when an inactive
-/// user's grant is presented.
-pub async fn revoke_refresh_tokens_for_user(pool: &PgPool, user_id: i64) -> Result<()> {
+/// user's grant is presented. Returns the grants this call revoked.
+pub async fn revoke_refresh_tokens_for_user(pool: &PgPool, user_id: i64) -> Result<Vec<i64>> {
     let mut tx = pool.begin().await?;
-    revoke_grants_for_user(&mut tx, user_id).await?;
+    let revoked = revoke_grants_for_user(&mut tx, user_id).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(revoked)
 }
 
 /// The grant `id`, in any state.
@@ -1275,6 +1524,32 @@ pub async fn grant_is_live(
     client_id: i64,
     principal_id: i64,
 ) -> Result<bool> {
+    grant_admits(pool, grant_id, user_id, client_id, principal_id, true).await
+}
+
+/// Whether an `/mcp` access token's grant still authorizes it: the same live
+/// grant, user, principal, and enabled-client checks as [`grant_is_live`], for
+/// any client kind (dynamic public `mcp:tools` clients included). api-rs checks
+/// this for every `/mcp` token that names a grant (`gid`); tokens issued before
+/// grants existed carry none and keep their signature-and-expiry check.
+pub async fn mcp_grant_is_live(
+    pool: &PgPool,
+    grant_id: i64,
+    user_id: i64,
+    client_id: i64,
+    principal_id: i64,
+) -> Result<bool> {
+    grant_admits(pool, grant_id, user_id, client_id, principal_id, false).await
+}
+
+async fn grant_admits(
+    pool: &PgPool,
+    grant_id: i64,
+    user_id: i64,
+    client_id: i64,
+    principal_id: i64,
+    session_client: bool,
+) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM mcp_oauth_grants g \
          JOIN mcp_oauth_clients c ON c.id = g.mcp_oauth_client_id \
@@ -1283,8 +1558,9 @@ pub async fn grant_is_live(
          WHERE g.id = $1 AND g.user_id = $2 AND g.mcp_oauth_client_id = $3 \
            AND g.principal_id = $4 \
            AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) \
-           AND c.disabled_at IS NULL AND c.registration_source = 'admin' \
-           AND c.token_endpoint_auth_method = 'client_secret_basic' \
+           AND c.disabled_at IS NULL \
+           AND (NOT $5 OR (c.registration_source = 'admin' \
+                           AND c.token_endpoint_auth_method = 'client_secret_basic')) \
            AND u.status = 'active' \
            AND p.kind = 'console_user' AND p.console_user_id = u.id)",
     )
@@ -1292,6 +1568,7 @@ pub async fn grant_is_live(
     .bind(user_id)
     .bind(client_id)
     .bind(principal_id)
+    .bind(session_client)
     .fetch_one(pool)
     .await?)
 }

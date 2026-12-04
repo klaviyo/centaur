@@ -8,6 +8,13 @@
 --    refresh token belongs to one grant; rotating a token keeps the grant, a
 --    replayed (already rotated) token revokes the whole grant, and the grant's
 --    `expires_at` caps how long rotation may extend it.
+--
+-- Rolling upgrades: `mcp_oauth_refresh_tokens.mcp_oauth_grant_id` stays
+-- nullable here. api-rs pods still on the previous release insert refresh
+-- tokens without it while this release rolls out, and a NOT NULL column would
+-- fail their existing MCP OAuth flows. The current code always sets it, adopts
+-- a token that arrives without one into a fresh grant on first use, and a
+-- follow-up migration enforces NOT NULL once no older pod remains.
 
 ALTER TABLE mcp_oauth_clients
     ADD COLUMN IF NOT EXISTS token_endpoint_auth_method character varying DEFAULT 'none' NOT NULL,
@@ -124,7 +131,6 @@ FROM mcp_oauth_grants g
 WHERE g.id = t.mcp_oauth_grant_id AND g.revoked_at IS NOT NULL AND t.revoked_at IS NULL;
 
 ALTER TABLE mcp_oauth_refresh_tokens
-    ALTER COLUMN mcp_oauth_grant_id SET NOT NULL,
     DROP CONSTRAINT IF EXISTS mcp_oauth_refresh_tokens_grant_fk,
     ADD CONSTRAINT mcp_oauth_refresh_tokens_grant_fk
         FOREIGN KEY (mcp_oauth_grant_id) REFERENCES mcp_oauth_grants(id) ON DELETE CASCADE,

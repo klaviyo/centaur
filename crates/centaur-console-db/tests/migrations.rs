@@ -279,6 +279,25 @@ async fn session_oauth_backfills_one_grant_per_legacy_refresh_token() {
     .unwrap();
     assert_eq!(next, 10);
 
+    // The column stays nullable through the rollout: an api-rs pod still on
+    // the previous release inserts refresh tokens without a grant.
+    db.pool
+        .execute(
+            "INSERT INTO mcp_oauth_refresh_tokens (mcp_oauth_client_id, user_id, principal_id, \
+                 resource, scopes, token_hash, expires_at, created_at, updated_at) VALUES \
+                 (1, 1, 1, 'https://a.example.test/mcp', '[\"mcp:tools\"]', 'h-old-pod', \
+                  now() + interval '90 days', now(), now())",
+        )
+        .await
+        .expect("a pre-grant refresh token insert still succeeds");
+    let orphan: Option<i64> = sqlx::query_scalar(
+        "SELECT mcp_oauth_grant_id FROM mcp_oauth_refresh_tokens WHERE token_hash = 'h-old-pod'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(orphan, None);
+
     // A dynamic client keeps no session scope, and existing clients default to
     // public dynamic registrations.
     let clients: Vec<(i64, serde_json::Value, String, String)> = sqlx::query_as(

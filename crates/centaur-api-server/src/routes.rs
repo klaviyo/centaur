@@ -839,6 +839,17 @@ async fn execute_session(
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
+    // A delegated user's turn is bounded: it may run at most the configured
+    // cap however long it asks for, and without a request it gets the cap.
+    let (idle_timeout_ms, max_duration_ms) = if user.is_some() {
+        user_execution_durations(
+            request.idle_timeout_ms,
+            request.max_duration_ms,
+            session_oauth_max_execution_duration_ms(),
+        )
+    } else {
+        (request.idle_timeout_ms, request.max_duration_ms)
+    };
     let metadata = match (api_client, user) {
         (_, Some(Extension(user))) => Some(user_metadata(&user, request.metadata)),
         (Some(Extension(client)), None) => {
@@ -859,8 +870,8 @@ async fn execute_session(
                 idempotency_key: request.idempotency_key,
                 metadata,
                 input_lines: request.input_lines,
-                idle_timeout_ms: request.idle_timeout_ms,
-                max_duration_ms: request.max_duration_ms,
+                idle_timeout_ms,
+                max_duration_ms,
             },
         )
         .await?;
@@ -889,6 +900,34 @@ async fn admit_api_client_execution(
     let attached = client.principals(&state.console_db()?).await?;
     select_principal(&attached, None, Some(bound))?;
     Ok(())
+}
+
+/// The longest a session OAuth user's turn may run by default: one hour.
+const SESSION_OAUTH_MAX_EXECUTION_DURATION_MS: u64 = 60 * 60 * 1000;
+
+/// The cap on a session OAuth user's `max_duration_ms`:
+/// `CENTAUR_SESSION_OAUTH_MAX_EXECUTION_DURATION_MS`, a positive integer, or
+/// one hour when it is unset or invalid.
+fn session_oauth_max_execution_duration_ms() -> u64 {
+    env::var("CENTAUR_SESSION_OAUTH_MAX_EXECUTION_DURATION_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(SESSION_OAUTH_MAX_EXECUTION_DURATION_MS)
+}
+
+/// A user turn's `(idle_timeout_ms, max_duration_ms)`: the requested values
+/// capped at `cap`, with `cap` as the maximum when none was requested. A zero
+/// passes through so the runtime still rejects it.
+fn user_execution_durations(
+    idle_timeout_ms: Option<u64>,
+    max_duration_ms: Option<u64>,
+    cap: u64,
+) -> (Option<u64>, Option<u64>) {
+    (
+        idle_timeout_ms.map(|value| value.min(cap)),
+        Some(max_duration_ms.map_or(cap, |value| value.min(cap))),
+    )
 }
 
 /// Caller-supplied metadata from a session OAuth user, nested so none of its
@@ -1230,6 +1269,22 @@ struct StreamAccess {
     recheck: AccessRecheck,
 }
 
+/// Whether a user stream's live recheck keeps it open. It fails closed: a
+/// recheck that cannot confirm the grant (a database error included) ends the
+/// stream, and the client reconnects with its token.
+fn stream_recheck_admits(live: Result<bool, ApiError>) -> bool {
+    match live {
+        Ok(live) => live,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "failed to re-check a session grant on an event stream; closing it"
+            );
+            false
+        }
+    }
+}
+
 /// The stream bound for `caller`: API clients and session OAuth users are cut
 /// at their token's expiry and on revocation; service callers are not.
 fn stream_access_for(
@@ -1254,16 +1309,9 @@ fn stream_access_for(
                     if !crate::mcp::session_oauth_enabled() {
                         return false;
                     }
-                    match crate::console::guard::session_oauth_grant_live(&pool, &oauth).await {
-                        Ok(live) => live,
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error,
-                                "failed to re-check a session grant on an event stream"
-                            );
-                            true
-                        }
-                    }
+                    stream_recheck_admits(
+                        crate::console::guard::session_oauth_grant_live(&pool, &oauth).await,
+                    )
                 })
             });
             Ok(Some(StreamAccess { deadline, recheck }))
@@ -2336,6 +2384,78 @@ mod webhook_tests {
         )
         .unwrap_err();
         assert!(matches!(error, ApiError::Internal(_)));
+    }
+
+    #[test]
+    fn user_turns_are_capped_at_the_configured_duration() {
+        let cap = 3_600_000;
+        // No request gets the cap; a longer one is cut to it; a shorter one
+        // is kept.
+        assert_eq!(user_execution_durations(None, None, cap), (None, Some(cap)));
+        assert_eq!(
+            user_execution_durations(None, Some(10 * cap), cap),
+            (None, Some(cap))
+        );
+        assert_eq!(
+            user_execution_durations(Some(60_000), Some(120_000), cap),
+            (Some(60_000), Some(120_000))
+        );
+        // An idle timeout can never exceed the capped maximum.
+        assert_eq!(
+            user_execution_durations(Some(5 * cap), None, cap),
+            (Some(cap), Some(cap))
+        );
+        // Zero passes through for the runtime to reject.
+        assert_eq!(
+            user_execution_durations(None, Some(0), cap),
+            (None, Some(0))
+        );
+    }
+
+    #[test]
+    fn the_execution_cap_defaults_to_one_hour() {
+        let _lock = crate::mcp::MCP_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let name = "CENTAUR_SESSION_OAUTH_MAX_EXECUTION_DURATION_MS";
+        let saved = env::var(name).ok();
+        for (value, expected) in [
+            (None, 3_600_000),
+            (Some("900000"), 900_000),
+            (Some(" 120000 "), 120_000),
+            (Some("0"), 3_600_000),
+            (Some("-5"), 3_600_000),
+            (Some("1h"), 3_600_000),
+        ] {
+            // SAFETY: MCP_ENV_LOCK is held.
+            unsafe {
+                match value {
+                    Some(value) => env::set_var(name, value),
+                    None => env::remove_var(name),
+                }
+            }
+            assert_eq!(
+                session_oauth_max_execution_duration_ms(),
+                expected,
+                "{value:?}"
+            );
+        }
+        // SAFETY: MCP_ENV_LOCK is held.
+        unsafe {
+            match saved {
+                Some(value) => env::set_var(name, value),
+                None => env::remove_var(name),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_stream_recheck_closes_the_stream() {
+        assert!(stream_recheck_admits(Ok(true)));
+        assert!(!stream_recheck_admits(Ok(false)));
+        assert!(!stream_recheck_admits(Err(ApiError::Internal(
+            "database unavailable".to_owned()
+        ))));
     }
 
     #[tokio::test(start_paused = true)]

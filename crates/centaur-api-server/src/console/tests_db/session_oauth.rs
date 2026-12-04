@@ -29,6 +29,16 @@ const REDIRECT_URI: &str = "https://bridge.example.test/oauth/callback";
 const VERIFIER: &str = "test-only-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz";
 const INTERNAL_HOST: &str = "api.internal.test";
 
+/// The lifetime settings the token endpoint and api-rs read.
+const OAUTH_TTL_VARS: [&str; 6] = [
+    "CENTAUR_MCP_ACCESS_TOKEN_TTL_SECONDS",
+    "CENTAUR_CONSOLE_MCP_ACCESS_TOKEN_TTL_SECONDS",
+    "CENTAUR_SESSION_OAUTH_ACCESS_TOKEN_TTL_SECONDS",
+    "CENTAUR_SESSION_OAUTH_REFRESH_IDLE_SECONDS",
+    "CENTAUR_SESSION_OAUTH_GRANT_MAX_SECONDS",
+    "CENTAUR_SESSION_OAUTH_MAX_EXECUTION_DURATION_MS",
+];
+
 /// Holds the environment lock and restores every variable it set.
 struct OAuthEnv {
     saved: Vec<(&'static str, Option<String>)>,
@@ -52,6 +62,11 @@ impl OAuthEnv {
             Some("https://console.example.test"),
         );
         env.set("CENTAUR_JWT_SIGNING_SECRET", Some(JWT_SIGNING_SECRET));
+        // Every lifetime starts at its default, whatever the process or an
+        // earlier test left behind; a test that needs another sets it.
+        for ttl in OAUTH_TTL_VARS {
+            env.set(ttl, None);
+        }
         env
     }
 
@@ -1579,4 +1594,549 @@ async fn session_oauth_db_user_tokens_reach_only_their_own_owned_sessions() {
         metadata["authorization_servers"],
         json!(["https://console.example.test"])
     );
+}
+
+/// Authorize-request fields with an explicit resource and optional scope.
+fn authorize_fields_for<'a>(
+    client_id: &'a str,
+    scope: Option<&'a str>,
+    resource: &'a str,
+    challenge: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    let mut fields = vec![
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", REDIRECT_URI),
+        ("state", "state-1"),
+        ("resource", resource),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ];
+    if let Some(scope) = scope {
+        fields.push(("scope", scope));
+    }
+    fields
+}
+
+/// Posts an approving consent form and returns the redirect location.
+async fn approve(app: &Router, user_id: i64, fields: &[(&str, &str)]) -> String {
+    let mut fields = fields.to_vec();
+    fields.push(("decision", "approve"));
+    fields.push(("acknowledge_high_privilege", "yes"));
+    let cookie = cookie_for(user_id, SignInMethod::Sso);
+    let response = send(
+        app,
+        request(
+            Method::POST,
+            "/mcp/oauth/authorize",
+            &[
+                origin(),
+                ("cookie", cookie.as_str()),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            form(&fields),
+        ),
+    )
+    .await;
+    location(&response)
+}
+
+/// An app with a session runtime over an inert sandbox backend.
+async fn runtime_app(fixture: &Fixture, session_url: &str) -> (Router, PgSessionStore) {
+    let store = PgSessionStore::connect(session_url)
+        .await
+        .expect("connect session db");
+    store
+        .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+        .await
+        .expect("migrate session db");
+    let state = AppState::ready_with_pool(
+        SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(Arc::new(InertBackend), SandboxSpec::new("inert")),
+            AcceptingRegistrar,
+        ),
+        None,
+        Some(store.pool().clone()),
+        ApiAuthConfig::testing("test-secret"),
+    )
+    .with_console_db(fixture.pool.clone())
+    .with_console_write_db(fixture.pool.clone())
+    .with_console_session(session_config());
+    (build_router_with_app_state(state), store)
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn session_oauth_db_a_session_only_client_can_never_obtain_mcp_tools() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let _env = OAuthEnv::new();
+    let app = app(&fixture);
+    let (client_id, secret, _) = register_client(&app, &fixture, &["sessions:read"]).await;
+    let (user, _) = fixture.user("scope-escape", "active", false).await;
+    let challenge = challenge();
+
+    // Asking for mcp:tools, for either resource, alone or alongside a session
+    // scope, is refused: it is not among the client's registered scopes.
+    for (scope, resource) in [
+        ("mcp:tools", MCP_PUBLIC_URL),
+        ("mcp:tools", SESSION_RESOURCE),
+        ("sessions:read mcp:tools", SESSION_RESOURCE),
+        ("sessions:write", SESSION_RESOURCE),
+    ] {
+        let fields = authorize_fields_for(&client_id, Some(scope), resource, &challenge);
+        let cookie = cookie_for(user, SignInMethod::Sso);
+        let response = send(
+            &app,
+            request(
+                Method::GET,
+                &authorize_uri(&fields),
+                &[("cookie", cookie.as_str())],
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            query_param(&location(&response), "error").as_deref(),
+            Some("invalid_scope"),
+            "{scope} for {resource}"
+        );
+        let location = approve(&app, user, &fields).await;
+        assert_eq!(
+            query_param(&location, "error").as_deref(),
+            Some("invalid_scope"),
+            "{scope} for {resource}"
+        );
+        assert!(query_param(&location, "code").is_none());
+    }
+
+    // Omitting `scope` means the client's own scopes, never mcp:tools: for
+    // the MCP resource that is a session request at the wrong resource.
+    let fields = authorize_fields_for(&client_id, None, MCP_PUBLIC_URL, &challenge);
+    let location = approve(&app, user, &fields).await;
+    assert_eq!(
+        query_param(&location, "error").as_deref(),
+        Some("invalid_target")
+    );
+    assert!(query_param(&location, "code").is_none());
+
+    // For the session resource it yields exactly the registered scope.
+    let fields = authorize_fields_for(&client_id, None, SESSION_RESOURCE, &challenge);
+    let location = approve(&app, user, &fields).await;
+    let code = query_param(&location, "code").expect("an authorization code");
+    let tokens = exchange(&app, &client_id, &secret, &code).await;
+    assert_eq!(tokens["scope"], "sessions:read");
+    let claims = jwt_claims(tokens["access_token"].as_str().unwrap());
+    assert_eq!(claims["scope"], "sessions:read");
+    assert_eq!(claims["aud"], SESSION_RESOURCE);
+    // A session token is capped at 15 minutes and the session grant.
+    let ttl = tokens["expires_in"].as_i64().unwrap();
+    assert!((1..=900).contains(&ttl), "{ttl}");
+    let scopes: Vec<Value> =
+        sqlx::query_scalar("SELECT scopes FROM mcp_oauth_grants WHERE mcp_oauth_client_id = $1")
+            .bind(centaur_console_db::decode_oid("moc", &client_id).unwrap())
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(scopes, [json!(["sessions:read"])]);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn session_oauth_db_session_token_ttl_ignores_the_mcp_ttl_setting() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let mut env = OAuthEnv::new();
+    let app = app(&fixture);
+    let (client_id, secret, _) = register_client(&app, &fixture, &["sessions:read"]).await;
+    let (user, _) = fixture.user("ttl-isolation", "active", false).await;
+    // A malformed MCP TTL breaks only mcp:tools grants, never session ones.
+    env.set("CENTAUR_MCP_ACCESS_TOKEN_TTL_SECONDS", Some("3600s"));
+    let code = consent(&app, user, &client_id, "sessions:read").await;
+    let tokens = exchange(&app, &client_id, &secret, &code).await;
+    assert_eq!(tokens["expires_in"], 900);
+    let response = refresh(
+        &app,
+        &client_id,
+        &secret,
+        tokens["refresh_token"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    env.set(
+        "CENTAUR_SESSION_OAUTH_ACCESS_TOKEN_TTL_SECONDS",
+        Some("120"),
+    );
+    let code = consent(&app, user, &client_id, "sessions:read").await;
+    assert_eq!(
+        exchange(&app, &client_id, &secret, &code).await["expires_in"],
+        120
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn session_oauth_db_revoking_a_grant_blocks_its_mcp_access_token_at_once() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let _env = OAuthEnv::new();
+    let app = app(&fixture);
+    let response = send(
+        &app,
+        request(
+            Method::POST,
+            "/mcp/oauth/register",
+            &[("content-type", "application/json")],
+            Body::from(json!({ "redirect_uris": [REDIRECT_URI] }).to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let client_id = json_body(response).await["client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (user, _) = fixture.user("mcp-revoke", "active", false).await;
+    let challenge = challenge();
+    let fields = authorize_fields_for(&client_id, Some("mcp:tools"), MCP_PUBLIC_URL, &challenge);
+    let location = approve(&app, user, &fields).await;
+    let code = query_param(&location, "code").expect("an authorization code");
+    let response = token_request(
+        &app,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", &client_id),
+            ("code", &code),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tokens = json_body(response).await;
+    let access = tokens["access_token"].as_str().unwrap().to_owned();
+    let claims = jwt_claims(&access);
+    assert!(claims["gid"].as_str().unwrap().starts_with("mog_"));
+    assert_eq!(claims["aud"], MCP_PUBLIC_URL);
+
+    let ping = |token: String| {
+        let app = app.clone();
+        async move {
+            let bearer = format!("Bearer {token}");
+            send(
+                &app,
+                request(
+                    Method::POST,
+                    "/mcp",
+                    &[
+                        ("host", INTERNAL_HOST),
+                        ("authorization", bearer.as_str()),
+                        ("content-type", "application/json"),
+                    ],
+                    Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string()),
+                ),
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(ping(access.clone()).await, StatusCode::OK);
+
+    // A token issued before grants existed carries no `gid` and keeps
+    // working on its signature and expiry alone.
+    let mut legacy = claims.clone();
+    legacy.as_object_mut().unwrap().remove("gid");
+    let sign = |claims: &Value| {
+        encode(
+            &Header::new(Algorithm::HS256),
+            claims,
+            &EncodingKey::from_secret(JWT_SIGNING_SECRET.as_bytes()).unwrap(),
+        )
+        .unwrap()
+    };
+    let legacy = sign(&legacy);
+    assert_eq!(ping(legacy.clone()).await, StatusCode::OK);
+    // A token naming a grant that does not exist, or a malformed one, is not
+    // admitted.
+    let mut unknown = claims.clone();
+    unknown["gid"] = json!(oid("mog", i64::MAX / 2));
+    assert_eq!(ping(sign(&unknown)).await, StatusCode::UNAUTHORIZED);
+    let mut malformed = claims.clone();
+    malformed["gid"] = json!("mog_");
+    assert_eq!(ping(sign(&malformed)).await, StatusCode::UNAUTHORIZED);
+
+    // RFC 7009 revocation of the access token blocks it immediately, long
+    // before its `exp`.
+    let response = send(
+        &app,
+        request(
+            Method::POST,
+            "/mcp/oauth/revoke",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            form(&[("client_id", &client_id), ("token", &access)]),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(ping(access.clone()).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(ping(legacy).await, StatusCode::OK);
+
+    // So does disabling the user, for another grant's token.
+    let location = approve(&app, user, &fields).await;
+    let code = query_param(&location, "code").unwrap();
+    let response = token_request(
+        &app,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", &client_id),
+            ("code", &code),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    let second = json_body(response).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ping(second.clone()).await, StatusCode::OK);
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(user)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(ping(second).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn session_oauth_db_revocation_ends_the_grants_turns_and_user_turns_are_capped() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let Ok(session_url) = env::var("SESSION_SQLX_TEST_DATABASE_URL") else {
+        eprintln!("skipping: set SESSION_SQLX_TEST_DATABASE_URL for the session tables");
+        return;
+    };
+    let _env = OAuthEnv::new();
+    let (app, store) = runtime_app(&fixture, &session_url).await;
+    let (client_id, secret, _) =
+        register_client(&app, &fixture, &["sessions:read", "sessions:write"]).await;
+    let (owner, _) = fixture.user("turn-owner", "active", false).await;
+    let issue = || {
+        let app = app.clone();
+        let client_id = client_id.clone();
+        let secret = secret.clone();
+        async move {
+            let code = consent(&app, owner, &client_id, "sessions:read sessions:write").await;
+            exchange(&app, &client_id, &secret, &code).await["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let revoked_token = issue().await;
+    let kept_token = issue().await;
+    let revoked_grant = jwt_claims(&revoked_token)["gid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let kept_grant = jwt_claims(&kept_token)["gid"].as_str().unwrap().to_owned();
+    let principal = jwt_claims(&revoked_token)["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let api = |method: Method, path: String, token: String, body: Value| {
+        let app = app.clone();
+        async move {
+            let bearer = format!("Bearer {token}");
+            send(
+                &app,
+                request(
+                    method,
+                    &path,
+                    &[
+                        ("host", INTERNAL_HOST),
+                        ("authorization", bearer.as_str()),
+                        ("content-type", "application/json"),
+                    ],
+                    Body::from(body.to_string()),
+                ),
+            )
+            .await
+        }
+    };
+    let session_path = |key: &str| format!("/api/session/{}", urlencoding::encode(key));
+
+    // Two sessions, each with a turn in flight under a different grant.
+    let mut turns = Vec::new();
+    for (label, token, grant) in [
+        ("revoked", &revoked_token, &revoked_grant),
+        ("kept", &kept_token, &kept_grant),
+    ] {
+        let key = format!("user:{principal}:{label}-{}", fixture.unique);
+        let response = api(
+            Method::POST,
+            session_path(&key),
+            token.clone(),
+            json!({ "harness_type": "codex" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let thread_key = ThreadKey::parse(key.clone()).unwrap();
+        let execution = store
+            .create_execution(
+                &thread_key,
+                None,
+                json!({ "oauth_grant_id": grant, "console_user_id": oid("usr", owner) }),
+            )
+            .await
+            .unwrap()
+            .execution;
+        sqlx::query("UPDATE sessions SET sandbox_id = $2 WHERE thread_key = $1")
+            .bind(&key)
+            .bind(format!("sbx-{label}-{}", fixture.unique))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        turns.push((key, execution.execution_id));
+    }
+    let execution_status = |execution_id: String| {
+        let pool = store.pool().clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, error FROM session_executions WHERE execution_id = $1",
+            )
+            .bind(execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let sandbox = |key: String| {
+        let pool = store.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT sandbox_id FROM sessions WHERE thread_key = $1",
+            )
+            .bind(key)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // The client revokes one grant at the RFC 7009 endpoint: that grant's
+    // turn fails at once and its sandbox is released; the other grant's turn
+    // is untouched.
+    let response = send(
+        &app,
+        request(
+            Method::POST,
+            "/mcp/oauth/revoke",
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("authorization", &basic(&client_id, &secret)),
+            ],
+            form(&[("token", &revoked_token)]),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (revoked_key, revoked_execution) = turns[0].clone();
+    let (kept_key, kept_execution) = turns[1].clone();
+    let (status, error) = execution_status(revoked_execution.clone()).await;
+    assert_eq!(status, "failed");
+    assert!(error.unwrap().contains("revoked"));
+    assert_eq!(sandbox(revoked_key.clone()).await, None);
+    let failed: Value = sqlx::query_scalar(
+        "SELECT payload FROM session_events WHERE thread_key = $1 \
+         AND event_type = 'session.execution_failed'",
+    )
+    .bind(&revoked_key)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(failed["reason"], "access_revoked");
+    assert_eq!(failed["execution_id"], revoked_execution);
+    assert_eq!(execution_status(kept_execution.clone()).await.0, "queued");
+    assert!(sandbox(kept_key.clone()).await.is_some());
+
+    // Disabling the client ends the other grant's turn too.
+    let admin_cookie = cookie_for(fixture.admin, SignInMethod::Sso);
+    let response = send(
+        &app,
+        request(
+            Method::POST,
+            &format!("/api/v1/console/mcp_oauth_clients/{client_id}/disable"),
+            &[origin(), ("cookie", admin_cookie.as_str())],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(execution_status(kept_execution).await.0, "failed");
+    assert_eq!(sandbox(kept_key).await, None);
+
+    // A user's turn never runs longer than the cap, however long it asks for.
+    let response = send(
+        &app,
+        request(
+            Method::POST,
+            &format!("/api/v1/console/mcp_oauth_clients/{client_id}/enable"),
+            &[origin(), ("cookie", admin_cookie.as_str())],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let token = issue().await;
+    for (requested, idempotency_key) in [
+        (json!(36_000_000_u64), "too-long"),
+        (Value::Null, "unspecified"),
+    ] {
+        // One session per turn: a thread runs one turn at a time.
+        let key = format!("user:{principal}:{idempotency_key}-{}", fixture.unique);
+        let response = api(
+            Method::POST,
+            session_path(&key),
+            token.clone(),
+            json!({ "harness_type": "codex" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = api(
+            Method::POST,
+            format!("{}/execute", session_path(&key)),
+            token.clone(),
+            json!({
+                "idempotency_key": idempotency_key,
+                "input_lines": [r#"{"type":"user","text":"hi"}"#],
+                "max_duration_ms": requested,
+            }),
+        )
+        .await;
+        let status = response.status();
+        let body = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{requested}: {body}");
+        let execution_id = body["execution_id"].as_str().unwrap().to_owned();
+        let metadata: Value =
+            sqlx::query_scalar("SELECT metadata FROM session_executions WHERE execution_id = $1")
+                .bind(&execution_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(metadata["max_duration_ms"], 3_600_000, "{requested}");
+        assert_eq!(
+            metadata["oauth_grant_id"],
+            jwt_claims(&token)["gid"],
+            "{requested}"
+        );
+    }
 }

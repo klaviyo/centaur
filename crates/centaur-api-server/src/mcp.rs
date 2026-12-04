@@ -100,6 +100,42 @@ struct McpPrincipal {
     name: String,
     scopes: Vec<String>,
     expires_at: Option<OffsetDateTime>,
+    /// The Console grant the token was issued from, when it names one.
+    grant: Option<McpGrantClaim>,
+}
+
+/// The grant an `/mcp` access token names (`gid`) with the identity it must
+/// still match. Tokens Console issued before grants existed carry no `gid`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct McpGrantClaim {
+    grant_id: i64,
+    user_id: i64,
+    client_id: i64,
+    principal_id: i64,
+}
+
+/// Whether the grant behind an `/mcp` token still authorizes it: a token that
+/// names a grant is admitted only while that grant is live, its user active,
+/// and its client enabled, so revocation ends it at once instead of at `exp`.
+/// A token without a grant (issued before grants existed) is admitted on its
+/// signature and expiry, as before. Without a Console database the grant cannot
+/// be checked, so the token is refused.
+async fn mcp_grant_admits(state: &AppState, principal: &McpPrincipal) -> Result<bool, ApiError> {
+    let Some(grant) = principal.grant else {
+        return Ok(true);
+    };
+    let pool = state.console_db_optional().ok_or_else(|| {
+        ApiError::ServiceUnavailable("the console database is not configured".to_owned())
+    })?;
+    centaur_console_db::areas::auth_pages::mcp_grant_is_live(
+        &pool,
+        grant.grant_id,
+        grant.user_id,
+        grant.client_id,
+        grant.principal_id,
+    )
+    .await
+    .map_err(|error| ApiError::Internal(format!("failed to check the MCP OAuth grant: {error}")))
 }
 
 pub(crate) async fn mcp_post(
@@ -110,6 +146,9 @@ pub(crate) async fn mcp_post(
     let Some(principal) = authenticate_mcp_bearer(&headers)? else {
         return Ok(mcp_unauthorized(&headers));
     };
+    if !mcp_grant_admits(&state, &principal).await? {
+        return Ok(mcp_unauthorized(&headers));
+    }
     if request.jsonrpc.as_deref().unwrap_or("2.0") != "2.0" {
         return Ok(mcp_json_error(
             request.id.unwrap_or(Value::Null),
@@ -590,6 +629,31 @@ fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipa
     if scopes.is_empty() {
         return Ok(None);
     }
+    // A token that names a grant must name it canonically, with the client,
+    // user, and principal it was issued to, so the grant can be re-checked.
+    let grant = match claims.gid.as_deref() {
+        None => None,
+        Some(_) => {
+            let ids = (
+                claims.grant_id(),
+                claims
+                    .sub
+                    .as_deref()
+                    .and_then(|sub| centaur_console_db::decode_oid("usr", sub)),
+                claims.client_id(),
+                centaur_console_db::decode_oid("prn", &claims.principal_id),
+            );
+            let (Some(grant_id), Some(user_id), Some(client_id), Some(principal_id)) = ids else {
+                return Ok(None);
+            };
+            Some(McpGrantClaim {
+                grant_id,
+                user_id,
+                client_id,
+                principal_id,
+            })
+        }
+    };
     let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).ok();
     let token_id = claims.jti.unwrap_or_else(|| {
         let digest = Sha256::digest(token.as_bytes());
@@ -613,6 +677,7 @@ fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipa
         name,
         scopes,
         expires_at,
+        grant,
     }))
 }
 
@@ -1463,6 +1528,7 @@ mod mcp_tests {
             name: "Test".to_owned(),
             scopes: vec!["mcp:tools".to_owned()],
             expires_at: None,
+            grant: None,
         };
         for (tool, arguments) in [
             ("search", Value::Null),

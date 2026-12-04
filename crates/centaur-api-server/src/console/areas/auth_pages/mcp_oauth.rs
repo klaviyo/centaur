@@ -34,15 +34,15 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use centaur_console_db::{
     ConsoleUser, ConsoleUserStatus,
     areas::auth_pages::{
-        DEFAULT_GRANT_TYPES, DEFAULT_RESPONSE_TYPES, DEFAULT_SCOPES, McpClient, NewGrant,
-        NewMcpClient, REFRESH_TOKEN_TTL_SECONDS, RevokeReason, RotateOutcome, SESSION_SCOPES,
-        allowed_redirect_uri, consume_authorization_code, create_authorization_code, create_grant,
-        create_mcp_client, create_refresh_token, find_grant, find_mcp_client,
-        find_refresh_token_by_hash, find_usable_authorization_code, is_session_scope,
-        principal_foreign_id, provision_user_principal, requests_session_scope, revoke_grant,
-        revoke_refresh_tokens_for_user, rotate_refresh_token, session_access_token_ttl_seconds,
-        session_grant_max_seconds, session_refresh_idle_seconds, strict_https_redirect_uri,
-        touch_mcp_client_last_used,
+        CodeExchange, CodeExchangeOutcome, DEFAULT_GRANT_TYPES, DEFAULT_RESPONSE_TYPES,
+        DEFAULT_SCOPES, McpClient, NewMcpClient, REFRESH_TOKEN_TTL_SECONDS, RevokeReason,
+        RotateOutcome, SESSION_SCOPES, SUPPORTED_SCOPES, allowed_redirect_uri,
+        create_authorization_code, create_mcp_client, exchange_authorization_code as exchange_code,
+        find_grant, find_mcp_client, find_refresh_token_by_hash, find_usable_authorization_code,
+        is_session_scope, principal_foreign_id, provision_user_principal, requests_session_scope,
+        revoke_grant, revoke_refresh_tokens_for_user, rotate_refresh_token,
+        session_access_token_ttl_seconds, session_grant_max_seconds, session_refresh_idle_seconds,
+        strict_https_redirect_uri, touch_mcp_client_last_used,
     },
     find_console_user,
     model::{self, ConsoleModel},
@@ -67,6 +67,7 @@ use crate::{
         request::{ConsoleBody, ConsoleForm, ConsoleQuery},
     },
     console_session::ConsoleSessionConfig,
+    grant_revocation::end_grant_executions,
     mcp::{
         session_oauth_enabled, session_oauth_require_sso, session_resource_url,
         verify_console_user_jwt,
@@ -511,24 +512,9 @@ pub(super) async fn token(
     ConsoleForm(request): ConsoleForm<TokenRequest>,
 ) -> Response {
     let _config = console_config(&state);
-    // The TTL is a strict positive integer now: an invalid value is this
-    // endpoint's own 400 in the RFC 6749 error body, not a silent
-    // prefix/fallback. Check it before a grant can consume a code.
-    let ttl = match access_token_ttl_seconds() {
-        Ok(ttl) => ttl,
-        Err(message) => {
-            return no_store(oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                &message,
-            ));
-        }
-    };
     let response = match request.grant_type.as_deref() {
-        Some("authorization_code") => {
-            exchange_authorization_code(&state, &headers, &request, ttl).await
-        }
-        Some("refresh_token") => exchange_refresh_token(&state, &headers, &request, ttl).await,
+        Some("authorization_code") => exchange_authorization_code(&state, &headers, &request).await,
+        Some("refresh_token") => exchange_refresh_token(&state, &headers, &request).await,
         _ => oauth_error(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
@@ -671,20 +657,27 @@ struct GrantLifetimes {
 }
 
 impl GrantLifetimes {
-    fn for_resource(session: bool, mcp_access_ttl: i64) -> Self {
+    /// A session grant's lifetimes come from the `CENTAUR_SESSION_OAUTH_*`
+    /// settings alone; only an `mcp:tools` grant reads
+    /// `CENTAUR_MCP_ACCESS_TOKEN_TTL_SECONDS`, whose invalid value is this
+    /// endpoint's own 400 in the RFC 6749 error body, not a silent
+    /// prefix/fallback. It is checked before a grant can consume a code.
+    #[allow(clippy::result_large_err)]
+    fn for_resource(session: bool) -> Result<Self, Response> {
         if session {
-            Self {
+            return Ok(Self {
                 grant_max: Some(session_grant_max_seconds()),
                 refresh_ttl: session_refresh_idle_seconds(),
                 access_ttl: session_access_token_ttl_seconds(),
-            }
-        } else {
-            Self {
-                grant_max: None,
-                refresh_ttl: REFRESH_TOKEN_TTL_SECONDS,
-                access_ttl: mcp_access_ttl,
-            }
+            });
         }
+        let access_ttl = access_token_ttl_seconds()
+            .map_err(|message| oauth_error(StatusCode::BAD_REQUEST, "invalid_request", &message))?;
+        Ok(Self {
+            grant_max: None,
+            refresh_ttl: REFRESH_TOKEN_TTL_SECONDS,
+            access_ttl,
+        })
     }
 }
 
@@ -713,7 +706,6 @@ async fn exchange_authorization_code(
     state: &AppState,
     headers: &HeaderMap,
     request: &TokenRequest,
-    ttl: i64,
 ) -> Response {
     let pool = match state.console_session_db() {
         Ok(pool) => pool,
@@ -752,6 +744,10 @@ async fn exchange_authorization_code(
     if session && let Some(refusal) = session_grant_refusal(&client) {
         return refusal;
     }
+    let lifetimes = match GrantLifetimes::for_resource(session) {
+        Ok(lifetimes) => lifetimes,
+        Err(response) => return response,
+    };
     let user = match active_grant_user(
         &pool,
         code.user_id,
@@ -762,41 +758,34 @@ async fn exchange_authorization_code(
         Ok(user) => user,
         Err(response) => return response,
     };
-    let consumed = match consume_authorization_code(&pool, code.id).await {
-        Ok(consumed) => consumed,
-        Err(error) => return ConsoleError::internal(error).into_response(),
-    };
-    if !consumed {
-        return invalid_grant("Authorization code is invalid or expired.");
-    }
-    if user.status != ConsoleUserStatus::Active {
-        if let Err(error) = revoke_refresh_tokens_for_user(&pool, user.id).await {
-            return ConsoleError::internal(error).into_response();
-        }
-        return invalid_grant("User account is not active.");
-    }
-    let lifetimes = GrantLifetimes::for_resource(session, ttl);
-    let issued = async {
-        let mut tx = pool.begin().await?;
-        let grant_id = create_grant(
-            &mut tx,
-            &NewGrant {
-                client_id: client.id,
-                user_id: user.id,
-                principal_id: code.principal_id,
-                resource: &code.resource,
-                scopes: &code.scopes,
-                max_lifetime_seconds: lifetimes.grant_max,
-            },
-        )
-        .await?;
-        let (_, refresh) = create_refresh_token(&mut tx, grant_id, lifetimes.refresh_ttl).await?;
-        tx.commit().await?;
-        Ok::<_, centaur_console_db::Error>((grant_id, refresh))
-    }
+    // The code is consumed, the client's current terms and the user's status
+    // re-checked under row locks, and the grant created, all in one
+    // transaction.
+    let exchanged = exchange_code(
+        &pool,
+        &CodeExchange {
+            code_id: code.id,
+            client_id: client.id,
+            max_lifetime_seconds: lifetimes.grant_max,
+            refresh_ttl_seconds: lifetimes.refresh_ttl,
+        },
+    )
     .await;
-    let (grant_id, refresh) = match issued {
-        Ok(issued) => issued,
+    let (grant_id, refresh, grant_expires_at) = match exchanged {
+        Ok(CodeExchangeOutcome::Issued {
+            grant_id,
+            refresh_token,
+            grant_expires_at,
+        }) => (grant_id, refresh_token, grant_expires_at),
+        Ok(CodeExchangeOutcome::CodeUnusable) => {
+            return invalid_grant("Authorization code is invalid or expired.");
+        }
+        Ok(CodeExchangeOutcome::ClientChanged) => {
+            return invalid_grant("The client's registration changed since this code was issued.");
+        }
+        Ok(CodeExchangeOutcome::UserInactive) => {
+            return invalid_grant("User account is not active.");
+        }
         Err(error) => return ConsoleError::internal(error).into_response(),
     };
     if let Err(error) = touch_mcp_client_last_used(&pool, client.id).await {
@@ -812,7 +801,8 @@ async fn exchange_authorization_code(
             resource: &code.resource,
             scopes: &code.scopes,
             refresh_token: &refresh,
-            access_ttl: access_ttl_within_grant(lifetimes.access_ttl, lifetimes.grant_max),
+            access_ttl: lifetimes.access_ttl,
+            expires_at: grant_expires_at,
         },
         console_config(state),
     )
@@ -823,7 +813,6 @@ async fn exchange_refresh_token(
     state: &AppState,
     headers: &HeaderMap,
     request: &TokenRequest,
-    ttl: i64,
 ) -> Response {
     let pool = match state.console_session_db() {
         Ok(pool) => pool,
@@ -853,6 +842,10 @@ async fn exchange_refresh_token(
     if session && let Some(refusal) = session_grant_refusal(&client) {
         return refusal;
     }
+    let lifetimes = match GrantLifetimes::for_resource(session) {
+        Ok(lifetimes) => lifetimes,
+        Err(response) => return response,
+    };
     let user = match active_grant_user(
         &pool,
         refresh.user_id,
@@ -864,23 +857,25 @@ async fn exchange_refresh_token(
         Err(response) => return response,
     };
     if user.status != ConsoleUserStatus::Active {
-        if let Err(error) = revoke_refresh_tokens_for_user(&pool, user.id).await {
-            return ConsoleError::internal(error).into_response();
+        match revoke_refresh_tokens_for_user(&pool, user.id).await {
+            Ok(revoked) => end_grant_executions(state, &revoked).await,
+            Err(error) => return ConsoleError::internal(error).into_response(),
         }
         return invalid_grant("User account is not active.");
     }
-    let lifetimes = GrantLifetimes::for_resource(session, ttl);
     let rotated = match rotate_refresh_token(&pool, refresh.id, lifetimes.refresh_ttl).await {
         Ok(RotateOutcome::Rotated { refresh_token }) => refresh_token,
         Ok(RotateOutcome::Replayed { grant_id }) => {
             // A rotated token came back: either the client retried or someone
-            // else holds a copy. The whole family is revoked either way.
+            // else holds a copy. The whole family is revoked either way, and
+            // so are the turns it started.
             tracing::warn!(
                 grant_id = %model::McpOauthGrant::oid(grant_id),
                 client_id = %client.public_client_id(),
                 user_id = %model::User::oid(refresh.user_id),
                 "refresh token replay detected; revoked the grant"
             );
+            end_grant_executions(state, &[grant_id]).await;
             return invalid_grant("Refresh token is invalid or expired.");
         }
         Ok(RotateOutcome::Invalid) => return invalid_grant("Refresh token is invalid or expired."),
@@ -899,21 +894,23 @@ async fn exchange_refresh_token(
             resource: &refresh.resource,
             scopes: &refresh.scopes,
             refresh_token: &rotated,
-            access_ttl: access_ttl_within_grant(
-                lifetimes.access_ttl,
-                refresh.grant_remaining_seconds,
-            ),
+            access_ttl: lifetimes.access_ttl,
+            expires_at: refresh.grant_expires_at,
         },
         console_config(state),
     )
     .await
 }
 
-/// An access token never outlives its grant's absolute cap.
-fn access_ttl_within_grant(ttl: i64, grant_remaining_seconds: Option<i64>) -> i64 {
-    match grant_remaining_seconds {
-        Some(remaining) => ttl.min(remaining.max(1)),
-        None => ttl,
+/// An access token's `exp`, `now + ttl`, never past its grant's absolute cap
+/// `grant_expires_at` (Unix seconds). `None` when the cap has already passed,
+/// so no token can be signed at all.
+fn access_token_exp(now: i64, ttl: i64, grant_expires_at: Option<i64>) -> Option<i64> {
+    let exp = now.saturating_add(ttl);
+    match grant_expires_at {
+        Some(cap) if cap <= now => None,
+        Some(cap) => Some(exp.min(cap)),
+        None => Some(exp),
     }
 }
 
@@ -957,11 +954,14 @@ pub(super) async fn revoke(
     if let Some((grant_id, grant_client_id)) = grant_id {
         if grant_client_id == client.id {
             match revoke_grant(&pool, grant_id, RevokeReason::Client, None).await {
-                Ok(true) => tracing::info!(
-                    grant_id = %model::McpOauthGrant::oid(grant_id),
-                    client_id = %client.public_client_id(),
-                    "OAuth grant revoked by its client"
-                ),
+                Ok(true) => {
+                    tracing::info!(
+                        grant_id = %model::McpOauthGrant::oid(grant_id),
+                        client_id = %client.public_client_id(),
+                        "OAuth grant revoked by its client"
+                    );
+                    end_grant_executions(&state, &[grant_id]).await;
+                }
                 Ok(false) => {}
                 Err(error) => return no_store(ConsoleError::internal(error).into_response()),
             }
@@ -1030,7 +1030,10 @@ struct Grant<'a> {
     resource: &'a str,
     scopes: &'a [String],
     refresh_token: &'a str,
+    /// The configured access-token lifetime, before the grant's cap.
     access_ttl: i64,
+    /// The grant's absolute cap (Unix seconds), when it has one.
+    expires_at: Option<i64>,
 }
 
 #[allow(clippy::result_large_err)]
@@ -1056,8 +1059,13 @@ async fn render_token_response(
         Ok(secret) => secret,
         Err(response) => return response,
     };
+    // `exp` is capped against the grant's absolute `expires_at` at signing
+    // time, so no access token outlives the grant it came from.
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let ttl = grant.access_ttl;
+    let Some(exp) = access_token_exp(now, grant.access_ttl, grant.expires_at) else {
+        return invalid_grant("The grant has expired.");
+    };
+    let ttl = exp - now;
     let scope = grant.scopes.join(" ");
     let foreign_id = match principal_foreign_id(pool, grant.principal_id).await {
         Ok(Some(foreign_id)) => foreign_id,
@@ -1069,7 +1077,7 @@ async fn render_token_response(
         iss: public_base_url(config),
         sub: model::User::oid(grant.user.id),
         aud: grant.resource,
-        exp: now + ttl,
+        exp,
         nbf: now - 5,
         iat: now,
         jti: format!("mcpjwt_{}", random_hex(16)),
@@ -1251,8 +1259,17 @@ async fn validate_authorization(
             "code_challenge is required.",
         ));
     }
-    let scopes = normalize_scope_param(params.scope.clone(), &DEFAULT_SCOPES);
-    let session = scopes.iter().any(|scope| is_session_scope(scope));
+    // Every requested scope must be one the client is registered for, and an
+    // omitted `scope` means the client's own registered scopes, never the
+    // `mcp:tools` default: a client registered only for `sessions:*` can never
+    // obtain an uncapped `mcp:tools` grant.
+    let allowed = client.allowed_scopes();
+    let scopes = normalize_scope_param(params.scope.clone(), &[]);
+    let scopes = if scopes.is_empty() {
+        allowed.clone()
+    } else {
+        scopes
+    };
     let redirect_error = |error: &str, description: &str| {
         authorization_redirect(
             &client,
@@ -1262,6 +1279,7 @@ async fn validate_authorization(
             description,
         )
     };
+    let session = scopes.iter().any(|scope| is_session_scope(scope));
     if session {
         if !session_oauth_enabled() {
             return Err(redirect_error(
@@ -1275,19 +1293,29 @@ async fn validate_authorization(
                 "This client may not request session scopes.",
             ));
         }
-        // Session scopes are never mixed with any other scope, and a client
-        // gets only the session scopes an admin registered it for.
-        let outside: Vec<&str> = scopes
+    }
+    let outside: Vec<&str> = scopes
+        .iter()
+        .filter(|scope| !SUPPORTED_SCOPES.contains(&scope.as_str()) || !allowed.contains(scope))
+        .map(String::as_str)
+        .collect();
+    if scopes.is_empty() || !outside.is_empty() {
+        return Err(redirect_error(
+            "invalid_scope",
+            &format!("Unsupported scope: {}.", outside.join(" ")),
+        ));
+    }
+    if session {
+        // Session scopes are never mixed with any other scope.
+        let mixed: Vec<&str> = scopes
             .iter()
-            .filter(|scope| {
-                !SESSION_SCOPES.contains(&scope.as_str()) || !client.scopes.contains(scope)
-            })
+            .filter(|scope| !SESSION_SCOPES.contains(&scope.as_str()))
             .map(String::as_str)
             .collect();
-        if !outside.is_empty() {
+        if !mixed.is_empty() {
             return Err(redirect_error(
                 "invalid_scope",
-                &format!("Unsupported scope: {}.", outside.join(" ")),
+                &format!("Unsupported scope: {}.", mixed.join(" ")),
             ));
         }
         // `redirect_uri_allowed` already matched a registered URI exactly; a
@@ -1918,9 +1946,17 @@ mod tests {
 
     #[test]
     fn access_tokens_never_outlive_their_grant() {
-        assert_eq!(access_ttl_within_grant(900, None), 900);
-        assert_eq!(access_ttl_within_grant(900, Some(30 * 24 * 3600)), 900);
-        assert_eq!(access_ttl_within_grant(900, Some(120)), 120);
-        assert_eq!(access_ttl_within_grant(900, Some(-5)), 1);
+        let now = 1_000_000;
+        assert_eq!(access_token_exp(now, 900, None), Some(now + 900));
+        assert_eq!(
+            access_token_exp(now, 900, Some(now + 30 * 24 * 3600)),
+            Some(now + 900)
+        );
+        // The cap is the grant's absolute expiry at signing time.
+        assert_eq!(access_token_exp(now, 900, Some(now + 120)), Some(now + 120));
+        assert_eq!(access_token_exp(now, 900, Some(now + 1)), Some(now + 1));
+        // A grant whose cap has passed signs nothing.
+        assert_eq!(access_token_exp(now, 900, Some(now)), None);
+        assert_eq!(access_token_exp(now, 900, Some(now - 5)), None);
     }
 }

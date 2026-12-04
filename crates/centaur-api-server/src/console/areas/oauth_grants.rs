@@ -15,10 +15,11 @@ use axum::{
 use centaur_console_db::ConsoleUser;
 use centaur_console_db::FieldErrors;
 use centaur_console_db::areas::auth_pages::{
-    GrantFilter, GrantRow, McpClientDetail, NewConfidentialClient, RevokeReason, SESSION_SCOPES,
-    admin_mcp_client, admin_mcp_clients, create_confidential_client, delete_client, disable_client,
-    enable_client, find_grant, list_grants, list_grants_for_user, revoke_grant,
-    rotate_client_secret, strict_https_redirect_uri, update_confidential_client,
+    ClientUpdate, ConfidentialClientPatch, GrantFilter, GrantRow, McpClientDetail,
+    NewConfidentialClient, RevokeReason, SESSION_SCOPES, admin_mcp_client, admin_mcp_clients,
+    create_confidential_client, delete_client, disable_client, enable_client, find_grant,
+    list_grants, list_grants_for_user, revoke_grant, rotate_client_secret,
+    strict_https_redirect_uri, update_confidential_client,
 };
 use centaur_console_db::model::{ConsoleModel, McpOauthClient, McpOauthGrant, User as UserModel};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ use crate::{
         http::{ConsoleError, created_data, json_data, no_content},
         request::{ConsoleData, ConsoleQuery},
     },
+    grant_revocation::end_grant_executions,
 };
 
 pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
@@ -162,6 +164,7 @@ async fn revoke_my_grant(
             user_id = %UserModel::oid(user.id),
             "user revoked an OAuth grant"
         );
+        end_grant_executions(&state, &[grant.id]).await;
     }
     Ok(no_content())
 }
@@ -221,6 +224,7 @@ async fn revoke_any_grant(
             admin_id = %UserModel::oid(user.id),
             "admin revoked an OAuth grant"
         );
+        end_grant_executions(&state, &[grant.id]).await;
     }
     Ok(no_content())
 }
@@ -311,13 +315,46 @@ fn validated_client(
     redirect_uris: &[String],
     scopes: &[String],
 ) -> Result<NewConfidentialClient, ConsoleError> {
+    let patch = validated_patch(Some(name), Some(redirect_uris), Some(scopes))?;
+    Ok(NewConfidentialClient {
+        name: patch.name.unwrap_or_default(),
+        redirect_uris: patch.redirect_uris.unwrap_or_default(),
+        scopes: patch.scopes.unwrap_or_default(),
+    })
+}
+
+/// [`validated_client`]'s rules for the fields a PATCH carries; an absent
+/// field stays absent so the stored value is kept.
+fn validated_patch(
+    name: Option<&str>,
+    redirect_uris: Option<&[String]>,
+    scopes: Option<&[String]>,
+) -> Result<ConfidentialClientPatch, ConsoleError> {
     let mut errors = FieldErrors::new();
+    let name = name.map(|name| validate_name(&mut errors, name));
+    let redirect_uris = redirect_uris.map(|uris| validate_redirect_uris(&mut errors, uris));
+    let scopes = scopes.map(|scopes| validate_scopes(&mut errors, scopes));
+    if !errors.is_empty() {
+        return Err(errors.into());
+    }
+    Ok(ConfidentialClientPatch {
+        name,
+        redirect_uris,
+        scopes,
+    })
+}
+
+fn validate_name(errors: &mut FieldErrors, name: &str) -> String {
     let name = name.trim();
     if name.is_empty() {
         errors.add("name", "can't be blank");
     } else if name.chars().count() > 200 {
         errors.add("name", "is too long (maximum is 200 characters)");
     }
+    name.to_owned()
+}
+
+fn validate_redirect_uris(errors: &mut FieldErrors, redirect_uris: &[String]) -> Vec<String> {
     let mut uris: Vec<String> = Vec::new();
     for uri in redirect_uris {
         if !strict_https_redirect_uri(uri) {
@@ -334,6 +371,10 @@ fn validated_client(
     } else if redirect_uris.len() > 20 {
         errors.add("redirect_uris", "may include at most 20 redirect URIs");
     }
+    uris
+}
+
+fn validate_scopes(errors: &mut FieldErrors, scopes: &[String]) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
     for scope in scopes {
         let scope = scope.trim();
@@ -349,14 +390,7 @@ fn validated_client(
     if kept.is_empty() && !scopes.iter().any(|scope| !scope.trim().is_empty()) {
         errors.add("scopes", "must include at least one scope");
     }
-    if !errors.is_empty() {
-        return Err(errors.into());
-    }
-    Ok(NewConfidentialClient {
-        name: name.to_owned(),
-        redirect_uris: uris,
-        scopes: kept,
-    })
+    kept
 }
 
 async fn load_client(pool: &sqlx::PgPool, id: &str) -> Result<McpClientDetail, ConsoleError> {
@@ -424,20 +458,28 @@ async fn update_client(
     let pool = common::pool(&state)?;
     let current = load_client(&pool, &id).await?;
     if !current.client.is_admin_registered() {
-        return Err(ConsoleError::unprocessable(
-            "only an admin-registered client can be edited",
-        ));
+        return Err(not_editable());
     }
-    let client = validated_client(
-        data.name.as_deref().unwrap_or(&current.client.name),
-        data.redirect_uris
-            .as_deref()
-            .unwrap_or(&current.client.redirect_uris),
-        data.scopes.as_deref().unwrap_or(&current.client.scopes),
+    // Only the fields the PATCH carries are validated and written; the merge
+    // onto the stored row happens under its lock, so a concurrent edit of
+    // another field is never overwritten with a stale value.
+    let patch = validated_patch(
+        data.name.as_deref(),
+        data.redirect_uris.as_deref(),
+        data.scopes.as_deref(),
     )?;
-    update_confidential_client(&pool, current.client.id, &client, user.id).await?;
+    match update_confidential_client(&pool, current.client.id, &patch, user.id).await? {
+        ClientUpdate::Updated { revoked_grant_ids } => {
+            end_grant_executions(&state, &revoked_grant_ids).await;
+        }
+        ClientUpdate::NotAdminRegistered => return Err(not_editable()),
+    }
     let detail = load_client(&pool, &id).await?;
     Ok(json_data(client_payload(&detail, None)))
+}
+
+fn not_editable() -> ConsoleError {
+    ConsoleError::unprocessable("only an admin-registered client can be edited")
 }
 
 async fn destroy_client(
@@ -447,12 +489,13 @@ async fn destroy_client(
 ) -> Result<Response, ConsoleError> {
     let pool = common::pool(&state)?;
     let client = load_client(&pool, &id).await?;
-    delete_client(&pool, client.client.id, Some(user.id)).await?;
+    let (_, revoked) = delete_client(&pool, client.client.id, Some(user.id)).await?;
     tracing::info!(
         client_id = %client.client.public_client_id(),
         admin_id = %UserModel::oid(user.id),
         "admin deleted an OAuth client"
     );
+    end_grant_executions(&state, &revoked).await;
     Ok(no_content())
 }
 
@@ -485,12 +528,13 @@ async fn disable(
 ) -> Result<Response, ConsoleError> {
     let pool = common::pool(&state)?;
     let client = load_client(&pool, &id).await?;
-    disable_client(&pool, client.client.id, Some(user.id)).await?;
+    let revoked = disable_client(&pool, client.client.id, Some(user.id)).await?;
     tracing::info!(
         client_id = %client.client.public_client_id(),
         admin_id = %UserModel::oid(user.id),
         "admin disabled an OAuth client"
     );
+    end_grant_executions(&state, &revoked).await;
     let detail = load_client(&pool, &id).await?;
     Ok(json_data(client_payload(&detail, None)))
 }

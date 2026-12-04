@@ -1925,6 +1925,11 @@ the Console `Origin`, and is validated again. `decision=approve` issues a
 single-use code and redirects (`302`) to the `redirect_uri` with `code` and
 `state`; any other decision redirects with `error=access_denied`.
 
+Every requested scope must be one the client is registered for, and an
+omitted `scope` means the client's registered scopes (a dynamically registered
+client stored with none keeps `mcp:tools`), so a client registered only for
+session scopes can never obtain `mcp:tools`.
+
 Session scopes (`sessions:read`, `sessions:write`) follow stricter rules; see
 `docs/session-oauth.md`. They are refused unless `CENTAUR_SESSION_OAUTH_ENABLED`
 is on and the client is an enabled, admin-registered confidential client
@@ -1943,13 +1948,19 @@ failed client authentication is `401 invalid_client` with
 `WWW-Authenticate: Basic`. Refresh tokens rotate on every use; presenting an
 already-rotated refresh token revokes its whole grant and answers
 `invalid_grant`. Session access tokens live 15 minutes and carry the grant id
-as `gid`.
+as `gid`; no access token's `exp` passes its grant's absolute `expires_at`. An
+authorization code is exchanged against the client's current redirect URIs,
+scopes, and enabled state and the user's current status, under row locks; a
+code the client no longer covers is `invalid_grant`.
 
 `POST /mcp/oauth/revoke` (RFC 7009) takes `token` (a refresh token or a
 Console access token) and the same client authentication, revokes the grant
 the token belongs to when it was issued to that client, and answers
 `200 {}` with `Cache-Control: no-store` whether or not the token existed. The
-token and revocation endpoints also answer on internal hosts.
+token and revocation endpoints also answer on internal hosts. Revoking a grant
+here or through any Console route also fails its queued and running session
+executions and releases their sandboxes, and `/mcp` refuses an access token
+whose `gid` names a grant that is no longer live.
 
 ### Console views of bearer resources
 

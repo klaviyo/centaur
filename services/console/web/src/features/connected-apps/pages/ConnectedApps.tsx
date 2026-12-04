@@ -35,9 +35,13 @@ function ConnectedApps() {
       {grants.isLoading && <p className="text-sm text-muted-foreground">Loading…</p>}
       {grants.data &&
         (grants.data.length === 0 ? (
-          <EmptyState>
-            No connected apps. When you authorize an app to use your Centaur account, it appears here.
-          </EmptyState>
+          // After a failed refetch the cached empty list is stale: the error
+          // alert stands alone instead of claiming nothing is connected.
+          !grants.isError && (
+            <EmptyState>
+              No connected apps. When you authorize an app to use your Centaur account, it appears here.
+            </EmptyState>
+          )
         ) : (
           <ul className="grid gap-4" aria-label="Connected apps">
             {grants.data.map((grant) => (

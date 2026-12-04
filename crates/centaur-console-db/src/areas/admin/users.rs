@@ -144,8 +144,8 @@ pub async fn approve_user(pool: &PgPool, id: i64, approver_id: i64) -> Result<()
 }
 
 /// Disable the account and revoke its OAuth grants and their refresh tokens,
-/// in the same transaction.
-pub async fn disable_user(pool: &PgPool, id: i64) -> Result<()> {
+/// in the same transaction. Returns the grants it revoked.
+pub async fn disable_user(pool: &PgPool, id: i64) -> Result<Vec<i64>> {
     let mut transaction = pool.begin().await?;
     sqlx::query(&write::update_sql(UserModel::TABLE, &["status"]))
         .bind("disabled")
@@ -154,9 +154,9 @@ pub async fn disable_user(pool: &PgPool, id: i64) -> Result<()> {
         .await?;
     // Every grant the user consented to stops at once, with its refresh
     // tokens, stamped `account_disabled`.
-    crate::areas::auth_pages::revoke_grants_for_user(&mut transaction, id).await?;
+    let revoked = crate::areas::auth_pages::revoke_grants_for_user(&mut transaction, id).await?;
     transaction.commit().await?;
-    Ok(())
+    Ok(revoked)
 }
 
 /// Promoting also activates: an admin must be able to use the console.

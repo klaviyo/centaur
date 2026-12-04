@@ -41,10 +41,23 @@ pub(crate) struct AccessDeadline {
 impl AccessDeadline {
     /// The deadline for a token that expires at `expires_at` (Unix seconds).
     pub(crate) fn from_unix_expiry(expires_at: i64, recheck_every: Duration) -> Self {
-        let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
-        let remaining = u64::try_from(expires_at.saturating_sub(now_unix)).unwrap_or(0);
+        Self::from_unix_expiry_at(expires_at, time::OffsetDateTime::now_utc(), recheck_every)
+    }
+
+    /// The deadline for `expires_at` as seen at wall-clock `now`. The time
+    /// left is computed at full precision, so a token due in 0.2s gets 0.2s,
+    /// not a whole second rounded from the current second.
+    fn from_unix_expiry_at(
+        expires_at: i64,
+        now: time::OffsetDateTime,
+        recheck_every: Duration,
+    ) -> Self {
+        let remaining = time::OffsetDateTime::from_unix_timestamp(expires_at)
+            .ok()
+            .and_then(|expires| Duration::try_from(expires - now).ok())
+            .unwrap_or(Duration::ZERO);
         Self {
-            at: Instant::now() + Duration::from_secs(remaining),
+            at: Instant::now() + remaining,
             recheck_every,
         }
     }
@@ -103,7 +116,7 @@ impl CutReason {
 
 /// Resolves when access ends: at the deadline, or when a recheck reports
 /// access gone. `recheck` returns `false` once access is gone; a failed lookup
-/// should return `true` and leave the deadline to end the stream.
+/// should also return `false`, so the stream fails closed.
 pub(crate) async fn access_ended<F, Fut>(deadline: AccessDeadline, mut recheck: F) -> CutReason
 where
     F: FnMut() -> Fut,
@@ -310,6 +323,28 @@ mod tests {
             .collect()
             .await;
         assert_eq!(items, ["cut:token_expired"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_keeps_sub_second_precision() {
+        let expires_at = 1_000_000;
+        // 0.25s before the token's expiry second.
+        let now = time::OffsetDateTime::from_unix_timestamp(expires_at).unwrap()
+            - time::Duration::milliseconds(250);
+        let started = Instant::now();
+        let deadline =
+            AccessDeadline::from_unix_expiry_at(expires_at, now, Duration::from_secs(10));
+        assert_eq!(deadline.at - started, Duration::from_millis(250));
+        // 1.75s before: whole and fractional seconds both survive.
+        let now = now - time::Duration::milliseconds(1500);
+        let deadline =
+            AccessDeadline::from_unix_expiry_at(expires_at, now, Duration::from_secs(10));
+        assert_eq!(deadline.at - started, Duration::from_millis(1750));
+        // Already past: no time at all.
+        let now = time::OffsetDateTime::from_unix_timestamp(expires_at + 1).unwrap();
+        let deadline =
+            AccessDeadline::from_unix_expiry_at(expires_at, now, Duration::from_secs(10));
+        assert_eq!(deadline.at, started);
     }
 
     #[test]

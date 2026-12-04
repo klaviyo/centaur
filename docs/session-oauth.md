@@ -48,7 +48,9 @@ session scope only when it is `client_secret_basic` and `registration_source =
    with `response_type=code`, its `client_id`, a registered `redirect_uri`,
    `scope=sessions:read sessions:write` (session scopes only, never mixed with
    `mcp:tools`), `resource=<session resource>` exactly, and an S256 PKCE
-   challenge.
+   challenge. Every requested scope must be one the client is registered for;
+   an omitted `scope` means the client's registered scopes, so a client
+   registered only for `sessions:*` can never obtain `mcp:tools`.
 2. The user must be signed in to the Console **with SSO**. A password session,
    or a cookie issued before the sign-in method was recorded, sees a "Single
    sign-on required" page. `CENTAUR_SESSION_OAUTH_REQUIRE_SSO=false` lifts this
@@ -58,7 +60,11 @@ session scope only when it is `client_secret_basic` and `registration_source =
    required checkbox; approving without ticking it is a `422`.
 4. The app exchanges the code at `POST /mcp/oauth/token` with HTTP Basic
    client authentication and the PKCE verifier. A missing or wrong secret is
-   `401 invalid_client` with `WWW-Authenticate: Basic`.
+   `401 invalid_client` with `WWW-Authenticate: Basic`. The exchange locks the
+   client and user rows and re-checks them: a code whose client was disabled,
+   or whose redirect URI or scopes the client no longer has, is refused, and so
+   is a user disabled in the meantime. Editing a client's redirect URIs or
+   scopes also spends its pending codes.
 5. The response carries a 15-minute access token and a refresh token. The
    access token is an HS256 JWT with `aud` (exactly the session resource),
    `sub` (`usr_…`), `principal_id` (`prn_…`), `client_id` (`moc_…`), and `gid`
@@ -84,8 +90,9 @@ tokens one consent produces.
   (`CENTAUR_SESSION_OAUTH_REFRESH_IDLE_SECONDS`). The grant ends 30 days after
   consent however often it refreshes (`CENTAUR_SESSION_OAUTH_GRANT_MAX_SECONDS`).
   Access tokens live 15 minutes (`CENTAUR_SESSION_OAUTH_ACCESS_TOKEN_TTL_SECONDS`)
-  and never outlive the grant. `mcp:tools` grants keep their existing
-  lifetimes.
+  and never outlive the grant: `exp` is `min(now + ttl, grant expires_at)` at
+  signing time. `mcp:tools` grants keep their existing lifetimes, and only they
+  read `CENTAUR_MCP_ACCESS_TOKEN_TTL_SECONDS`.
 
 ## Revocation
 
@@ -105,6 +112,18 @@ request, when any of these happens:
 The revocation endpoint answers `200 {}` with `Cache-Control: no-store` for any
 token, known or not, and revokes only grants issued to the authenticated
 client. Rotating a client secret does not revoke grants.
+
+Revocation also ends the work the grant started. Every `/execute` a session
+token makes is tagged with its grant (`oauth_grant_id` in the execution
+metadata); once a revocation commits, each queued or running execution of that
+grant fails with a `session.execution_failed` event (`reason:
+access_revoked`) and its session's sandbox is released. This is best effort: a
+failure is logged and never undoes or fails the revocation.
+
+The same applies to `/mcp`: an `/mcp` access token that names a grant (`gid`)
+is admitted only while that grant is live, its user active, and its client
+enabled, so revoking it blocks the token at once. Tokens issued before grants
+existed carry no `gid` and keep their signature-and-expiry check.
 
 ## How api-rs enforces it
 
@@ -126,13 +145,18 @@ For every request with a session token, api-rs:
 5. on create, rejects a `principal` in the body, binds the session to the
    token's principal, never restarts an existing session onto another harness,
    and nests caller metadata under `user_metadata` beside `console_user_id`,
-   `oauth_client_id`, and `oauth_grant_id`.
+   `oauth_client_id`, and `oauth_grant_id`;
+6. on `/execute`, caps `max_duration_ms` at
+   `CENTAUR_SESSION_OAUTH_MAX_EXECUTION_DURATION_MS` (one hour by default),
+   using the cap when none is given, and caps `idle_timeout_ms` the same way.
 
 An open event stream is cut exactly at the access token's expiry, and within
 15 seconds of the grant being revoked, with a final `session.stream_error`
-event whose `error` is `token_expired` or `access_revoked`. The client
-refreshes its token and reconnects with `after_event_id`. API client streams
-follow the same rule.
+event whose `error` is `token_expired` or `access_revoked`. The expiry is kept
+to sub-second precision. A recheck that fails (for example, the database is
+unreachable) also ends the stream with `access_revoked`: it fails closed. The
+client refreshes its token and reconnects with `after_event_id`. API client
+streams follow the same rule.
 
 ## Configuration
 
@@ -143,7 +167,17 @@ follow the same rule.
 | `CENTAUR_SESSION_OAUTH_REFRESH_IDLE_SECONDS` | `1209600` (14 days) | Refresh-token idle lifetime. |
 | `CENTAUR_SESSION_OAUTH_GRANT_MAX_SECONDS` | `2592000` (30 days) | Grant absolute lifetime. |
 | `CENTAUR_SESSION_OAUTH_ACCESS_TOKEN_TTL_SECONDS` | `900` | Access-token lifetime. |
+| `CENTAUR_SESSION_OAUTH_MAX_EXECUTION_DURATION_MS` | `3600000` (1 hour) | The longest a session-token `/execute` turn may run; longer requests are capped. |
 | `CENTAUR_MCP_PUBLIC_URL` | none | Required; the session resource is derived from it. |
+
+## Rolling out
+
+Migration `9003` keeps `mcp_oauth_refresh_tokens.mcp_oauth_grant_id`
+nullable, so api-rs pods still on the previous release keep issuing and
+rotating `mcp:tools` refresh tokens during a rolling deploy. The new release
+always sets it and adopts a token that arrives without one into its own grant
+on first use. A follow-up migration enforces `NOT NULL` once no older pod
+remains.
 
 ## Turning it off in an incident
 

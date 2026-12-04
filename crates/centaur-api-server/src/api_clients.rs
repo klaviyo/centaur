@@ -113,8 +113,13 @@ pub(crate) async fn api_client_still_reads(pool: &PgPool, caller: &Authenticated
         Ok(_) => refreshed.has_capability(Capability::SessionsRead),
         Err(ApiError::Unauthorized(_)) => false,
         Err(error) => {
-            tracing::warn!(error = %error, "failed to re-check API client on an event stream");
-            true
+            // Fail closed: a recheck that cannot confirm access ends the
+            // stream; the client reconnects with its token.
+            tracing::warn!(
+                error = %error,
+                "failed to re-check API client on an event stream; closing it"
+            );
+            false
         }
     }
 }

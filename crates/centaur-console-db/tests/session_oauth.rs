@@ -9,11 +9,13 @@
 
 use centaur_console_db::areas::admin::disable_user;
 use centaur_console_db::areas::auth_pages::{
-    GrantFilter, NewConfidentialClient, NewGrant, NewMcpClient, RevokeReason, RotateOutcome,
-    create_confidential_client, create_grant, create_mcp_client, create_refresh_token,
-    delete_client, disable_client, enable_client, find_refresh_token_by_hash, grant_is_live,
-    hash_token, list_grants, list_grants_for_user, revoke_grant, rotate_client_secret,
-    rotate_refresh_token, update_confidential_client,
+    ClientUpdate, CodeExchange, CodeExchangeOutcome, ConfidentialClientPatch, GrantFilter,
+    NewConfidentialClient, NewGrant, NewMcpClient, RevokeReason, RotateOutcome,
+    create_authorization_code, create_confidential_client, create_grant, create_mcp_client,
+    create_refresh_token, delete_client, disable_client, enable_client,
+    exchange_authorization_code, find_mcp_client_by_id, find_refresh_token_by_hash, grant_is_live,
+    hash_token, list_grants, list_grants_for_user, mcp_grant_is_live, revoke_grant,
+    rotate_client_secret, rotate_refresh_token, update_confidential_client,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -464,42 +466,60 @@ async fn grants_die_with_their_user_client_or_terms() {
 
     // Changing the client's redirect URIs revokes its grants.
     let (grant, _) = world.grant(client, Some(3600), 600).await;
-    update_confidential_client(
+    let updated = update_confidential_client(
         &world.pool,
         client,
-        &NewConfidentialClient {
-            name: "renamed".to_owned(),
-            redirect_uris: vec!["https://bridge.example.test/other".to_owned()],
-            scopes: vec!["sessions:read".to_owned(), "sessions:write".to_owned()],
+        &ConfidentialClientPatch {
+            name: Some("renamed".to_owned()),
+            redirect_uris: Some(vec!["https://bridge.example.test/other".to_owned()]),
+            scopes: None,
         },
         world.user,
     )
     .await
     .unwrap();
     assert_eq!(
+        updated,
+        ClientUpdate::Updated {
+            revoked_grant_ids: vec![grant]
+        }
+    );
+    assert_eq!(
         world.grant_reason(grant).await.as_deref(),
         Some("redirect_uris_changed")
     );
     // A rename alone revokes nothing.
     let (grant, _) = world.grant(client, Some(3600), 600).await;
-    update_confidential_client(
+    let updated = update_confidential_client(
         &world.pool,
         client,
-        &NewConfidentialClient {
-            name: "renamed again".to_owned(),
-            redirect_uris: vec!["https://bridge.example.test/other".to_owned()],
-            scopes: vec!["sessions:read".to_owned(), "sessions:write".to_owned()],
+        &ConfidentialClientPatch {
+            name: Some("renamed again".to_owned()),
+            ..ConfidentialClientPatch::default()
         },
         world.user,
     )
     .await
     .unwrap();
+    assert_eq!(
+        updated,
+        ClientUpdate::Updated {
+            revoked_grant_ids: vec![]
+        }
+    );
     assert_eq!(world.grant_reason(grant).await, None);
+    let stored = find_mcp_client_by_id(&world.pool, client)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.name, "renamed again");
+    assert_eq!(stored.redirect_uris, ["https://bridge.example.test/other"]);
 
     // Disabling the client revokes and blocks; enabling does not resurrect.
-    disable_client(&world.pool, client, Some(world.user))
+    let revoked = disable_client(&world.pool, client, Some(world.user))
         .await
         .unwrap();
+    assert_eq!(revoked, [grant]);
     assert_eq!(
         world.grant_reason(grant).await.as_deref(),
         Some("client_disabled")
@@ -517,7 +537,10 @@ async fn grants_die_with_their_user_client_or_terms() {
         .await
         .unwrap();
     assert!(!world.live(grant, client).await);
-    disable_user(&world.pool, world.user).await.unwrap();
+    assert_eq!(
+        disable_user(&world.pool, world.user).await.unwrap(),
+        [grant]
+    );
     assert_eq!(
         world.grant_reason(grant).await.as_deref(),
         Some("account_disabled")
@@ -576,4 +599,399 @@ async fn grants_die_with_their_user_client_or_terms() {
             .await
             .unwrap();
     assert_eq!(remaining, 0);
+}
+
+impl World {
+    /// An authorization code for `client` with the given redirect URI and
+    /// scopes.
+    async fn code(&self, client: i64, redirect_uri: &str, scopes: &[&str]) -> i64 {
+        let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+        let plaintext = create_authorization_code(
+            &self.pool,
+            client,
+            self.user,
+            self.principal,
+            redirect_uri,
+            "challenge",
+            "https://api.example.test/api/session",
+            &scopes,
+        )
+        .await
+        .unwrap();
+        sqlx::query_scalar("SELECT id FROM mcp_oauth_authorization_codes WHERE code_hash = $1")
+            .bind(hash_token(&plaintext))
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn exchange(&self, client: i64, code: i64) -> CodeExchangeOutcome {
+        exchange_authorization_code(
+            &self.pool,
+            &CodeExchange {
+                code_id: code,
+                client_id: client,
+                max_lifetime_seconds: Some(3600),
+                refresh_ttl_seconds: 600,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn live_grants(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mcp_oauth_grants WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(self.user)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+}
+
+const CALLBACK: &str = "https://bridge.example.test/cb";
+
+#[tokio::test]
+async fn legacy_refresh_tokens_without_a_grant_still_insert_and_are_adopted_on_use() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let client = create_mcp_client(
+        &world.pool,
+        &NewMcpClient {
+            name: format!("tools-{}", unique()),
+            redirect_uris: vec!["http://127.0.0.1:3000/cb".to_owned()],
+            grant_types: vec!["authorization_code".to_owned(), "refresh_token".to_owned()],
+            response_types: vec!["code".to_owned()],
+            scopes: vec!["mcp:tools".to_owned()],
+            metadata: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    // The previous api-rs release's exact insert, which knows nothing of
+    // grants, still succeeds while a rolling upgrade is in flight.
+    let plaintext = format!("mcprt_legacy_{}", unique());
+    let legacy_id: i64 = sqlx::query_scalar(
+        "INSERT INTO mcp_oauth_refresh_tokens \
+         (mcp_oauth_client_id, user_id, principal_id, resource, scopes, token_hash, \
+          expires_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, \
+          (now() + ($7 * interval '1 second')), now(), now()) RETURNING id",
+    )
+    .bind(client.id)
+    .bind(world.user)
+    .bind(world.principal)
+    .bind("https://api.example.test/mcp")
+    .bind(json!(["mcp:tools"]))
+    .bind(hash_token(&plaintext))
+    .bind(90_i64 * 24 * 3600)
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    let nullable: String = sqlx::query_scalar(
+        "SELECT is_nullable FROM information_schema.columns \
+         WHERE table_name = 'mcp_oauth_refresh_tokens' AND column_name = 'mcp_oauth_grant_id'",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    assert_eq!(nullable, "YES");
+
+    // The current release finds it by adopting it into a grant of its own,
+    // once, however many lookups race.
+    let (first, second) = tokio::join!(
+        find_refresh_token_by_hash(&world.pool, &plaintext),
+        find_refresh_token_by_hash(&world.pool, &plaintext),
+    );
+    let first = first.unwrap().expect("the legacy token is found");
+    let second = second.unwrap().expect("the legacy token is found");
+    assert_eq!(first.id, legacy_id);
+    assert_eq!(first.grant_id, second.grant_id);
+    assert!(first.usable());
+    assert_eq!(first.grant_expires_at, None);
+    let grants: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM mcp_oauth_grants WHERE mcp_oauth_client_id = $1")
+            .bind(client.id)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(grants, 1);
+    assert!(
+        mcp_grant_is_live(
+            &world.pool,
+            first.grant_id,
+            world.user,
+            client.id,
+            world.principal
+        )
+        .await
+        .unwrap()
+    );
+
+    // It rotates like any other token in its new grant.
+    let RotateOutcome::Rotated { refresh_token } = rotate_refresh_token(&world.pool, first.id, 600)
+        .await
+        .unwrap()
+    else {
+        panic!("the adopted token rotates");
+    };
+    let rotated = find_refresh_token_by_hash(&world.pool, &refresh_token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rotated.grant_id, first.grant_id);
+}
+
+#[tokio::test]
+async fn mcp_grants_are_live_until_revoked_for_any_client_kind() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let client = create_mcp_client(
+        &world.pool,
+        &NewMcpClient {
+            name: format!("tools-{}", unique()),
+            redirect_uris: vec!["http://127.0.0.1:3000/cb".to_owned()],
+            grant_types: vec!["authorization_code".to_owned()],
+            response_types: vec!["code".to_owned()],
+            scopes: vec!["mcp:tools".to_owned()],
+            metadata: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    let (grant, _) = world.grant(client.id, None, 600).await;
+    let live = || mcp_grant_is_live(&world.pool, grant, world.user, client.id, world.principal);
+    assert!(live().await.unwrap());
+    // The session check additionally needs an admin confidential client.
+    assert!(!world.live(grant, client.id).await);
+    // Another user's or principal's claims never match.
+    assert!(
+        !mcp_grant_is_live(
+            &world.pool,
+            grant,
+            world.user + 1_000_000,
+            client.id,
+            world.principal
+        )
+        .await
+        .unwrap()
+    );
+    revoke_grant(&world.pool, grant, RevokeReason::Client, None)
+        .await
+        .unwrap();
+    assert!(!live().await.unwrap());
+
+    let (grant, _) = world.grant(client.id, None, 600).await;
+    assert!(
+        mcp_grant_is_live(&world.pool, grant, world.user, client.id, world.principal)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE mcp_oauth_clients SET disabled_at = now() WHERE id = $1")
+        .bind(client.id)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert!(
+        !mcp_grant_is_live(&world.pool, grant, world.user, client.id, world.principal)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn code_exchange_rechecks_the_client_and_user_it_locks() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let (client, _) = world
+        .confidential_client(&["sessions:read", "sessions:write"])
+        .await;
+
+    // A code for the client's current terms becomes a grant, once.
+    let code = world.code(client, CALLBACK, &["sessions:read"]).await;
+    let CodeExchangeOutcome::Issued {
+        grant_id,
+        grant_expires_at,
+        ..
+    } = world.exchange(client, code).await
+    else {
+        panic!("the code is exchanged");
+    };
+    assert!(world.live(grant_id, client).await);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let cap = grant_expires_at.expect("a session grant is capped");
+    assert!((now + 3590..=now + 3610).contains(&cap), "{cap} vs {now}");
+    assert_eq!(
+        world.exchange(client, code).await,
+        CodeExchangeOutcome::CodeUnusable
+    );
+    // Another client cannot exchange it either.
+    let (other, _) = world.confidential_client(&["sessions:read"]).await;
+    let code = world.code(client, CALLBACK, &["sessions:read"]).await;
+    assert_eq!(
+        world.exchange(other, code).await,
+        CodeExchangeOutcome::CodeUnusable
+    );
+
+    // A pending code is refused once the client no longer covers it, even if
+    // nothing spent the code: scopes narrowed, redirect URIs changed, or the
+    // client disabled behind the code's back.
+    for change in [
+        "UPDATE mcp_oauth_clients SET scopes = '[\"sessions:read\"]' WHERE id = $1",
+        "UPDATE mcp_oauth_clients SET redirect_uris = '[\"https://bridge.example.test/new\"]' \
+         WHERE id = $1",
+        "UPDATE mcp_oauth_clients SET disabled_at = now() WHERE id = $1",
+    ] {
+        let (client, _) = world
+            .confidential_client(&["sessions:read", "sessions:write"])
+            .await;
+        let code = world
+            .code(client, CALLBACK, &["sessions:read", "sessions:write"])
+            .await;
+        sqlx::query(change)
+            .bind(client)
+            .execute(&world.pool)
+            .await
+            .unwrap();
+        let before = world.live_grants().await;
+        assert_eq!(
+            world.exchange(client, code).await,
+            CodeExchangeOutcome::ClientChanged,
+            "{change}"
+        );
+        assert_eq!(world.live_grants().await, before, "{change}");
+        // The refused code is spent.
+        assert_eq!(
+            world.exchange(client, code).await,
+            CodeExchangeOutcome::CodeUnusable,
+            "{change}"
+        );
+    }
+
+    // Editing the client's scopes or redirect URIs spends its pending codes.
+    let code = world.code(client, CALLBACK, &["sessions:read"]).await;
+    update_confidential_client(
+        &world.pool,
+        client,
+        &ConfidentialClientPatch {
+            scopes: Some(vec!["sessions:read".to_owned()]),
+            ..ConfidentialClientPatch::default()
+        },
+        world.user,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        world.exchange(client, code).await,
+        CodeExchangeOutcome::CodeUnusable
+    );
+    assert!(!world.live(grant_id, client).await);
+
+    // An inactive user's code issues nothing.
+    let code = world.code(client, CALLBACK, &["sessions:read"]).await;
+    sqlx::query("UPDATE users SET status = 'pending' WHERE id = $1")
+        .bind(world.user)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        world.exchange(client, code).await,
+        CodeExchangeOutcome::UserInactive
+    );
+    assert_eq!(world.live_grants().await, 0);
+}
+
+#[tokio::test]
+async fn a_concurrent_account_disable_never_leaves_a_live_grant() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let (client, _) = world.confidential_client(&["sessions:read"]).await;
+    let code = world.code(client, CALLBACK, &["sessions:read"]).await;
+
+    // `disable_user` is in flight: it holds the user row it is disabling.
+    let mut disabling = world.pool.begin().await.unwrap();
+    sqlx::query("UPDATE users SET status = 'disabled', updated_at = now() WHERE id = $1")
+        .bind(world.user)
+        .execute(&mut *disabling)
+        .await
+        .unwrap();
+    let exchange = {
+        let pool = world.pool.clone();
+        tokio::spawn(async move {
+            exchange_authorization_code(
+                &pool,
+                &CodeExchange {
+                    code_id: code,
+                    client_id: client,
+                    max_lifetime_seconds: Some(3600),
+                    refresh_ttl_seconds: 600,
+                },
+            )
+            .await
+            .unwrap()
+        })
+    };
+    // The exchange waits on the user row instead of racing past it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!exchange.is_finished());
+    disabling.commit().await.unwrap();
+    assert_eq!(exchange.await.unwrap(), CodeExchangeOutcome::UserInactive);
+    assert_eq!(world.live_grants().await, 0);
+}
+
+#[tokio::test]
+async fn concurrent_client_patches_merge_instead_of_clobbering() {
+    let Some(world) = World::new().await else {
+        return;
+    };
+    let (client, _) = world
+        .confidential_client(&["sessions:read", "sessions:write"])
+        .await;
+    let rename = ConfidentialClientPatch {
+        name: Some("renamed concurrently".to_owned()),
+        ..ConfidentialClientPatch::default()
+    };
+    let narrow = ConfidentialClientPatch {
+        scopes: Some(vec!["sessions:read".to_owned()]),
+        ..ConfidentialClientPatch::default()
+    };
+    let (renamed, narrowed) = tokio::join!(
+        update_confidential_client(&world.pool, client, &rename, world.user),
+        update_confidential_client(&world.pool, client, &narrow, world.user),
+    );
+    renamed.unwrap();
+    narrowed.unwrap();
+    let stored = find_mcp_client_by_id(&world.pool, client)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.name, "renamed concurrently");
+    assert_eq!(stored.scopes, ["sessions:read"]);
+    assert_eq!(stored.redirect_uris, [CALLBACK]);
+
+    // A dynamically registered client is never edited.
+    let dynamic = create_mcp_client(
+        &world.pool,
+        &NewMcpClient {
+            name: format!("tools-{}", unique()),
+            redirect_uris: vec!["http://127.0.0.1:3000/cb".to_owned()],
+            grant_types: vec!["authorization_code".to_owned()],
+            response_types: vec!["code".to_owned()],
+            scopes: vec!["mcp:tools".to_owned()],
+            metadata: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        update_confidential_client(&world.pool, dynamic.id, &rename, world.user)
+            .await
+            .unwrap(),
+        ClientUpdate::NotAdminRegistered
+    );
 }

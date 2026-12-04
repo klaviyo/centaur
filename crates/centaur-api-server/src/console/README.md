@@ -223,13 +223,27 @@ guide is `docs/session-oauth.md`; the code-level rules are:
   family. Refresh tokens rotate in one transaction; presenting a rotated token
   revokes the family (`replay`). Session grants idle out after 14 days and end
   after 30; access tokens live 15 minutes and carry the grant as `gid`.
+- `validate_authorization` checks every requested scope against the client's
+  registered scopes (`McpClient::allowed_scopes`), defaulting an omitted
+  `scope` to them, so a `sessions:*` client never gets `mcp:tools`. The code
+  exchange (`exchange_authorization_code` in `centaur-console-db`) locks the
+  client and user rows and re-checks both in the grant-creating transaction.
 - `POST /mcp/oauth/revoke` (RFC 7009) revokes the grant behind a refresh token
-  or an access token's `gid`, answering `200 {}` for any token.
+  or an access token's `gid`, answering `200 {}` for any token. Every grant
+  revocation (that endpoint, Connected apps, admin routes, client edit/disable/
+  delete, account disable, refresh replay) then calls
+  `grant_revocation::end_grant_executions`, which fails the grant's queued and
+  running executions and releases their sandboxes, best effort.
+- `/mcp` re-checks a token's `gid` grant with `mcp_grant_is_live`; tokens
+  without a `gid` (issued before grants) keep the signature-and-expiry check.
+- `/execute` caps a user token's `max_duration_ms` at
+  `CENTAUR_SESSION_OAUTH_MAX_EXECUTION_DURATION_MS` (one hour by default).
 - The guard (`authorize_session_oauth`) verifies the token's single exact
   audience, re-checks the grant with `grant_is_live` on every request, and
   admits only the user's own namespace and persisted sessions. An open event
   stream is cut at the token's expiry or on revocation by
-  `stream_access::cut_at`, which also bounds API client streams.
+  `stream_access::cut_at`, which also bounds API client streams. A recheck
+  that fails closes the stream.
 - Connected apps (`/oauth_grants`) and the admin grant and client routes
   (`/admin/oauth_grants`, `/mcp_oauth_clients`) live in `areas/oauth_grants.rs`.
 
