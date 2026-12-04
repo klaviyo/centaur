@@ -1,0 +1,205 @@
+import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+
+import { api, type DataEnvelope, type PageMeta } from "@/lib/api";
+import { createQueryKeys } from "@/lib/query-keys";
+
+export const swarmBoardKeys = createQueryKeys("swarm_boards");
+
+export const SWARM_EVENT_KINDS = [
+  "ADD",
+  "CLAIM",
+  "RELEASE",
+  "STATUS",
+  "HELP",
+  "DONE",
+  "FAIL",
+  "VERIFIED",
+  "FIX",
+  "START",
+  "STOP",
+] as const;
+
+export type SwarmEventKind = (typeof SWARM_EVENT_KINDS)[number];
+export type ItemStatus = "open" | "claimed" | "done" | "failed" | "help";
+
+export interface SlackThreadRef {
+  channel: string;
+  thread_ts: string;
+}
+
+export interface ItemStatusCounts {
+  total: number;
+  open: number;
+  claimed: number;
+  done: number;
+  failed: number;
+  help: number;
+}
+
+export interface PeerCounts {
+  total: number;
+  active: number;
+  parked: number;
+  stopped: number;
+}
+
+export interface SwarmBoardEvent {
+  id: number;
+  kind: string;
+  item: string;
+  author: string;
+  author_name: string;
+  message: string;
+  slack_ts: string | null;
+}
+
+export interface SwarmBoardSummary {
+  board: string;
+  slack: SlackThreadRef | null;
+  session_status: string | null;
+  principal: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  event_count: number;
+  last_event_id: number;
+  last_event: SwarmBoardEvent;
+  item_counts: ItemStatusCounts;
+  peer_counts: PeerCounts;
+}
+
+export interface SwarmBoardListMeta extends PageMeta {
+  offset: number;
+  has_more: boolean;
+  next_before_event_id: number | null;
+}
+
+export interface SwarmBoardListResponse {
+  data: SwarmBoardSummary[];
+  meta: SwarmBoardListMeta;
+}
+
+export interface DerivedItem {
+  item: string;
+  status: ItemStatus;
+  verified: boolean;
+  owner: string | null;
+  owner_name: string | null;
+  event_count: number;
+  first_event_id: number;
+  last_event_id: number;
+  last_kind: string;
+  last_author: string;
+  last_author_name: string;
+  last_message: string;
+}
+
+export interface BoardAuthor {
+  author: string;
+  author_name: string;
+}
+
+export interface SwarmBoardWait {
+  execution_id: string;
+  peer: string;
+  peer_name: string | null;
+  after_id: number;
+  kind: string;
+  item: string;
+  next_check: string;
+  registered_at: string;
+}
+
+export interface SwarmBoardPeer {
+  child_thread_key: string;
+  name: string | null;
+  principal: string;
+  requester_principal: string | null;
+  state: string;
+  derived_state: string;
+  execution_id: string | null;
+  resumed_execution_id: string | null;
+  current_execution_id: string | null;
+  execution_status: string | null;
+  session_status: string | null;
+  harness_type: string | null;
+  sandbox_id: string | null;
+  stop_requested: boolean;
+  last_board_event: number;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  wait: SwarmBoardWait | null;
+}
+
+export interface EventsPage {
+  after_id: number;
+  limit: number;
+  has_more: boolean;
+  next_after_id: number | null;
+}
+
+export interface SwarmBoardDetail {
+  board: string;
+  slack: SlackThreadRef | null;
+  session_status: string | null;
+  principal: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  event_count: number;
+  last_event_id: number;
+  item_counts: ItemStatusCounts;
+  peer_counts: PeerCounts;
+  items: DerivedItem[];
+  authors: BoardAuthor[];
+  peers: SwarmBoardPeer[];
+  waits: SwarmBoardWait[];
+  events: SwarmBoardEvent[];
+  page: EventsPage;
+}
+
+const boardsBase = "/api/v1/console/swarm_boards";
+const boardApiPath = (board: string) => `${boardsBase}/${encodeURIComponent(board)}`;
+
+export function useSwarmBoards(params: { page: number; q: string; refetchInterval?: number | false }) {
+  return useQuery({
+    queryKey: swarmBoardKeys.list({ page: params.page, q: params.q }),
+    queryFn: ({ signal }) =>
+      api.get<SwarmBoardListResponse>(boardsBase, { page: params.page, q: params.q || undefined }, signal),
+    placeholderData: keepPreviousData,
+    refetchInterval: params.refetchInterval,
+  });
+}
+
+export function useSwarmBoardTimeline(
+  board: string,
+  params: { kind: string; item: string; author: string; limit?: number; refetchInterval?: number | false },
+) {
+  const limit = params.limit ?? 100;
+  return useInfiniteQuery({
+    queryKey: swarmBoardKeys.sub(board, "events", {
+      kind: params.kind,
+      item: params.item,
+      author: params.author,
+      limit,
+    }),
+    initialPageParam: 0,
+    queryFn: ({ pageParam, signal }) =>
+      api.get<DataEnvelope<SwarmBoardDetail>>(
+        boardApiPath(board),
+        {
+          after_id: pageParam,
+          limit,
+          kind: params.kind || undefined,
+          item: params.item || undefined,
+          author: params.author || undefined,
+        },
+        signal,
+      ),
+    getNextPageParam: (lastPage) =>
+      lastPage.data.page.has_more && lastPage.data.page.next_after_id !== null
+        ? lastPage.data.page.next_after_id
+        : undefined,
+    placeholderData: keepPreviousData,
+    refetchInterval: params.refetchInterval,
+  });
+}

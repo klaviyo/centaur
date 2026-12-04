@@ -1,0 +1,261 @@
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { adminMe, apiResponse, mockApi, operatorMe, renderRoute } from "@/test/utils";
+
+import type { SwarmBoardDetail, SwarmBoardListResponse } from "../api";
+import SwarmBoardDetailPage from "./SwarmBoardDetail";
+import SwarmBoardsListPage from "./SwarmBoardsList";
+
+const SAMPLE_BOARD = "slack:C09SWARM:1796123456.000100";
+
+const LIST_FIXTURE: SwarmBoardListResponse = {
+  data: [
+    {
+      board: SAMPLE_BOARD,
+      slack: { channel: "C09SWARM", thread_ts: "1796123456.000100" },
+      session_status: "executing",
+      principal: "prn_chan1",
+      created_at: "2026-12-03T18:00:00.000Z",
+      updated_at: "2026-12-03T18:10:00.000Z",
+      event_count: 6,
+      last_event_id: 106,
+      last_event: {
+        id: 106,
+        kind: "HELP",
+        item: "Q2",
+        author: "peer:alpha",
+        author_name: "worker-alpha",
+        message: "Need review on https://github.com/example/repo/pull/42",
+        slack_ts: "1796123460.000106",
+      },
+      item_counts: { total: 3, open: 1, claimed: 0, done: 1, failed: 0, help: 1 },
+      peer_counts: { total: 2, active: 1, parked: 1, stopped: 0 },
+    },
+  ],
+  meta: {
+    page: 1,
+    limit: 50,
+    offset: 0,
+    total: 1,
+    total_pages: 1,
+    has_more: false,
+    next_before_event_id: null,
+  },
+};
+
+const DETAIL_PAGE_1: SwarmBoardDetail = {
+  board: SAMPLE_BOARD,
+  slack: { channel: "C09SWARM", thread_ts: "1796123456.000100" },
+  session_status: "executing",
+  principal: "prn_chan1",
+  created_at: "2026-12-03T18:00:00.000Z",
+  updated_at: "2026-12-03T18:10:00.000Z",
+  event_count: 3,
+  last_event_id: 103,
+  item_counts: { total: 2, open: 0, claimed: 1, done: 1, failed: 0, help: 0 },
+  peer_counts: { total: 2, active: 1, parked: 1, stopped: 0 },
+  items: [
+    {
+      item: "Q1",
+      status: "done",
+      verified: true,
+      owner: "peer:beta",
+      owner_name: "worker-beta",
+      event_count: 2,
+      first_event_id: 101,
+      last_event_id: 102,
+      last_kind: "VERIFIED",
+      last_author: SAMPLE_BOARD,
+      last_author_name: "coordinator",
+      last_message: "Verified Q1",
+    },
+    {
+      item: "Q2",
+      status: "claimed",
+      verified: false,
+      owner: "peer:alpha",
+      owner_name: "worker-alpha",
+      event_count: 1,
+      first_event_id: 103,
+      last_event_id: 103,
+      last_kind: "CLAIM",
+      last_author: "peer:alpha",
+      last_author_name: "worker-alpha",
+      last_message: "Investigating https://example.test/logs/9",
+    },
+  ],
+  authors: [
+    { author: SAMPLE_BOARD, author_name: "coordinator" },
+    { author: "peer:alpha", author_name: "worker-alpha" },
+  ],
+  peers: [
+    {
+      child_thread_key: "peer:alpha",
+      name: "worker-alpha",
+      principal: "prn_chan1",
+      requester_principal: null,
+      state: "started",
+      derived_state: "running",
+      execution_id: "exe_1",
+      resumed_execution_id: null,
+      current_execution_id: "exe_1",
+      execution_status: "running",
+      session_status: "executing",
+      harness_type: "claudecode",
+      sandbox_id: "sbx-1",
+      stop_requested: false,
+      last_board_event: 101,
+      error: null,
+      created_at: "2026-12-03T18:01:00.000Z",
+      updated_at: "2026-12-03T18:09:00.000Z",
+      wait: null,
+    },
+    {
+      child_thread_key: "peer:beta",
+      name: "worker-beta",
+      principal: "prn_chan1",
+      requester_principal: null,
+      state: "started",
+      derived_state: "parked",
+      execution_id: "exe_2",
+      resumed_execution_id: null,
+      current_execution_id: "exe_2",
+      execution_status: "completed",
+      session_status: "idle",
+      harness_type: "codex",
+      sandbox_id: "sbx-2",
+      stop_requested: false,
+      last_board_event: 102,
+      error: null,
+      created_at: "2026-12-03T18:01:00.000Z",
+      updated_at: "2026-12-03T18:08:00.000Z",
+      wait: {
+        execution_id: "exe_2",
+        peer: "peer:beta",
+        peer_name: "worker-beta",
+        after_id: 102,
+        kind: "DONE",
+        item: "Q2",
+        next_check: "2026-12-03T18:10:05.000Z",
+        registered_at: "2026-12-03T18:08:00.000Z",
+      },
+    },
+  ],
+  waits: [
+    {
+      execution_id: "exe_2",
+      peer: "peer:beta",
+      peer_name: "worker-beta",
+      after_id: 102,
+      kind: "DONE",
+      item: "Q2",
+      next_check: "2026-12-03T18:10:05.000Z",
+      registered_at: "2026-12-03T18:08:00.000Z",
+    },
+  ],
+  events: [
+    {
+      id: 101,
+      kind: "ADD",
+      item: "Q1",
+      author: SAMPLE_BOARD,
+      author_name: "coordinator",
+      message: "Seed Q1",
+      slack_ts: "1796.101",
+    },
+    {
+      id: 102,
+      kind: "VERIFIED",
+      item: "Q1",
+      author: SAMPLE_BOARD,
+      author_name: "coordinator",
+      message: "Verified Q1",
+      slack_ts: "1796.102",
+    },
+  ],
+  page: { after_id: 0, limit: 100, has_more: true, next_after_id: 102 },
+};
+
+const DETAIL_PAGE_2: SwarmBoardDetail = {
+  ...DETAIL_PAGE_1,
+  events: [
+    {
+      id: 103,
+      kind: "CLAIM",
+      item: "Q2",
+      author: "peer:alpha",
+      author_name: "worker-alpha",
+      message: "Investigating https://example.test/logs/9",
+      slack_ts: null,
+    },
+  ],
+  page: { after_id: 102, limit: 100, has_more: false, next_after_id: 103 },
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("Swarm Boards UI", () => {
+  it("renders board list with item and peer counts and links to detail", async () => {
+    mockApi({ "GET /api/v1/console/swarm_boards": LIST_FIXTURE });
+    renderRoute(<SwarmBoardsListPage />, { path: "/console/swarm_boards", me: adminMe() });
+
+    expect(await screen.findByText("C09SWARM · 1796123456.000100")).toBeInTheDocument();
+    expect(screen.getByText("1 open")).toBeInTheDocument();
+    expect(screen.getByText("1 done")).toBeInTheDocument();
+    expect(screen.getByText("1 help")).toBeInTheDocument();
+    expect(screen.getByText("2 peers")).toBeInTheDocument();
+    expect(screen.getByText("1 active · 1 parked")).toBeInTheDocument();
+  });
+
+  it("renders an error alert when the board list request fails", async () => {
+    mockApi({
+      "GET /api/v1/console/swarm_boards": apiResponse(500, { error: { message: "boom" } }),
+    });
+    renderRoute(<SwarmBoardsListPage />, { path: "/console/swarm_boards", me: adminMe() });
+    expect(await screen.findByText(/Could not load swarm boards: boom/)).toBeInTheDocument();
+  });
+
+  it("blocks non-admin operators via RequireAccess", async () => {
+    const fetchMock = mockApi({});
+    renderRoute(<SwarmBoardsListPage />, {
+      path: "/console/swarm_boards",
+      me: operatorMe(),
+      routes: [{ path: "/console/integrations", element: <p>integrations home</p> }],
+    });
+    expect(await screen.findByText("integrations home")).toBeInTheDocument();
+    expect(fetchMock.calls()).toHaveLength(0);
+  });
+
+  it("renders detail items, parked waits, safe clickable links, and cursor Load more", async () => {
+    const user = userEvent.setup();
+    const encoded = encodeURIComponent(SAMPLE_BOARD);
+    mockApi({
+      [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
+        const afterId = Number(url.searchParams.get("after_id") ?? "0");
+        return { data: afterId === 0 ? DETAIL_PAGE_1 : DETAIL_PAGE_2 };
+      },
+    });
+    renderRoute(<SwarmBoardDetailPage />, {
+      path: "/console/swarm_boards/:board",
+      url: `/console/swarm_boards/${encoded}`,
+      me: adminMe(),
+    });
+
+    expect(await screen.findByText("C09SWARM · 1796123456.000100")).toBeInTheDocument();
+    expect(screen.getByText("Parked wait filter")).toBeInTheDocument();
+    expect(screen.getByText("after_id=102 · kind=DONE · item=Q2")).toBeInTheDocument();
+    expect(screen.getByText("Seed Q1")).toBeInTheDocument();
+
+    const link = screen.getByRole("link", { name: "https://example.test/logs/9" });
+    expect(link).toHaveAttribute("href", "https://example.test/logs/9");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(screen.getByText("Pending Slack")).toBeInTheDocument());
+  });
+});

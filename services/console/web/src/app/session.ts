@@ -16,6 +16,7 @@ export type NavSection =
   | "api_keys"
   | "settings"
   | "workflows"
+  | "swarm_boards"
   | "integrations"
   | "skills"
   | "scheduled_tasks";

@@ -1,0 +1,651 @@
+import { Clock, Download, Pause, Play, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams } from "react-router";
+
+import { ErrorAlert, WarningAlert } from "@/components/alerts";
+import { BackLink } from "@/components/back-link";
+import { CopyButton } from "@/components/copy-button";
+import { DataTable, type Column } from "@/components/data-table";
+import { EmptyState } from "@/components/empty-state";
+import { LocalTime } from "@/components/local-time";
+import { SectionHeading, useDocumentTitle } from "@/components/page-header";
+import { RequireAccess } from "@/components/require-access";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { ApiError, errorMessage } from "@/lib/api";
+import { pluralize, truncateMiddle } from "@/lib/format";
+import { cn } from "@/lib/utils";
+
+import {
+  SWARM_EVENT_KINDS,
+  useSwarmBoardTimeline,
+  type DerivedItem,
+  type ItemStatus,
+  type SwarmBoardDetail,
+  type SwarmBoardEvent,
+  type SwarmBoardPeer,
+  type SwarmBoardWait,
+} from "../api";
+import {
+  AUTO_REFRESH_INTERVAL_MS,
+  boardDisplayLabel,
+  itemStatusLabel,
+  SESSION_DB_UNAVAILABLE,
+} from "../sections/format";
+import { LinkifiedText } from "../sections/LinkifiedText";
+import { EventKindBadge, ItemStatusPill, PeerStatePill } from "../sections/SwarmBadges";
+
+const ALL_VALUE = "__all__";
+const MAX_LOAD_ALL_PAGES = 50;
+
+export default function SwarmBoardDetailPage() {
+  return (
+    <RequireAccess allowed={(me) => me.nav.swarm_boards}>
+      <SwarmBoardDetailRoute />
+    </RequireAccess>
+  );
+}
+
+function SwarmBoardDetailRoute() {
+  const { board = "" } = useParams();
+  const [statusFilter, setStatusFilter] = useState<ItemStatus | "all">("all");
+  const [kindFilter, setKindFilter] = useState("");
+  const [itemFilter, setItemFilter] = useState("");
+  const [authorFilter, setAuthorFilter] = useState("");
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [loadingAll, setLoadingAll] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const query = useSwarmBoardTimeline(board, {
+    kind: kindFilter,
+    item: itemFilter,
+    author: authorFilter,
+    limit: 100,
+    refetchInterval: autoRefresh && !loadingAll ? AUTO_REFRESH_INTERVAL_MS : false,
+  });
+
+  const pages = query.data?.pages;
+  const latest = pages && pages.length > 0 ? pages[pages.length - 1]?.data : undefined;
+  const events = useMemo(() => {
+    const seen = new Set<number>();
+    const out: SwarmBoardEvent[] = [];
+    for (const page of pages ?? []) {
+      for (const event of page.data.events) {
+        if (seen.has(event.id)) continue;
+        seen.add(event.id);
+        out.push(event);
+      }
+    }
+    return out;
+  }, [pages]);
+
+  const titleLabel = latest ? boardDisplayLabel(latest.board, latest.slack).primary : board;
+  useDocumentTitle(titleLabel);
+
+  const back = (
+    <div className="mb-6">
+      <BackLink to="/console/swarm_boards">back to swarm boards</BackLink>
+    </div>
+  );
+
+  if (query.isLoading) return <p className="text-sm text-muted-foreground">Loading…</p>;
+
+  if (query.error instanceof ApiError && query.error.reason === "session_database_unavailable") {
+    return (
+      <>
+        {back}
+        <WarningAlert className="mb-4 px-4 py-3">{SESSION_DB_UNAVAILABLE}</WarningAlert>
+      </>
+    );
+  }
+  if (query.error instanceof ApiError && query.error.status === 404) {
+    return (
+      <>
+        {back}
+        <EmptyState>
+          No swarm board found for <span className="font-mono text-foreground">{board}</span>.
+        </EmptyState>
+      </>
+    );
+  }
+  if (query.isError || !latest) {
+    return (
+      <>
+        {back}
+        <ErrorAlert>Could not load this swarm board: {errorMessage(query.error)}</ErrorAlert>
+      </>
+    );
+  }
+
+  const loadAll = async () => {
+    if (loadingAll || !query.hasNextPage) return;
+    setLoadingAll(true);
+    try {
+      let fetched = 0;
+      while (mountedRef.current && fetched < MAX_LOAD_ALL_PAGES) {
+        const result = await query.fetchNextPage();
+        fetched += 1;
+        if (!result.hasNextPage || result.isError) break;
+      }
+    } finally {
+      if (mountedRef.current) setLoadingAll(false);
+    }
+  };
+
+  return (
+    <SwarmBoardView
+      detail={latest}
+      events={events}
+      statusFilter={statusFilter}
+      onStatusFilterChange={setStatusFilter}
+      kindFilter={kindFilter}
+      itemFilter={itemFilter}
+      authorFilter={authorFilter}
+      onKindFilterChange={setKindFilter}
+      onItemFilterChange={setItemFilter}
+      onAuthorFilterChange={setAuthorFilter}
+      autoRefresh={autoRefresh}
+      onToggleAutoRefresh={() => setAutoRefresh((current) => !current)}
+      isFetching={query.isFetching}
+      onRefresh={() => void query.refetch()}
+      hasNextPage={Boolean(query.hasNextPage)}
+      isFetchingNextPage={query.isFetchingNextPage}
+      loadingAll={loadingAll}
+      onLoadMore={() => void query.fetchNextPage()}
+      onLoadAll={() => void loadAll()}
+    />
+  );
+}
+
+interface SwarmBoardViewProps {
+  detail: SwarmBoardDetail;
+  events: SwarmBoardEvent[];
+  statusFilter: ItemStatus | "all";
+  onStatusFilterChange: (next: ItemStatus | "all") => void;
+  kindFilter: string;
+  itemFilter: string;
+  authorFilter: string;
+  onKindFilterChange: (next: string) => void;
+  onItemFilterChange: (next: string) => void;
+  onAuthorFilterChange: (next: string) => void;
+  autoRefresh: boolean;
+  onToggleAutoRefresh: () => void;
+  isFetching: boolean;
+  onRefresh: () => void;
+  hasNextPage: boolean;
+  isFetchingNextPage: boolean;
+  loadingAll: boolean;
+  onLoadMore: () => void;
+  onLoadAll: () => void;
+}
+
+function SwarmBoardView({
+  detail,
+  events,
+  statusFilter,
+  onStatusFilterChange,
+  kindFilter,
+  itemFilter,
+  authorFilter,
+  onKindFilterChange,
+  onItemFilterChange,
+  onAuthorFilterChange,
+  autoRefresh,
+  onToggleAutoRefresh,
+  isFetching,
+  onRefresh,
+  hasNextPage,
+  isFetchingNextPage,
+  loadingAll,
+  onLoadMore,
+  onLoadAll,
+}: SwarmBoardViewProps) {
+  const label = boardDisplayLabel(detail.board, detail.slack);
+
+  const visibleItems = useMemo(
+    () => (statusFilter === "all" ? detail.items : detail.items.filter((item) => item.status === statusFilter)),
+    [detail.items, statusFilter],
+  );
+
+  const filterByItem = (itemName: string) => {
+    onItemFilterChange(itemName);
+    document.getElementById("swarm-event-timeline")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  const itemColumns: Column<DerivedItem>[] = useMemo(
+    () => [
+      {
+        id: "item",
+        header: "Item",
+        className: "whitespace-nowrap font-mono text-xs font-medium",
+        cell: (row) => (
+          <button
+            type="button"
+            onClick={() => filterByItem(row.item)}
+            className="rounded bg-muted px-2 py-0.5 font-mono text-xs font-medium text-foreground hover:bg-primary/15 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            title={`Filter timeline to ${row.item}`}
+          >
+            {row.item}
+          </button>
+        ),
+      },
+      {
+        id: "status",
+        header: "Status",
+        className: "whitespace-nowrap",
+        cell: (row) => <ItemStatusPill status={row.status} verified={row.verified} />,
+      },
+      {
+        id: "owner",
+        header: "Owner",
+        className: "whitespace-nowrap text-xs",
+        cell: (row) =>
+          row.owner ? (
+            <div>
+              <div className="font-medium text-foreground">{row.owner_name ?? row.owner}</div>
+              <div className="font-mono text-[11px] text-muted-foreground" title={row.owner}>
+                {truncateMiddle(row.owner, 28)}
+              </div>
+            </div>
+          ) : (
+            <span className="text-muted-foreground">—</span>
+          ),
+      },
+      {
+        id: "latest",
+        header: "Latest update",
+        cell: (row) => (
+          <div className="min-w-0 max-w-xl">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <EventKindBadge kind={row.last_kind} />
+              <span className="text-xs font-medium text-foreground">{row.last_author_name}</span>
+              <span className="font-mono text-[11px] text-muted-foreground">#{row.last_event_id}</span>
+            </div>
+            <div className="mt-1 text-xs text-foreground">
+              <LinkifiedText text={row.last_message || "—"} />
+            </div>
+          </div>
+        ),
+      },
+      {
+        id: "events",
+        header: "Events",
+        className: "whitespace-nowrap text-right text-xs text-muted-foreground",
+        headerClassName: "text-right",
+        cell: (row) => (
+          <button
+            type="button"
+            onClick={() => filterByItem(row.item)}
+            className="font-mono text-xs text-primary hover:underline focus-visible:rounded-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {pluralize(row.event_count, "event")}
+          </button>
+        ),
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const statusTabs: { id: ItemStatus | "all"; label: string; count: number }[] = [
+    { id: "all", label: "All", count: detail.item_counts.total },
+    { id: "open", label: itemStatusLabel("open"), count: detail.item_counts.open },
+    { id: "claimed", label: itemStatusLabel("claimed"), count: detail.item_counts.claimed },
+    { id: "done", label: itemStatusLabel("done"), count: detail.item_counts.done },
+    { id: "help", label: itemStatusLabel("help"), count: detail.item_counts.help },
+    { id: "failed", label: itemStatusLabel("failed"), count: detail.item_counts.failed },
+  ];
+
+  const hasFilters = Boolean(kindFilter || itemFilter || authorFilter);
+  const peerKeys = new Set(detail.peers.map((peer) => peer.child_thread_key));
+  const orphanWaits = detail.waits.filter((wait) => !peerKeys.has(wait.peer));
+
+  return (
+    <>
+      <div className="mb-8">
+        <BackLink to="/console/swarm_boards">back to swarm boards</BackLink>
+        <div className="mt-2 flex flex-wrap items-center gap-3">
+          <h1 className="break-all font-mono text-xl font-semibold tracking-tight sm:text-2xl" title={detail.board}>
+            {truncateMiddle(label.primary, 64)}
+          </h1>
+          <CopyButton value={detail.board} label="Copy board key" />
+          <Badge variant="outline" className="text-xs font-normal text-muted-foreground">
+            Read-only
+          </Badge>
+          {detail.session_status && (
+            <Badge variant="outline" className="text-xs font-normal text-muted-foreground">
+              {detail.session_status}
+            </Badge>
+          )}
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-pressed={autoRefresh}
+              onClick={onToggleAutoRefresh}
+            >
+              {autoRefresh ? <Pause className="size-3.5" aria-hidden="true" /> : <Play className="size-3.5" aria-hidden="true" />}
+              {autoRefresh ? "Auto-refresh: 10s" : "Auto-refresh: off"}
+            </Button>
+            <Button type="button" variant="outline" size="sm" disabled={isFetching} onClick={onRefresh}>
+              <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} aria-hidden="true" />
+              Refresh
+            </Button>
+          </div>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {label.secondary && <span className="font-mono">{label.secondary}</span>}
+          {detail.principal && (
+            <>
+              <span>·</span>
+              <span className="font-mono">{detail.principal}</span>
+            </>
+          )}
+          <span>·</span>
+          <span>{pluralize(detail.event_count, "event")}</span>
+          <span>·</span>
+          <span>{pluralize(detail.item_counts.total, "item")}</span>
+          <span>·</span>
+          <span>
+            {pluralize(detail.peer_counts.total, "peer")} ({detail.peer_counts.active} active,{" "}
+            {detail.peer_counts.parked} parked)
+          </span>
+          {detail.updated_at && (
+            <>
+              <span>·</span>
+              <span>
+                Updated <LocalTime value={detail.updated_at} format="relative" />
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Section 1: Items Board / Table */}
+      <section className="mb-8" aria-label="Items">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <SectionHeading>Items</SectionHeading>
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter items by status">
+            {statusTabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                aria-pressed={statusFilter === tab.id}
+                onClick={() => onStatusFilterChange(tab.id)}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  statusFilter === tab.id
+                    ? "border-primary/40 bg-primary/10 text-primary"
+                    : "border-input text-muted-foreground hover:bg-accent hover:text-foreground dark:bg-input/30",
+                )}
+              >
+                {tab.label}
+                <span className="font-mono text-[11px] opacity-80">{tab.count}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+        <DataTable
+          caption="Derived swarm board items"
+          columns={itemColumns}
+          rows={visibleItems}
+          rowKey={(row) => row.item}
+          empty={
+            statusFilter === "all"
+              ? "No items have been posted to this board yet."
+              : `No ${itemStatusLabel(statusFilter).toLowerCase()} items.`
+          }
+        />
+      </section>
+
+      {/* Section 2: Peers & Parked Waits */}
+      <section className="mb-8" aria-label="Peers and Waits">
+        <SectionHeading className="mb-3">
+          Peers &amp; Waits
+        </SectionHeading>
+        {detail.peers.length === 0 && orphanWaits.length === 0 ? (
+          <div className="rounded-xl border border-dashed bg-card/50 px-5 py-4 text-sm text-muted-foreground">
+            No spawned peers or parked waits on this board.
+          </div>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {detail.peers.map((peer) => (
+              <PeerCard key={peer.child_thread_key} peer={peer} />
+            ))}
+            {orphanWaits.map((wait) => (
+              <OrphanWaitCard key={wait.execution_id} wait={wait} />
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Section 3: Event Timeline / Message Log */}
+      <section id="swarm-event-timeline" aria-label="Event Timeline">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <SectionHeading>Event Timeline</SectionHeading>
+          <span className="text-xs text-muted-foreground">
+            Showing {events.length.toLocaleString("en-US")}
+            {!hasFilters ? ` of ${detail.event_count.toLocaleString("en-US")}` : ""} {events.length === 1 ? "event" : "events"}
+            {hasNextPage ? " (more available)" : ""}
+          </span>
+        </div>
+
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3 shadow-xs">
+          <Select
+            value={kindFilter || ALL_VALUE}
+            onValueChange={(value) => onKindFilterChange(value === ALL_VALUE ? "" : value)}
+          >
+            <SelectTrigger aria-label="Filter by event kind" className="h-8 w-40 text-xs">
+              <SelectValue placeholder="All kinds" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ALL_VALUE}>All kinds</SelectItem>
+              {SWARM_EVENT_KINDS.map((kind) => (
+                <SelectItem key={kind} value={kind}>
+                  {kind}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Select
+            value={itemFilter || ALL_VALUE}
+            onValueChange={(value) => onItemFilterChange(value === ALL_VALUE ? "" : value)}
+          >
+            <SelectTrigger aria-label="Filter by item" className="h-8 w-44 text-xs">
+              <SelectValue placeholder="All items" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ALL_VALUE}>All items</SelectItem>
+              {detail.items.map((item) => (
+                <SelectItem key={item.item} value={item.item}>
+                  {item.item}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Select
+            value={authorFilter || ALL_VALUE}
+            onValueChange={(value) => onAuthorFilterChange(value === ALL_VALUE ? "" : value)}
+          >
+            <SelectTrigger aria-label="Filter by author" className="h-8 w-48 text-xs">
+              <SelectValue placeholder="All authors" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ALL_VALUE}>All authors</SelectItem>
+              {detail.authors.map((entry) => (
+                <SelectItem key={entry.author} value={entry.author}>
+                  {entry.author_name} ({truncateMiddle(entry.author, 20)})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          {hasFilters && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                onKindFilterChange("");
+                onItemFilterChange("");
+                onAuthorFilterChange("");
+              }}
+            >
+              Clear filters
+            </Button>
+          )}
+        </div>
+
+        {events.length === 0 ? (
+          <EmptyState>
+            {hasFilters ? "No events match the selected filters." : "No events have been posted yet."}
+          </EmptyState>
+        ) : (
+          <ol className="divide-y divide-border/70 rounded-xl border bg-card shadow-xs">
+            {events.map((event) => (
+              <li key={event.id} className="px-4 py-3.5 sm:px-5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs text-muted-foreground">#{event.id}</span>
+                  <EventKindBadge kind={event.kind} />
+                  <button
+                    type="button"
+                    onClick={() => onItemFilterChange(event.item)}
+                    className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground hover:bg-primary/15 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    title={`Filter timeline to ${event.item}`}
+                  >
+                    {event.item}
+                  </button>
+                  <span className="text-xs font-medium text-foreground">{event.author_name}</span>
+                  <span className="font-mono text-[11px] text-muted-foreground" title={event.author}>
+                    {truncateMiddle(event.author, 32)}
+                  </span>
+                  <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+                    {event.slack_ts ? (
+                      <span title={`Slack ts ${event.slack_ts}`}>Slack delivered</span>
+                    ) : (
+                      <span className="text-warning">Pending Slack</span>
+                    )}
+                  </span>
+                </div>
+                <div className="mt-2 text-sm leading-6 text-foreground">
+                  <LinkifiedText text={event.message} />
+                </div>
+              </li>
+            ))}
+          </ol>
+        )}
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">
+            {hasNextPage
+              ? "Older-to-newer cursor pagination active."
+              : `Reached the end of ${hasFilters ? "matching " : ""}board events.`}
+          </span>
+          {hasNextPage && (
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={isFetchingNextPage || loadingAll}
+                onClick={onLoadMore}
+              >
+                {isFetchingNextPage && !loadingAll ? "Loading…" : "Load more"}
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={isFetchingNextPage || loadingAll}
+                onClick={onLoadAll}
+              >
+                <Download className="size-3.5" aria-hidden="true" />
+                {loadingAll ? "Loading all…" : "Load all"}
+              </Button>
+            </div>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}
+
+function PeerCard({ peer }: { peer: SwarmBoardPeer }) {
+  return (
+    <Card className="gap-0 px-4 py-4 shadow-xs">
+      <div className="space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="truncate text-sm font-medium text-foreground">
+              {peer.name ?? truncateMiddle(peer.child_thread_key, 24)}
+            </div>
+            <div className="truncate font-mono text-[11px] text-muted-foreground" title={peer.child_thread_key}>
+              {truncateMiddle(peer.child_thread_key, 32)}
+            </div>
+          </div>
+          <PeerStatePill state={peer.derived_state} />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+          {peer.harness_type && <span>Harness: {peer.harness_type}</span>}
+          {peer.execution_status && <span>Execution: {peer.execution_status}</span>}
+          {peer.last_board_event > 0 && <span className="font-mono">Last wake #{peer.last_board_event}</span>}
+        </div>
+
+        {peer.wait && (
+          <div className="rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-2 text-xs text-warning">
+            <div className="flex items-center gap-1.5 font-medium">
+              <Clock className="size-3.5 shrink-0" aria-hidden="true" />
+              Parked wait filter
+            </div>
+            <div className="mt-1 font-mono text-[11px]">
+              after_id={peer.wait.after_id} · kind={peer.wait.kind} · item={peer.wait.item}
+            </div>
+            <div className="mt-0.5 text-[11px] opacity-85">
+              Registered <LocalTime value={peer.wait.registered_at} format="relative" />
+            </div>
+          </div>
+        )}
+
+        {peer.error && (
+          <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+            {peer.error}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+function OrphanWaitCard({ wait }: { wait: SwarmBoardWait }) {
+  return (
+    <Card className="gap-0 border-warning/30 px-4 py-4 shadow-xs">
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="truncate text-sm font-medium text-foreground">
+            {wait.peer_name ?? truncateMiddle(wait.peer, 24)}
+          </span>
+          <PeerStatePill state="parked" />
+        </div>
+        <div className="font-mono text-[11px] text-warning">
+          after_id={wait.after_id} · kind={wait.kind} · item={wait.item}
+        </div>
+        <div className="text-[11px] text-muted-foreground">
+          Registered <LocalTime value={wait.registered_at} format="relative" />
+        </div>
+      </div>
+    </Card>
+  );
+}

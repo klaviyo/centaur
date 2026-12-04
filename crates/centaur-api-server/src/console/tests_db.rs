@@ -2878,20 +2878,30 @@ async fn sandbox_peer_spawn_derives_the_parent_from_the_sandbox() {
     );
 }
 
-#[tokio::test]
-async fn swarm_board_claim_park_wake_and_stop() {
-    use centaur_session_core::ThreadKey;
+async fn session_test_store() -> centaur_session_sqlx::PgSessionStore {
     use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
-    let Some(f) = Fixture::new().await else {
-        return;
-    };
+    static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     let url =
         env::var("SESSION_SQLX_TEST_DATABASE_URL").expect("board test needs a session database");
     let store = PgSessionStore::connect(&url).await.unwrap();
+    MIGRATED
+        .get_or_init(|| async {
+            store
+                .run_migrations(TextSearchBackend::Postgres)
+                .await
+                .unwrap();
+        })
+        .await;
     store
-        .run_migrations(TextSearchBackend::Postgres)
-        .await
-        .unwrap();
+}
+
+#[tokio::test]
+async fn swarm_board_claim_park_wake_and_stop() {
+    use centaur_session_core::ThreadKey;
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let store = session_test_store().await;
     let pool = store.pool();
     let runtime = crate::tests::board_test_runtime(store.clone());
     let state = AppState::ready_with_pool(
@@ -3143,4 +3153,708 @@ async fn swarm_board_claim_park_wake_and_stop() {
             .await
             .unwrap();
     assert!(!pending);
+}
+
+#[tokio::test]
+async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let store = session_test_store().await;
+    let pool = store.pool();
+    let runtime = crate::tests::board_test_runtime(store.clone());
+    let state = AppState::ready_with_pool(
+        runtime,
+        None,
+        Some(pool.clone()),
+        ApiAuthConfig::testing("test"),
+    )
+    .with_console_db(f.pool.clone())
+    .with_console_write_db(f.pool.clone())
+    .with_console_session(
+        ConsoleSessionConfig::from_settings(
+            Some(SESSION_SECRET),
+            Some("https://console.example.test"),
+        )
+        .unwrap()
+        .unwrap()
+        .with_sandbox_jwt(
+            SandboxJwtConfig::new(
+                JWT_SECRET,
+                crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                crate::auth::SANDBOX_TOKEN_ISSUER,
+            )
+            .unwrap(),
+        ),
+    );
+    let app = build_router_with_app_state(state);
+
+    // Credentials: active admin (cookie + API key), active non-admin (cookie + API key),
+    // and a non-delegated sandbox token holding `swarm.board`.
+    let admin_login = login(&app, &f.admin_email, PASSWORD).await;
+    assert_eq!(admin_login.status(), StatusCode::FOUND);
+    let admin_cookie = cookie(&admin_login).expect("admin cookie");
+
+    let admin_key = format!("iak_{}{}", f.unique, f.unique);
+    f.api_key(f.admin, &admin_key, false).await;
+
+    let member_email = format!("member-{}@example.com", f.unique);
+    let member_id = insert_user(
+        &f.pool,
+        &member_email,
+        "active",
+        false,
+        Some(hash(PASSWORD, DEFAULT_COST).unwrap().as_str()),
+    )
+    .await;
+    let member_login = login(&app, &member_email, PASSWORD).await;
+    assert_eq!(member_login.status(), StatusCode::FOUND);
+    let member_cookie = cookie(&member_login).expect("member cookie");
+
+    let member_key = format!("iak_m{}{}", &f.unique[..31], f.unique);
+    f.api_key(member_id, &member_key, false).await;
+
+    let pid = f.principal("slack_channel", None, f.admin).await;
+    let principal = oid("prn", pid);
+    let (proxy_id, sandbox_name) = named_proxy(&f, pid, "sbx").await;
+    let mut sbx_claims = sandbox_claims(
+        &oid("prx", proxy_id),
+        &sandbox_name,
+        &principal,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    );
+    sbx_claims["capabilities"] = json!(["swarm.board"]);
+    let sbx_token = sandbox_token(JWT_SECRET, &sbx_claims);
+
+    // Seed two swarm boards scoped by `f.unique`.
+    let board_a = format!("slack:C{}A:1796123456.000100", f.unique);
+    let board_b = format!("slack:C{}B:1796123457.000200", f.unique);
+    for board in [&board_a, &board_b] {
+        sqlx::query(
+            "INSERT INTO sessions (thread_key, iron_control_principal, harness_type, status) \
+             VALUES ($1, $2, 'claudecode', 'executing')",
+        )
+        .bind(board)
+        .bind(&principal)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Seed peers (one running, one parked, one stopped) on board_b.
+    let peer_run = format!("peer:run-{}", f.unique);
+    let peer_park = format!("peer:park-{}", f.unique);
+    let peer_stop = format!("peer:stop-{}", f.unique);
+    let exe_run = f.name("exe_run");
+    let exe_park = f.name("exe_park");
+    let exe_stop = f.name("exe_stop");
+    for (peer_key, peer_name, exe_id, exe_status, stop_req) in [
+        (&peer_run, "worker-alpha", &exe_run, "running", false),
+        (&peer_park, "worker-beta", &exe_park, "completed", false),
+        (&peer_stop, "worker-gamma", &exe_stop, "cancelled", true),
+    ] {
+        sqlx::query(
+            "INSERT INTO sessions (thread_key, iron_control_principal, harness_type, status, metadata) \
+             VALUES ($1, $2, 'claudecode', 'executing', $3)",
+        )
+        .bind(peer_key)
+        .bind(&principal)
+        .bind(json!({"peer": {"name": peer_name}}))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_executions (execution_id, thread_key, status) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(exe_id)
+        .bind(peer_key)
+        .bind(exe_status)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_peer_spawns \
+             (principal, parent_thread_key, child_thread_key, idempotency_key, request_digest, \
+              state, execution_id, stop_requested) \
+             VALUES ($1, $2, $3, $4, 'digest', 'started', $5, $6)",
+        )
+        .bind(&principal)
+        .bind(&board_b)
+        .bind(peer_key)
+        .bind(peer_name)
+        .bind(exe_id)
+        .bind(stop_req)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Board A: 1 event (older).
+    let board_a_id: i64 = sqlx::query_scalar(
+        "INSERT INTO swarm_board_events (board, author, author_name, request_key, kind, item, message, slack_ts) \
+         VALUES ($1, $1, 'coordinator', 'rk-a1', 'ADD', 'T0', 'Kickoff board A', '1796123456.000101') \
+         RETURNING id",
+    )
+    .bind(&board_a)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    // Board B: 11 events exercising ADD, CLAIM, RELEASE, DONE, FAIL, HELP, VERIFIED, STATUS.
+    let seed_events = [
+        (
+            "rk-1",
+            "ADD",
+            "OPEN_1",
+            board_b.as_str(),
+            "coordinator",
+            "Unclaimed item",
+            Some("1796.000001"),
+        ),
+        (
+            "rk-2",
+            "ADD",
+            "CLAIMED_1",
+            board_b.as_str(),
+            "coordinator",
+            "Add claimed item",
+            Some("1796.000002"),
+        ),
+        (
+            "rk-3",
+            "CLAIM",
+            "CLAIMED_1",
+            peer_run.as_str(),
+            "worker-alpha",
+            "Taking CLAIMED_1",
+            Some("1796.000003"),
+        ),
+        (
+            "rk-4",
+            "STATUS",
+            "CLAIMED_1",
+            peer_run.as_str(),
+            "worker-alpha",
+            "Working https://example.test/pr/42",
+            None,
+        ),
+        (
+            "rk-5",
+            "ADD",
+            "REL_1",
+            board_b.as_str(),
+            "coordinator",
+            "Add released item",
+            Some("1796.000005"),
+        ),
+        (
+            "rk-6",
+            "CLAIM",
+            "REL_1",
+            peer_run.as_str(),
+            "worker-alpha",
+            "Taking REL_1",
+            Some("1796.000006"),
+        ),
+        (
+            "rk-7",
+            "RELEASE",
+            "REL_1",
+            peer_run.as_str(),
+            "worker-alpha",
+            "Releasing REL_1",
+            Some("1796.000007"),
+        ),
+        (
+            "rk-8",
+            "CLAIM",
+            "DONE_1",
+            peer_park.as_str(),
+            "worker-beta",
+            "Taking DONE_1",
+            Some("1796.000008"),
+        ),
+        (
+            "rk-9",
+            "DONE",
+            "DONE_1",
+            peer_park.as_str(),
+            "worker-beta",
+            "Finished DONE_1",
+            Some("1796.000009"),
+        ),
+        (
+            "rk-10",
+            "FAIL",
+            "FAIL_1",
+            peer_stop.as_str(),
+            "worker-gamma",
+            "Failed FAIL_1",
+            Some("1796.000010"),
+        ),
+        (
+            "rk-11",
+            "HELP",
+            "HELP_1",
+            peer_run.as_str(),
+            "worker-alpha",
+            "Need help on HELP_1",
+            Some("1796.000011"),
+        ),
+    ];
+    let mut board_b_ids = Vec::new();
+    for (rk, kind, item, author, author_name, message, slack_ts) in seed_events {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO swarm_board_events \
+             (board, author, author_name, request_key, kind, item, message, slack_ts) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        )
+        .bind(&board_b)
+        .bind(author)
+        .bind(author_name)
+        .bind(rk)
+        .bind(kind)
+        .bind(item)
+        .bind(message)
+        .bind(slack_ts)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        board_b_ids.push(id);
+    }
+
+    // Register a parked wait for peer_park on board_b.
+    sqlx::query(
+        "INSERT INTO swarm_board_waits (execution_id, peer, board, after_id, kind, item) \
+         VALUES ($1, $2, $3, $4, 'VERIFIED', 'DONE_1')",
+    )
+    .bind(&exe_park)
+    .bind(&peer_park)
+    .bind(&board_b)
+    .bind(board_b_ids[8])
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // --- AC1: Auth matrix on both surfaces ---
+    let encoded_b = urlencoding::encode(&board_b);
+    let console_list_path = format!("/api/v1/console/swarm_boards?q={}", f.unique);
+    let bearer_list_path = format!("/api/v1/swarm_boards?q={}", f.unique);
+    let console_detail_encoded = format!("/api/v1/console/swarm_boards/{encoded_b}");
+    let bearer_detail_encoded = format!("/api/v1/swarm_boards/{encoded_b}");
+    let bearer_detail_raw = format!("/api/v1/swarm_boards/{board_b}");
+
+    // Unauthenticated rejected on both.
+    assert_eq!(
+        send(
+            &app,
+            request(Method::GET, &console_list_path, &[], Body::empty())
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            &app,
+            request(Method::GET, &bearer_list_path, &[], Body::empty())
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Non-admin ConsoleUser cookie rejected on Console surface; non-admin API key rejected on Bearer surface.
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &console_list_path,
+                &[("cookie", &member_cookie)],
+                Body::empty()
+            )
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &bearer_list_path,
+                &[("authorization", &format!("Bearer {member_key}"))],
+                Body::empty()
+            )
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Sandbox token (even with swarm.board capability) rejected on both surfaces.
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &console_detail_encoded,
+                &[("authorization", &format!("Bearer {sbx_token}"))],
+                Body::empty()
+            )
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &bearer_detail_encoded,
+                &[("authorization", &format!("Bearer {sbx_token}"))],
+                Body::empty()
+            )
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Cross-surface credential isolation: API key cannot call console surface; cookie cannot call bearer surface.
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &console_list_path,
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty()
+            )
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &bearer_list_path,
+                &[("cookie", &admin_cookie)],
+                Body::empty()
+            )
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // `/me` exposes `nav.swarm_boards` for admins only.
+    let admin_me = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                "/api/v1/console/me",
+                &[("cookie", &admin_cookie)],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(admin_me["data"]["nav"]["swarm_boards"], true);
+    let member_me = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                "/api/v1/console/me",
+                &[("cookie", &member_cookie)],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(member_me["data"]["nav"]["swarm_boards"], false);
+
+    // --- AC1: Schema parity between ConsoleAdmin and OperatorApi ---
+    let console_list_resp = send(
+        &app,
+        request(
+            Method::GET,
+            &console_list_path,
+            &[("cookie", &admin_cookie)],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(console_list_resp.status(), StatusCode::OK);
+    assert_eq!(
+        console_list_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let console_list = json_body(console_list_resp).await;
+
+    let bearer_list_resp = send(
+        &app,
+        request(
+            Method::GET,
+            &bearer_list_path,
+            &[("authorization", &format!("Bearer {admin_key}"))],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(bearer_list_resp.status(), StatusCode::OK);
+    let bearer_list = json_body(bearer_list_resp).await;
+    assert_eq!(console_list, bearer_list);
+
+    // Boards ordered by last_event_id desc (board_b before board_a).
+    let boards = bearer_list["data"].as_array().unwrap();
+    assert_eq!(boards.len(), 2);
+    assert_eq!(boards[0]["board"], board_b);
+    assert_eq!(boards[0]["slack"]["channel"], format!("C{}B", f.unique));
+    assert_eq!(boards[0]["slack"]["thread_ts"], "1796123457.000200");
+    assert_eq!(boards[0]["event_count"], 11);
+    assert_eq!(boards[0]["last_event_id"], *board_b_ids.last().unwrap());
+    assert_eq!(
+        boards[0]["item_counts"],
+        json!({
+            "total": 6, "open": 2, "claimed": 1, "done": 1, "failed": 1, "help": 1
+        })
+    );
+    assert_eq!(
+        boards[0]["peer_counts"],
+        json!({
+            "total": 3, "active": 1, "parked": 1, "stopped": 1
+        })
+    );
+    assert_eq!(boards[1]["board"], board_a);
+    assert_eq!(boards[1]["last_event_id"], board_a_id);
+
+    // List pagination via limit + offset and cursor before_event_id.
+    let list_page1 = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &format!("{bearer_list_path}&limit=1&offset=0"),
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(list_page1["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list_page1["data"][0]["board"], board_b);
+    assert_eq!(list_page1["meta"]["has_more"], true);
+    let cursor = list_page1["meta"]["next_before_event_id"].as_i64().unwrap();
+    let list_page2 = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &format!("{bearer_list_path}&limit=1&before_event_id={cursor}"),
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(list_page2["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list_page2["data"][0]["board"], board_a);
+    assert_eq!(list_page2["meta"]["has_more"], false);
+
+    // Detail parity: ConsoleAdmin encoded == OperatorApi encoded == OperatorApi raw colons.
+    let console_detail = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &console_detail_encoded,
+                &[("cookie", &admin_cookie)],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    let bearer_detail = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &bearer_detail_encoded,
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    let bearer_detail_raw_json = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &bearer_detail_raw,
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(console_detail, bearer_detail);
+    assert_eq!(bearer_detail, bearer_detail_raw_json);
+
+    // --- AC2: Derived items, peers, waits ---
+    let data = &bearer_detail["data"];
+    assert_eq!(data["event_count"], 11);
+    assert_eq!(data["items"].as_array().unwrap().len(), 6);
+    let item_by_name = |name: &str| {
+        data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["item"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(item_by_name("OPEN_1")["status"], "open");
+    assert_eq!(item_by_name("CLAIMED_1")["status"], "claimed");
+    assert_eq!(item_by_name("CLAIMED_1")["owner"], peer_run);
+    assert_eq!(item_by_name("CLAIMED_1")["owner_name"], "worker-alpha");
+    assert_eq!(
+        item_by_name("CLAIMED_1")["last_message"],
+        "Working https://example.test/pr/42"
+    );
+    assert_eq!(item_by_name("REL_1")["status"], "open");
+    assert_eq!(item_by_name("REL_1")["owner"], Value::Null);
+    assert_eq!(item_by_name("DONE_1")["status"], "done");
+    assert_eq!(item_by_name("FAIL_1")["status"], "failed");
+    assert_eq!(item_by_name("HELP_1")["status"], "help");
+
+    let peers = data["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 3);
+    assert_eq!(peers[0]["derived_state"], "running");
+    assert_eq!(peers[1]["derived_state"], "parked");
+    assert_eq!(peers[1]["wait"]["kind"], "VERIFIED");
+    assert_eq!(peers[1]["wait"]["item"], "DONE_1");
+    assert_eq!(peers[1]["wait"]["after_id"], board_b_ids[8]);
+    assert_eq!(peers[2]["derived_state"], "stopped");
+    assert_eq!(data["waits"].as_array().unwrap().len(), 1);
+
+    // --- AC2: Multi-page dreamer dump via after_id + next_after_id ---
+    let mut after_id = 0_i64;
+    let mut dumped_ids = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page_resp = json_body(
+            send(
+                &app,
+                request(
+                    Method::GET,
+                    &format!("{bearer_detail_encoded}?after_id={after_id}&limit=3"),
+                    &[("authorization", &format!("Bearer {admin_key}"))],
+                    Body::empty(),
+                ),
+            )
+            .await,
+        )
+        .await;
+        pages += 1;
+        for ev in page_resp["data"]["events"].as_array().unwrap() {
+            dumped_ids.push(ev["id"].as_i64().unwrap());
+        }
+        let has_more = page_resp["data"]["page"]["has_more"].as_bool().unwrap();
+        let next = page_resp["data"]["page"]["next_after_id"].as_i64();
+        if !has_more {
+            after_id = next.unwrap();
+            break;
+        }
+        after_id = next.expect("has_more implies next_after_id");
+    }
+    assert_eq!(pages, 4); // 11 events with limit=3 -> 3+3+3+2
+    assert_eq!(dumped_ids, board_b_ids);
+
+    // Incremental tail after the last event returns empty + null next_after_id.
+    let tail_resp = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &format!("{bearer_detail_encoded}?after_id={after_id}&limit=3"),
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(tail_resp["data"]["events"], json!([]));
+    assert_eq!(tail_resp["data"]["page"]["has_more"], false);
+    assert_eq!(tail_resp["data"]["page"]["next_after_id"], Value::Null);
+
+    // Filtering by kind and item filters events while preserving full board items.
+    let filtered = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &format!("{bearer_detail_encoded}?kind=CLAIM&item=CLAIMED_1"),
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    let filtered_events = filtered["data"]["events"].as_array().unwrap();
+    assert_eq!(filtered_events.len(), 1);
+    assert_eq!(filtered_events[0]["id"], board_b_ids[2]);
+    assert_eq!(filtered["data"]["items"].as_array().unwrap().len(), 6);
+
+    // Missing board -> 404; invalid params -> 400.
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &format!("/api/v1/swarm_boards/slack:missing-{}", f.unique),
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            )
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &format!("{bearer_detail_encoded}?kind=NOPE"),
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            )
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
 }

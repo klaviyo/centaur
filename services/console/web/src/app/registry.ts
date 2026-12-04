@@ -9,6 +9,7 @@ import principals from "@/features/principals";
 import roles from "@/features/roles";
 import secrets from "@/features/secrets";
 import skills from "@/features/skills";
+import swarmBoards from "@/features/swarm-boards";
 
 export const features: FeatureModule[] = [
   authPages,
@@ -20,5 +21,6 @@ export const features: FeatureModule[] = [
   oauthApps,
   admin,
   automation,
+  swarmBoards,
   skills,
 ];
