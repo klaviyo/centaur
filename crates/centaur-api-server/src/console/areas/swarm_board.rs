@@ -19,6 +19,7 @@ pub(super) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
     routes
         .sandbox("/swarm/board", get(read).post(post), Capability::SwarmBoard)
         .sandbox("/swarm/park", post_route(park), Capability::SwarmBoard)
+        .sandbox("/swarm/peers", get(peers), Capability::SwarmBoard)
 }
 
 struct Board {
@@ -26,6 +27,8 @@ struct Board {
     author: String,
     name: String,
     execution: String,
+    principal: String,
+    requester: Option<String>,
     tx: Transaction<'static, Postgres>,
     // Keep the live proxy assignment and principal policy stable until commit.
     _policy: Transaction<'static, Postgres>,
@@ -41,9 +44,8 @@ async fn open(state: &AppState, context: &SandboxContext) -> Result<Board, ApiEr
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
             .ok_or_else(deny)?;
-    if !locked.sandbox_peer_spawns_enabled
-        || locked.requester_principal_id.map(model::Principal::oid) != context.claims.requester
-    {
+    let requester = locked.requester_principal_id.map(model::Principal::oid);
+    if !locked.sandbox_peer_spawns_enabled || requester != context.claims.requester {
         return Err(deny());
     }
     let (channel, foreign): (Option<String>, Option<String>) = sqlx::query_as(
@@ -65,7 +67,7 @@ async fn open(state: &AppState, context: &SandboxContext) -> Result<Board, ApiEr
          where s.status<>'archived' and s.sandbox_id=$1 and s.iron_control_principal in ($2,$3)
          and not exists(select 1 from sessions other where other.sandbox_id=s.sandbox_id and other.thread_key<>s.thread_key)
          for share of s,e")
-        .bind(&context.claims.sandbox_id).bind(principal).bind(foreign).bind(&context.claims.requester).fetch_all(&mut *tx).await?;
+        .bind(&context.claims.sandbox_id).bind(&principal).bind(foreign).bind(&context.claims.requester).fetch_all(&mut *tx).await?;
     let [(author, root, name, execution)] = members.as_slice() else {
         return Err(deny());
     };
@@ -85,6 +87,8 @@ async fn open(state: &AppState, context: &SandboxContext) -> Result<Board, ApiEr
         author: author.clone(),
         name: name.clone(),
         execution: execution.clone(),
+        principal,
+        requester,
         tx,
         _policy: policy,
     })
@@ -186,9 +190,6 @@ async fn park(
     Json(p): Json<Park>,
 ) -> Result<Response, ApiError> {
     let mut b = open(&state, &ctx).await?;
-    if b.author == b.root {
-        return Err(ApiError::Forbidden("only a peer can park".into()));
-    }
     if p.after < 0
         || (p.kind != "*" && !valid_kind(&p.kind))
         || (p.item != "*" && !valid_item(&p.item))
@@ -197,11 +198,23 @@ async fn park(
             "invalid board cursor or event filter".into(),
         ));
     }
-    let saved: Option<String> = sqlx::query_scalar("insert into swarm_board_waits(execution_id,peer,board,after_id,kind,item) values($1,$2,$3,$4,$5,$6)
+    let saved: Option<String> = sqlx::query_scalar(
+        "insert into swarm_board_waits(execution_id,peer,board,after_id,kind,item,principal,requester_principal)
+        values($1,$2,$3,$4,$5,$6,$7,$8)
         on conflict(execution_id) do update set execution_id=excluded.execution_id
         where (swarm_board_waits.after_id,swarm_board_waits.kind,swarm_board_waits.item)=(excluded.after_id,excluded.kind,excluded.item)
-        returning execution_id")
-        .bind(&b.execution).bind(&b.author).bind(&b.root).bind(p.after).bind(p.kind).bind(p.item).fetch_optional(&mut *b.tx).await?;
+        returning execution_id",
+    )
+    .bind(&b.execution)
+    .bind(&b.author)
+    .bind(&b.root)
+    .bind(p.after)
+    .bind(p.kind)
+    .bind(p.item)
+    .bind(&b.principal)
+    .bind(&b.requester)
+    .fetch_optional(&mut *b.tx)
+    .await?;
     if saved.is_none() {
         return Ok((
             StatusCode::CONFLICT,
@@ -213,6 +226,64 @@ async fn park(
     }
     b.tx.commit().await?;
     Ok(Json(json!({"data":{"state":"registered","execution_id":b.execution}})).into_response())
+}
+
+async fn peers(
+    State(state): State<AppState>,
+    ctx: SandboxContext,
+) -> Result<Json<Value>, ApiError> {
+    let mut b = open(&state, &ctx).await?;
+    let peers: Vec<Value> = sqlx::query_scalar(
+        "with active_claims as (
+            select author, array_agg(item order by item) as items
+            from (
+                select distinct on (item) item, kind, author
+                from swarm_board_events
+                where board = $1 and kind in ('CLAIM', 'RELEASE')
+                order by item, id desc
+            ) latest
+            where kind = 'CLAIM'
+            group by author
+        )
+        select jsonb_build_object(
+            'name', coalesce(s.metadata->'peer'->>'name', 'peer'),
+            'thread_key', p.child_thread_key,
+            'execution_id', p.execution_id,
+            'current_execution_id', coalesce(p.resumed_execution_id, p.execution_id),
+            'state', p.state,
+            'execution_status', e.status,
+            'stop_requested', p.stop_requested,
+            'parked', case
+                when w.execution_id is not null and e.status not in ('failed', 'cancelled') then
+                    jsonb_build_object('after_id', w.after_id, 'kind', w.kind, 'item', w.item)
+                else null
+            end,
+            'last_board_event', p.last_board_event,
+            'created_at', e.created_at,
+            'started_at', e.started_at,
+            'completed_at', e.completed_at,
+            'updated_at', e.updated_at,
+            'claimed_items', coalesce(to_jsonb(c.items), '[]'::jsonb)
+        )
+        from session_peer_spawns p
+        left join sessions s on s.thread_key = p.child_thread_key
+        left join session_executions e
+          on e.execution_id = coalesce(p.resumed_execution_id, p.execution_id)
+         and e.thread_key = p.child_thread_key
+        left join swarm_board_waits w
+          on w.execution_id = coalesce(p.resumed_execution_id, p.execution_id)
+         and w.peer = p.child_thread_key
+         and w.board = p.parent_thread_key
+        left join active_claims c on c.author = p.child_thread_key
+        where p.parent_thread_key = $1
+          and p.principal = $2
+        order by p.created_at, p.id",
+    )
+    .bind(&b.root)
+    .bind(&b.principal)
+    .fetch_all(&mut *b.tx)
+    .await?;
+    Ok(Json(json!({"data":{"peers":peers}})))
 }
 
 fn valid_kind(kind: &str) -> bool {
