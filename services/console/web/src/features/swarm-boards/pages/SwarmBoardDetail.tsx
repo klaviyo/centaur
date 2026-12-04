@@ -166,11 +166,21 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     [firstPageData, activeExtra.events],
   );
 
-  const hasMore = activeExtra.hasMore ?? Boolean(firstPageData?.page.has_more);
-  const nextAfterId =
-    activeExtra.nextAfterId ??
+  const firstPageCursor =
     firstPageData?.page.next_after_id ??
-    (events.length > 0 ? (events[events.length - 1]?.id ?? null) : null);
+    (firstPageData && firstPageData.events.length > 0
+      ? (firstPageData.events[firstPageData.events.length - 1]?.id ?? 0)
+      : 0);
+  const extraBeyondFirstPage =
+    activeExtra.nextAfterId !== null && activeExtra.nextAfterId > firstPageCursor;
+
+  const hasMore = extraBeyondFirstPage
+    ? (activeExtra.hasMore ?? false)
+    : Boolean(firstPageData?.page.has_more);
+  const nextAfterId = extraBeyondFirstPage
+    ? activeExtra.nextAfterId
+    : (firstPageData?.page.next_after_id ??
+      (events.length > 0 ? (events[events.length - 1]?.id ?? null) : null));
 
   const lastObservedBoardEventId = Math.max(
     activeExtra.lastObservedBoardEventId,
@@ -302,17 +312,20 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
           setExtra((prev) => {
             const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
             const merged = mergeEvents(base.events, page.events);
-            const highestLoaded =
-              merged.length > 0 ? (merged[merged.length - 1]?.id ?? null) : base.nextAfterId;
-            const nextCursor =
-              page.page.next_after_id !== null
-                ? Math.max(highestLoaded ?? 0, page.page.next_after_id)
-                : highestLoaded;
+            const advancedBeyondCursor = page.events.length > 0 || page.page.has_more;
+            const nextCursor = advancedBeyondCursor
+              ? Math.max(
+                  cursor,
+                  base.nextAfterId ?? 0,
+                  page.page.next_after_id ?? 0,
+                  merged.length > 0 ? (merged[merged.length - 1]?.id ?? 0) : 0,
+                )
+              : base.nextAfterId;
             return {
               ...base,
               filterKey,
               events: merged,
-              hasMore: page.page.has_more,
+              hasMore: advancedBeyondCursor ? page.page.has_more : base.hasMore,
               nextAfterId: nextCursor,
               lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
               forwardFailure: null,
@@ -429,11 +442,11 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
   const handleManualRefresh = () => {
     lastPolledSummaryAtRef.current = Date.now();
     void summary.refetch();
-    const shouldRefetchFirstPage = activeExtra.events.length === 0 || firstPage.isError;
+    const shouldRefetchFirstPage = !extraBeyondFirstPage || firstPage.isError;
     if (shouldRefetchFirstPage) {
       void firstPage.refetch();
-      // If we are still on page 1, firstPage.refetch() already reloads all
-      // visible rows; only re-run tail/pending if a prior failure remains.
+      // Page 1 reload refreshes the first page's rows; only re-run forward or
+      // pending recovery if a prior failure remains.
       if (activeExtra.forwardFailure) {
         void fetchPages(activeExtra.forwardFailure.kind, activeExtra.forwardFailure.cursor);
       }

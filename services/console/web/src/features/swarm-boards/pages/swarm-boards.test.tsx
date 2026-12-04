@@ -501,6 +501,98 @@ describe("Swarm Boards UI", () => {
     expect(screen.queryByText(/Could not load board events/)).not.toBeInTheDocument();
   });
 
+  it("keeps Load more visible after an empty filtered tail fetch when Refresh reloads page 1 with has_more=true", async () => {
+    const user = userEvent.setup();
+    const encoded = encodeURIComponent(SAMPLE_BOARD);
+    let expanded = false;
+
+    mockApi({
+      [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
+        const afterId = Number(url.searchParams.get("after_id") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "100");
+        if (limit === 1) {
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              event_count: expanded ? 4 : 3,
+              last_event_id: expanded ? 105 : 103,
+              events: DETAIL_PAGE_1.events.slice(0, 1),
+            },
+          };
+        }
+        if (afterId === 0) {
+          if (!expanded) {
+            return {
+              data: {
+                ...DETAIL_PAGE_1,
+                last_event_id: 102,
+                events: DETAIL_PAGE_1.events,
+                page: { after_id: 0, limit: 100, has_more: false, next_after_id: 102 },
+              },
+            };
+          }
+          // After refresh, page 1 now reports has_more: true with events 101-102 and event 105 on page 2.
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              event_count: 4,
+              last_event_id: 105,
+              events: DETAIL_PAGE_1.events,
+              page: { after_id: 0, limit: 100, has_more: true, next_after_id: 102 },
+            },
+          };
+        }
+        if (!expanded) {
+          // Empty filtered tail response for non-matching event #103.
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              last_event_id: 103,
+              events: [],
+              page: { after_id: 102, limit: 100, has_more: false, next_after_id: null },
+            },
+          };
+        }
+        return {
+          data: {
+            ...DETAIL_PAGE_1,
+            event_count: 4,
+            last_event_id: 105,
+            events: [
+              {
+                id: 105,
+                kind: "HELP",
+                item: "Q2",
+                author: "peer:alpha",
+                author_name: "worker-alpha",
+                message: "Page 2 matching event #105",
+                slack_ts: "1796.105",
+              },
+            ],
+            page: { after_id: 102, limit: 100, has_more: false, next_after_id: 105 },
+          },
+        };
+      },
+    });
+
+    renderRoute(<SwarmBoardDetailPage />, {
+      path: "/console/swarm_boards/:board",
+      url: `/console/swarm_boards/${encoded}`,
+      me: adminMe(),
+    });
+
+    // Wait for initial page 1 (101-102, has_more=false) and automatic empty tail fetch (last_event_id 103).
+    expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument());
+
+    // Now more matching events arrive so Refresh reloads page 1 with has_more: true.
+    expanded = true;
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    const loadMoreBtn = await screen.findByRole("button", { name: "Load more" });
+    await user.click(loadMoreBtn);
+    expect(await screen.findByText("Page 2 matching event #105")).toBeInTheDocument();
+  });
+
   it("renders zero-event boards with spawned peers cleanly in list view", async () => {
     mockApi({
       "GET /api/v1/console/swarm_boards": {
