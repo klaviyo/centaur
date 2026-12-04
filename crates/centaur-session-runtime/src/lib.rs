@@ -1681,6 +1681,104 @@ impl SessionRuntime {
         Ok(Some(sandbox_id))
     }
 
+    /// Ends every queued or running execution on a thread under
+    /// `thread_key_prefix` whose metadata `key` is `value`, then releases each
+    /// affected session's sandbox, so the turns stop now instead of running to
+    /// completion. Used when the delegation a turn was started under (an OAuth
+    /// grant) is revoked.
+    ///
+    /// Each execution is failed with `error` and a `session.execution_failed`
+    /// event (`reason: access_revoked`); its sandbox is then stopped and
+    /// detached like [`Self::release_session_sandbox`]. Every step is best
+    /// effort: a failure is logged and the next execution is still handled.
+    /// Returns the ids of the executions it ended.
+    pub async fn stop_executions_with_metadata(
+        &self,
+        thread_key_prefix: &str,
+        key: &str,
+        value: &str,
+        error: &str,
+    ) -> Result<Vec<String>, SessionRuntimeError> {
+        let executions = self
+            .store
+            .list_active_executions_with_metadata(thread_key_prefix, key, value)
+            .await?;
+        let mut stopped = Vec::new();
+        let mut released = BTreeSet::new();
+        for execution in executions {
+            let thread_key = execution.thread_key.clone();
+            let execution_id = execution.execution_id.clone();
+            let failed = match self
+                .store
+                .fail_execution_if_active(&execution_id, error)
+                .await
+            {
+                Ok(Some(failed)) => failed,
+                Ok(None) => continue,
+                Err(store_error) => {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_execution_revoke_failed",
+                        thread_key = %thread_key,
+                        execution_id,
+                        error = %store_error,
+                        "failed to end an execution whose access was revoked"
+                    );
+                    continue;
+                }
+            };
+            spawn_turn_requester_release(self.context(), thread_key.clone());
+            if let Some(span) = self.execution_spans.lock().await.remove(&execution_id) {
+                finish_execution_trace_span(&span, "failed");
+            }
+            if let Err(event_error) = self
+                .store
+                .append_event(
+                    &thread_key,
+                    Some(&execution_id),
+                    "session.execution_failed",
+                    json!({
+                        "execution_id": execution_id,
+                        "thread_key": thread_key.as_str(),
+                        "error": error,
+                        "reason": "access_revoked",
+                    }),
+                )
+                .await
+            {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    thread_key = %thread_key,
+                    execution_id,
+                    error = %event_error,
+                    "failed to record a revoked execution's failure event"
+                );
+            }
+            record_finished_execution_metric(
+                &self.store,
+                &thread_key,
+                &failed,
+                "failed",
+                Some("access_revoked"),
+            )
+            .await;
+            stopped.push(execution_id);
+            if !released.insert(thread_key.as_str().to_owned()) {
+                continue;
+            }
+            if let Err(release_error) = self.release_session_sandbox(&thread_key).await {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_sandbox_revoke_release_failed",
+                    thread_key = %thread_key,
+                    error = %release_error,
+                    "failed to release the sandbox of an execution whose access was revoked"
+                );
+            }
+        }
+        Ok(stopped)
+    }
+
     /// Stop every non-terminal sandbox the backend currently owns.
     ///
     /// Intended for a clean control-plane shutdown (e.g. before a deploy):

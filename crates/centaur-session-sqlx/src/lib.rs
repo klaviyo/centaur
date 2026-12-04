@@ -593,6 +593,35 @@ impl PgSessionStore {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    /// Lists every queued or running execution whose metadata `key` is the
+    /// string `value`, on threads whose key starts with `thread_key_prefix`.
+    pub async fn list_active_executions_with_metadata(
+        &self,
+        thread_key_prefix: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Vec<SessionExecution>, SessionStoreError> {
+        let rows = sqlx::query_as::<_, SessionExecutionRow>(
+            r#"
+            select execution_id, idempotency_key, thread_key, status, metadata, error, created_at, updated_at, started_at, completed_at
+            from session_executions
+            where status in ($1, $2)
+              and starts_with(thread_key, $3)
+              and metadata->>$4 = $5
+            order by created_at, execution_id
+            "#,
+        )
+        .bind(ExecutionStatus::Queued.as_ref())
+        .bind(ExecutionStatus::Running.as_ref())
+        .bind(thread_key_prefix)
+        .bind(key)
+        .bind(value)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
     pub async fn list_active_executions_with_ownership(
         &self,
     ) -> Result<Vec<ActiveExecutionOwnership>, SessionStoreError> {

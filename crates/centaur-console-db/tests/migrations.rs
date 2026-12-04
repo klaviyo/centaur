@@ -209,6 +209,125 @@ async fn adopts_the_fork_skill_readers_table_keeping_its_rows() {
 }
 
 #[tokio::test]
+async fn session_oauth_backfills_one_grant_per_legacy_refresh_token() {
+    let Some(db) = Scratch::new().await else {
+        return;
+    };
+    db.load_rails_schema().await;
+    db.pool
+        .execute(
+            "INSERT INTO users (id, email, status, created_at, updated_at) \
+                 VALUES (1, 'owner@example.com', 'active', now(), now()); \
+             INSERT INTO principals (id, foreign_id, name, kind, labels, created_by_id, \
+                 created_at, updated_at) \
+                 VALUES (1, 'console-user-owner', 'Owner', 'console_user', '{}', 1, now(), now()); \
+             INSERT INTO mcp_oauth_clients (id, name, redirect_uris, grant_types, response_types, \
+                 scopes, created_at, updated_at) VALUES \
+                 (1, 'tools', '[\"https://a.example.test/cb\"]', '[]', '[]', '[\"mcp:tools\"]', \
+                  now(), now()), \
+                 (2, 'stale', '[\"https://b.example.test/cb\"]', '[]', '[]', \
+                  '[\"mcp:tools\", \"sessions:write\"]', now(), now()); \
+             INSERT INTO mcp_oauth_refresh_tokens (id, mcp_oauth_client_id, user_id, principal_id, \
+                 resource, scopes, token_hash, expires_at, revoked_at, created_at, updated_at) VALUES \
+                 (5, 1, 1, 1, 'https://a.example.test/mcp', '[\"mcp:tools\"]', 'h5', \
+                  now() + interval '1 day', NULL, now(), now()), \
+                 (7, 1, 1, 1, 'https://a.example.test/mcp', '[\"mcp:tools\"]', 'h7', \
+                  now() + interval '1 day', now(), now(), now()), \
+                 (9, 2, 1, 1, 'https://b.example.test/api/session', '[\"sessions:write\"]', 'h9', \
+                  now() + interval '1 day', NULL, now(), now());",
+        )
+        .await
+        .unwrap();
+
+    migrate(&db.pool).await.unwrap();
+
+    // Every token got its own grant, sharing its id; the sequence moved past.
+    let tokens: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, mcp_oauth_grant_id, revoked_reason FROM mcp_oauth_refresh_tokens ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        tokens,
+        [
+            (5, 5, None),
+            (7, 7, Some("legacy".to_owned())),
+            (9, 9, Some("grant_revoked".to_owned())),
+        ]
+    );
+    let grants: Vec<(i64, Option<String>, bool)> = sqlx::query_as(
+        "SELECT id, revoked_reason, expires_at IS NULL FROM mcp_oauth_grants ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        grants,
+        [
+            (5, None, true),
+            (7, Some("legacy".to_owned()), true),
+            (9, Some("legacy".to_owned()), true),
+        ]
+    );
+    let next: i64 = sqlx::query_scalar(
+        "INSERT INTO mcp_oauth_grants (mcp_oauth_client_id, user_id, principal_id, resource, \
+             created_at, updated_at) VALUES (1, 1, 1, 'r', now(), now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(next, 10);
+
+    // The column stays nullable through the rollout: an api-rs pod still on
+    // the previous release inserts refresh tokens without a grant.
+    db.pool
+        .execute(
+            "INSERT INTO mcp_oauth_refresh_tokens (mcp_oauth_client_id, user_id, principal_id, \
+                 resource, scopes, token_hash, expires_at, created_at, updated_at) VALUES \
+                 (1, 1, 1, 'https://a.example.test/mcp', '[\"mcp:tools\"]', 'h-old-pod', \
+                  now() + interval '90 days', now(), now())",
+        )
+        .await
+        .expect("a pre-grant refresh token insert still succeeds");
+    let orphan: Option<i64> = sqlx::query_scalar(
+        "SELECT mcp_oauth_grant_id FROM mcp_oauth_refresh_tokens WHERE token_hash = 'h-old-pod'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(orphan, None);
+
+    // A dynamic client keeps no session scope, and existing clients default to
+    // public dynamic registrations.
+    let clients: Vec<(i64, serde_json::Value, String, String)> = sqlx::query_as(
+        "SELECT id, scopes, token_endpoint_auth_method, registration_source \
+         FROM mcp_oauth_clients ORDER BY id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        clients,
+        [
+            (
+                1,
+                serde_json::json!(["mcp:tools"]),
+                "none".to_owned(),
+                "dynamic".to_owned()
+            ),
+            (
+                2,
+                serde_json::json!(["mcp:tools"]),
+                "none".to_owned(),
+                "dynamic".to_owned()
+            ),
+        ]
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
 async fn refuses_a_schema_rails_left_behind() {
     let Some(db) = Scratch::new().await else {
         return;

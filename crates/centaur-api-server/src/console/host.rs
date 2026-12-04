@@ -37,6 +37,12 @@ const API_RS_PREFIXES: &[&str] = &[
     "/api/webhooks",
 ];
 
+/// Console OAuth endpoints a machine client calls rather than a browser. They
+/// answer on the public Console host and on internal hosts, so an in-cluster
+/// confidential client can refresh and revoke without leaving the cluster. The
+/// consent page and the rest of the browser surface stay public-host only.
+const BOTH_HOSTS: &[&str] = &["/mcp/oauth/token", "/mcp/oauth/revoke"];
+
 /// The host-routing middleware. Mounted only when the Console layer is enabled;
 /// without it the listener behaves exactly as it did before the port.
 pub(crate) async fn route(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -137,7 +143,11 @@ fn is_console_session_path(path: &str) -> bool {
 }
 
 fn is_internal_path(path: &str) -> bool {
-    is_console_namespace(path) || is_api_rs_only(path)
+    is_console_namespace(path) || is_api_rs_only(path) || is_both_hosts(path)
+}
+
+fn is_both_hosts(path: &str) -> bool {
+    BOTH_HOSTS.contains(&path)
 }
 
 fn under_or_self(path: &str, prefix: &str) -> bool {
@@ -215,6 +225,8 @@ mod tests {
             "/console/principals",
             "/oauth/app/start",
             "/mcp/oauth/authorize",
+            "/mcp/oauth/token",
+            "/mcp/oauth/revoke",
             "/.well-known/oauth-authorization-server",
             "/assets/oauth-page/oauth.css",
             "/api/v1/api_keys",
@@ -258,6 +270,8 @@ mod tests {
             "/api/v1/api_keys",
             "/api/v1/console/me",
             "/api/v1/sandbox/probe",
+            "/mcp/oauth/token",
+            "/mcp/oauth/revoke",
         ] {
             assert!(is_internal_path(path), "{path}");
         }
@@ -271,6 +285,8 @@ mod tests {
             "/oauth/app/start",
             "/oauth/app/callback",
             "/mcp/oauth/authorize",
+            "/mcp/oauth/register",
+            "/mcp/oauth/token/extra",
             "/.well-known/oauth-authorization-server",
             "/assets/oauth-page/oauth.css",
             "/not-a-console-path",

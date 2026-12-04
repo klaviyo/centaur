@@ -17,6 +17,16 @@ const admin: FeatureModule = {
         { path: ":id/edit", lazy: () => import("./pages/ApiClientEdit").then((m) => ({ Component: m.default })) },
       ],
     },
+    {
+      // Same one-shot handoff for session OAuth client secrets (create -> detail).
+      path: "/console/mcp_oauth_clients",
+      lazy: () => import("./secret-handoff").then((m) => ({ Component: m.IssuedSecretScope })),
+      children: [
+        { index: true, lazy: () => import("./pages/McpOauthClientsList").then((m) => ({ Component: m.default })) },
+        { path: "new", lazy: () => import("./pages/McpOauthClientNew").then((m) => ({ Component: m.default })) },
+        { path: ":id", lazy: () => import("./pages/McpOauthClientDetail").then((m) => ({ Component: m.default })) },
+      ],
+    },
     { path: "/console/api_keys", lazy: () => import("./pages/ApiKeysPage").then((m) => ({ Component: m.default })) },
     { path: "/console/settings", loader: () => redirect("/console/settings/edit") },
     { path: "/console/settings/edit", lazy: () => import("./pages/SystemSettingsPage").then((m) => ({ Component: m.default })) },
@@ -29,6 +39,13 @@ const admin: FeatureModule = {
       to: "/console/api_clients",
       order: 70,
       visible: (me) => me.nav.api_clients,
+    },
+    {
+      id: "mcp_oauth_clients",
+      label: "OAuth Clients",
+      to: "/console/mcp_oauth_clients",
+      order: 72,
+      visible: (me) => me.acting_admin,
     },
     {
       id: "api_keys",

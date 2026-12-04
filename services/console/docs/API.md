@@ -1925,6 +1925,43 @@ the Console `Origin`, and is validated again. `decision=approve` issues a
 single-use code and redirects (`302`) to the `redirect_uri` with `code` and
 `state`; any other decision redirects with `error=access_denied`.
 
+Every requested scope must be one the client is registered for, and an
+omitted `scope` means the client's registered scopes (a dynamically registered
+client stored with none keeps `mcp:tools`), so a client registered only for
+session scopes can never obtain `mcp:tools`.
+
+Session scopes (`sessions:read`, `sessions:write`) follow stricter rules; see
+`docs/session-oauth.md`. They are refused unless `CENTAUR_SESSION_OAUTH_ENABLED`
+is on and the client is an enabled, admin-registered confidential client
+holding those scopes; the request may not mix them with `mcp:tools`, must name
+the session resource exactly, and must use an exact registered `https://`
+redirect URI. The consent page needs a session that signed in with SSO (a
+`403` page otherwise, unless `CENTAUR_SESSION_OAUTH_REQUIRE_SSO=false`). For
+`sessions:write` it shows a `role="alert"` high-privilege warning and a
+required `acknowledge_high_privilege=yes` checkbox; approving without it is a
+`422` page.
+
+`POST /mcp/oauth/token` takes `authorization_code` and `refresh_token` grants.
+A public client sends `client_id`; a confidential client authenticates with
+HTTP Basic (`client_secret_basic`) or a form `client_secret`, never both. A
+failed client authentication is `401 invalid_client` with
+`WWW-Authenticate: Basic`. Refresh tokens rotate on every use; presenting an
+already-rotated refresh token revokes its whole grant and answers
+`invalid_grant`. Session access tokens live 15 minutes and carry the grant id
+as `gid`; no access token's `exp` passes its grant's absolute `expires_at`. An
+authorization code is exchanged against the client's current redirect URIs,
+scopes, and enabled state and the user's current status, under row locks; a
+code the client no longer covers is `invalid_grant`.
+
+`POST /mcp/oauth/revoke` (RFC 7009) takes `token` (a refresh token or a
+Console access token) and the same client authentication, revokes the grant
+the token belongs to when it was issued to that client, and answers
+`200 {}` with `Cache-Control: no-store` whether or not the token existed. The
+token and revocation endpoints also answer on internal hosts. Revoking a grant
+here or through any Console route also fails its queued and running session
+executions and releases their sandboxes, and `/mcp` refuses an access token
+whose `gid` names a grant that is no longer live.
+
 ### Console views of bearer resources
 
 The console edits several bearer resources through console endpoints with the
@@ -2279,6 +2316,52 @@ stored, so it cannot be returned again.
 | `POST` | `/api/v1/console/api_clients/:id/principals/:link_id/default` | Make this link the default principal. Returns the link. |
 
 A `link_id` that belongs to another client returns `404`.
+
+### OAuth grants and MCP OAuth clients
+
+A grant (`mog_…`) is one user's consent to one OAuth client, with its rotating
+refresh tokens. Every active user lists and revokes their own; admins list and
+revoke anyone's and manage the clients (`moc_…`).
+
+```json
+{
+  "data": {
+    "id": "mog_…",
+    "client": { "id": "moc_…", "name": "Desktop bridge", "registration_source": "admin", "disabled": false },
+    "user": { "id": "usr_…", "email": "ops@example.com" },
+    "scopes": ["sessions:read", "sessions:write"], "resource": "https://…/api/session",
+    "high_privilege": true, "live": true,
+    "created_at": "…", "last_used_at": "…", "expires_at": "…",
+    "revoked_at": null, "revoked_reason": null
+  }
+}
+```
+
+| Method | Path | Access | Notes |
+|---|---|---|---|
+| `GET` | `/api/v1/console/oauth_grants` | active user | The caller's live grants, newest first (`meta.total`). |
+| `DELETE` | `/api/v1/console/oauth_grants/:id` | active user | Revoke one of the caller's grants (`revoked_reason = "user"`). Another user's grant is `404`. Returns `204`. |
+| `GET` | `/api/v1/console/admin/oauth_grants` | admin | Live grants, at most 500; `?user=usr_…`, `?client=moc_…`, and `?include_inactive=true` filter. |
+| `DELETE` | `/api/v1/console/admin/oauth_grants/:id` | admin | Revoke any grant (`revoked_reason = "admin"`). Returns `204`. |
+
+A client renders as `id`, `name`, `redirect_uris`, `scopes`, `grant_types`,
+`token_endpoint_auth_method` (`none` or `client_secret_basic`),
+`registration_source` (`dynamic` or `admin`), `disabled`, `disabled_at`,
+`secret_rotated_at`, `created_by`, `last_used_at`, `created_at`, `updated_at`,
+and `live_grants_count`. The plaintext secret (`mcpcs_…`) appears as
+`data.client_secret` **only** in the create and `rotate_secret` responses, sent
+with `Cache-Control: no-store`; the stored digest is never returned.
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/api/v1/console/mcp_oauth_clients` | Every client, admin-registered first (`meta.total`). |
+| `GET` | `/api/v1/console/mcp_oauth_clients/:id` | One client. |
+| `POST` | `/api/v1/console/mcp_oauth_clients` | `{"data": {"name", "redirect_uris": [...], "scopes": [...]}}`. Registers a confidential client. Each redirect URI must be an absolute `https://` URL without fragment, userinfo, or wildcard; `scopes` is a non-empty subset of `sessions:read`, `sessions:write`. Returns `201` with `client_secret`. |
+| `PATCH` | `/api/v1/console/mcp_oauth_clients/:id` | Admin-registered clients only; omitted fields are kept. Changing `redirect_uris` or `scopes` revokes every grant of the client. |
+| `DELETE` | `/api/v1/console/mcp_oauth_clients/:id` | Delete the client with its codes, grants, and refresh tokens. Returns `204`. |
+| `POST` | `/api/v1/console/mcp_oauth_clients/:id/rotate_secret` | Confidential clients only. Issue a new secret; the old one stops working at once. Grants survive. |
+| `POST` | `/api/v1/console/mcp_oauth_clients/:id/disable` | Disable; revokes every grant (`client_disabled`) and spends outstanding authorization codes. |
+| `POST` | `/api/v1/console/mcp_oauth_clients/:id/enable` | Re-enable. Revoked grants stay revoked. |
 
 ### System settings
 

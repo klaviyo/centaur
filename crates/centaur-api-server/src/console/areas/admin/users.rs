@@ -205,7 +205,10 @@ async fn act(
     }
     match operation {
         UserOp::Approve => approve_user(&pool, target.id, user.id).await?,
-        UserOp::Disable => disable_user(&pool, target.id).await?,
+        UserOp::Disable => {
+            let revoked = disable_user(&pool, target.id).await?;
+            crate::grant_revocation::end_grant_executions(state, &revoked).await;
+        }
         UserOp::Promote => promote_user(&pool, target.id).await?,
         UserOp::Demote => demote_user(&pool, target.id).await?,
     }

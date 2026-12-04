@@ -18,6 +18,13 @@
 //! - an unsafe cookie-authenticated request must carry the exact Console
 //!   Origin;
 //! - an `Authorization` header is never mixed with a cookie session.
+//!
+//! A session OAuth access token ([`CallerClass::User`]) is a user's delegation
+//! to a confidential client. Beyond its scopes it reaches only the session
+//! operations in [`user_route_allowed`], only thread keys in its own
+//! `user:<principal oid>:` namespace, and only sessions whose persisted
+//! `iron_control_principal` is exactly its principal. Its grant, user, and
+//! client are re-checked live on every request.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -320,6 +327,20 @@ async fn authorize_bearer(
         }
     }
 
+    // A session OAuth access token claims the session resource as its
+    // audience; anything else falls through.
+    match crate::mcp::authenticate_session_oauth(request.headers()) {
+        Ok(Some(oauth)) => {
+            return authorize_session_oauth(guard, request, next, required, oauth).await;
+        }
+        Ok(None) => {}
+        Err(ApiError::Unauthorized(message)) => {
+            record_outcome("user", "unauthorized");
+            return ApiError::Unauthorized(message).into_response();
+        }
+        Err(error) => return error.into_response(),
+    }
+
     // api-rs's static admin key and API client tokens.
     match guard.state.auth().authenticate(request.headers()) {
         Ok(mut caller) => {
@@ -345,6 +366,133 @@ async fn authorize_bearer(
             record_outcome("unknown", "unauthorized");
             authorization_failure(surface, AuthorizationFailure::SessionForbidden)
         }
+    }
+}
+
+/// Admits a verified session OAuth token. The kill switch and the live grant
+/// come first, then the cheap route and namespace checks, then the persisted
+/// owner of an existing session. `finish` repeats the route checks.
+async fn authorize_session_oauth(
+    guard: RouteGuard,
+    request: Request,
+    next: Next,
+    required: Capability,
+    oauth: crate::mcp::SessionOAuth,
+) -> Response {
+    if !crate::mcp::session_oauth_enabled() {
+        record_outcome("user", "unauthorized");
+        return ApiError::Unauthorized("session OAuth is disabled".to_owned()).into_response();
+    }
+    let pool = match guard.state.console_db() {
+        Ok(pool) => pool,
+        Err(error) => return error.into_response(),
+    };
+    match session_oauth_grant_live(&pool, &oauth).await {
+        Ok(true) => {}
+        Ok(false) => {
+            record_outcome("user", "unauthorized");
+            return ApiError::Unauthorized(
+                "the session grant was revoked or has expired".to_owned(),
+            )
+            .into_response();
+        }
+        Err(error) => return error.into_response(),
+    }
+    let caller = AuthenticatedCaller::for_session_oauth(oauth.clone());
+    if !caller.has_capability(required) {
+        record_outcome("user", "forbidden");
+        return capability_failure(&caller, required);
+    }
+    if let Err(response) = user_route_admitted(&request, &oauth) {
+        return response;
+    }
+    let thread_key = crate::routes::session_thread_key_from_request(&request);
+    if let Err(error) = user_owns_existing_session(&guard.state, thread_key, &oauth).await {
+        record_outcome("user", "forbidden");
+        return error.into_response();
+    }
+    finish(request, next, required, caller).await
+}
+
+/// Whether the token's grant still authorizes it, by the live Console rows.
+pub(crate) async fn session_oauth_grant_live(
+    pool: &sqlx::PgPool,
+    oauth: &crate::mcp::SessionOAuth,
+) -> Result<bool, ApiError> {
+    centaur_console_db::areas::auth_pages::grant_is_live(
+        pool,
+        oauth.grant_id,
+        oauth.user_id,
+        oauth.client_id,
+        oauth.principal_id,
+    )
+    .await
+    .map_err(|error| ApiError::Internal(format!("failed to check the session grant: {error}")))
+}
+
+/// The session operations a user token may call. Everything else, including
+/// `pause`, sandbox drain, workflows, and Slack, is refused whatever the
+/// token's scopes.
+pub(crate) fn user_route_allowed(method: &Method, route: &str) -> bool {
+    matches!(
+        (method, route),
+        (
+            &Method::GET | &Method::HEAD,
+            "/api/session/{thread_key}" | "/api/session/{thread_key}/events"
+        ) | (
+            &Method::POST,
+            "/api/session/{thread_key}"
+                | "/api/session/{thread_key}/messages"
+                | "/api/session/{thread_key}/execute"
+                | "/api/session/{thread_key}/interrupt"
+        ) | (&Method::DELETE, "/api/session/{thread_key}/sandbox")
+    )
+}
+
+/// The route allowlist and the `user:<principal oid>:` namespace.
+#[allow(clippy::result_large_err)]
+fn user_route_admitted(
+    request: &Request,
+    oauth: &crate::mcp::SessionOAuth,
+) -> Result<(), Response> {
+    let route = matched_route(request);
+    let thread_key = crate::routes::session_thread_key_from_request(request);
+    if user_route_allowed(request.method(), &route)
+        && thread_key.is_some_and(|key| oauth.owns_thread_key(key.as_str()))
+    {
+        return Ok(());
+    }
+    record_outcome("user", "forbidden");
+    Err(ApiError::Forbidden("caller is not authorized for this session".to_owned()).into_response())
+}
+
+/// An existing session must be persisted as owned by exactly the token's
+/// principal; one with no owner, or another, is refused. A missing session is
+/// left to the handler: create makes it with the token's principal, and every
+/// other route answers 404.
+async fn user_owns_existing_session(
+    state: &AppState,
+    thread_key: Option<centaur_session_core::ThreadKey>,
+    oauth: &crate::mcp::SessionOAuth,
+) -> Result<(), ApiError> {
+    let Some(thread_key) = thread_key else {
+        return Err(ApiError::Forbidden(
+            "caller is not authorized for this session".to_owned(),
+        ));
+    };
+    match state.runtime()?.session(&thread_key).await {
+        Ok(session)
+            if session.iron_control_principal.as_deref() == Some(oauth.principal_oid.as_str()) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(ApiError::Forbidden(
+            "caller is not authorized for this session".to_owned(),
+        )),
+        Err(centaur_session_runtime::SessionRuntimeError::Store(
+            centaur_session_sqlx::SessionStoreError::NotFound { .. },
+        )) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -462,11 +610,28 @@ async fn finish(
         && let Some(client) = request
             .extensions()
             .get::<crate::api_clients::ApiClientContext>()
-        && !crate::routes::api_client_may_touch(client, &route, thread_key)
+        && !crate::routes::api_client_may_touch(client, &route, thread_key.clone())
     {
         record_outcome("api_client", "forbidden");
         return ApiError::Forbidden("caller is not authorized for this session".to_owned())
             .into_response();
+    }
+    if caller.class() == CallerClass::User {
+        // A user caller exists only with its verified token.
+        let admitted = caller.session_oauth().is_some_and(|oauth| {
+            user_route_allowed(request.method(), &route)
+                && thread_key
+                    .as_ref()
+                    .is_some_and(|key| oauth.owns_thread_key(key.as_str()))
+        });
+        if !admitted {
+            record_outcome("user", "forbidden");
+            return ApiError::Forbidden("caller is not authorized for this session".to_owned())
+                .into_response();
+        }
+        if let Some(oauth) = caller.session_oauth().cloned() {
+            request.extensions_mut().insert(oauth);
+        }
     }
 
     record_outcome(caller.class().as_str(), "authorized");
@@ -757,6 +922,91 @@ mod tests {
         }
         assert!(!Capability::API_RS.contains(&Capability::OperatorApi));
         assert!(!Capability::API_RS.contains(&Capability::SlackProxy));
+    }
+
+    #[test]
+    fn user_tokens_reach_only_the_session_operations_they_need() {
+        for (method, route) in [
+            (Method::GET, "/api/session/{thread_key}"),
+            (Method::HEAD, "/api/session/{thread_key}"),
+            (Method::GET, "/api/session/{thread_key}/events"),
+            (Method::HEAD, "/api/session/{thread_key}/events"),
+            (Method::POST, "/api/session/{thread_key}"),
+            (Method::POST, "/api/session/{thread_key}/messages"),
+            (Method::POST, "/api/session/{thread_key}/execute"),
+            (Method::POST, "/api/session/{thread_key}/interrupt"),
+            (Method::DELETE, "/api/session/{thread_key}/sandbox"),
+        ] {
+            assert!(user_route_allowed(&method, route), "{method} {route}");
+        }
+        for (method, route) in [
+            (Method::POST, "/api/session/{thread_key}/pause"),
+            (Method::DELETE, "/api/session/{thread_key}"),
+            (Method::GET, "/api/session/{thread_key}/messages"),
+            (Method::POST, "/api/session/{thread_key}/events"),
+            (Method::POST, "/api/sandboxes/drain"),
+            (Method::POST, "/api/workflows/runs"),
+            (Method::GET, "/api/workflows/runs"),
+            (Method::GET, "/api/slack/bots"),
+            (Method::GET, "/api/v1/console/me"),
+        ] {
+            assert!(!user_route_allowed(&method, route), "{method} {route}");
+        }
+    }
+
+    #[test]
+    fn user_scopes_never_grant_drain_workflows_or_slack() {
+        let oauth = crate::mcp::SessionOAuth {
+            user_id: 1,
+            user_oid: "usr_test".to_owned(),
+            principal_id: 1,
+            principal_oid: "prn_test".to_owned(),
+            client_id: 1,
+            client_oid: "moc_test".to_owned(),
+            grant_id: 1,
+            grant_oid: "mog_test".to_owned(),
+            scopes: vec!["sessions:read".to_owned(), "sessions:write".to_owned()],
+            expires_at: 0,
+        };
+        let caller = AuthenticatedCaller::for_session_oauth(oauth.clone());
+        assert_eq!(caller.class(), CallerClass::User);
+        assert_eq!(caller.class().as_str(), "user");
+        assert_eq!(caller.principal_subject(), Some("prn_test"));
+        for granted in [
+            Capability::SessionsRead,
+            Capability::SessionsWrite,
+            Capability::SessionsSandboxRelease,
+        ] {
+            assert!(caller.has_capability(granted));
+        }
+        for refused in [
+            Capability::SandboxesDrain,
+            Capability::WorkflowsRead,
+            Capability::WorkflowsWrite,
+            Capability::WorkflowsEvents,
+            Capability::WorkflowsActions,
+            Capability::SlackProxy,
+            Capability::SlackBotsRead,
+            Capability::SlackExternalTeamsRead,
+            Capability::ConsoleUser,
+            Capability::OperatorApi,
+        ] {
+            assert!(!caller.has_capability(refused), "{}", refused.as_str());
+        }
+        let reader = AuthenticatedCaller::for_session_oauth(crate::mcp::SessionOAuth {
+            scopes: vec!["sessions:read".to_owned()],
+            ..oauth.clone()
+        });
+        assert!(reader.has_capability(Capability::SessionsRead));
+        assert!(!reader.has_capability(Capability::SessionsWrite));
+        assert!(!reader.has_capability(Capability::SessionsSandboxRelease));
+
+        assert!(oauth.owns_thread_key("user:prn_test:thread-1"));
+        assert!(!oauth.owns_thread_key("user:prn_test:"));
+        assert!(!oauth.owns_thread_key("user:prn_test_other:thread-1"));
+        assert!(!oauth.owns_thread_key("user:prn_other:thread-1"));
+        assert!(!oauth.owns_thread_key("api:prn_test:thread-1"));
+        assert!(!oauth.owns_thread_key("slack:C1:1.2"));
     }
 
     #[test]

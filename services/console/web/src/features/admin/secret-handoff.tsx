@@ -1,6 +1,7 @@
-// One-shot handoff of a freshly issued API client secret from the create page
-// to that client's detail page, scoped to the /console/api_clients route
-// subtree. Nothing is written to history state, storage, or the query cache.
+// One-shot handoff of a freshly issued client secret (API clients, session
+// OAuth clients) from the create page to that client's detail page, scoped to
+// the client's route subtree. Nothing is written to history state, storage, or
+// the query cache.
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { Outlet, useLocation } from "react-router";
 
@@ -8,8 +9,8 @@ import { Outlet, useLocation } from "react-router";
 class HandoffStore {
   #pending: { clientId: string; secret: string; path: string } | null = null;
 
-  stash(clientId: string, secret: string) {
-    this.#pending = { clientId, secret, path: apiClientPath(clientId) };
+  stash(clientId: string, secret: string, path: string) {
+    this.#pending = { clientId, secret, path };
   }
 
   peek(clientId: string): string | null {
@@ -29,8 +30,9 @@ class HandoffStore {
 const HandoffContext = createContext<HandoffStore | null>(null);
 
 export const apiClientPath = (id: string) => `/console/api_clients/${id}`;
+export const mcpOauthClientPath = (id: string) => `/console/mcp_oauth_clients/${id}`;
 
-/** Layout for the API client routes. `children` replaces the Outlet in tests. */
+/** Layout for the client routes. `children` replaces the Outlet in tests. */
 export function IssuedSecretScope({ children }: { children?: ReactNode }) {
   const [store] = useState(() => new HandoffStore());
   const { pathname } = useLocation();
@@ -38,10 +40,11 @@ export function IssuedSecretScope({ children }: { children?: ReactNode }) {
   return <HandoffContext.Provider value={store}>{children ?? <Outlet />}</HandoffContext.Provider>;
 }
 
-/** Hands `secret` to the detail page of `clientId`; navigate there next. */
+/** Hands `secret` to the detail page of `clientId` (`path`, default the API client page); navigate there next. */
 export function useStashIssuedSecret() {
   const store = useContext(HandoffContext);
-  return (clientId: string, secret: string) => store?.stash(clientId, secret);
+  return (clientId: string, secret: string, path: string = apiClientPath(clientId)) =>
+    store?.stash(clientId, secret, path);
 }
 
 /**

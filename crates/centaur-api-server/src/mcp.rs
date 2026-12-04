@@ -100,6 +100,42 @@ struct McpPrincipal {
     name: String,
     scopes: Vec<String>,
     expires_at: Option<OffsetDateTime>,
+    /// The Console grant the token was issued from, when it names one.
+    grant: Option<McpGrantClaim>,
+}
+
+/// The grant an `/mcp` access token names (`gid`) with the identity it must
+/// still match. Tokens Console issued before grants existed carry no `gid`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct McpGrantClaim {
+    grant_id: i64,
+    user_id: i64,
+    client_id: i64,
+    principal_id: i64,
+}
+
+/// Whether the grant behind an `/mcp` token still authorizes it: a token that
+/// names a grant is admitted only while that grant is live, its user active,
+/// and its client enabled, so revocation ends it at once instead of at `exp`.
+/// A token without a grant (issued before grants existed) is admitted on its
+/// signature and expiry, as before. Without a Console database the grant cannot
+/// be checked, so the token is refused.
+async fn mcp_grant_admits(state: &AppState, principal: &McpPrincipal) -> Result<bool, ApiError> {
+    let Some(grant) = principal.grant else {
+        return Ok(true);
+    };
+    let pool = state.console_db_optional().ok_or_else(|| {
+        ApiError::ServiceUnavailable("the console database is not configured".to_owned())
+    })?;
+    centaur_console_db::areas::auth_pages::mcp_grant_is_live(
+        &pool,
+        grant.grant_id,
+        grant.user_id,
+        grant.client_id,
+        grant.principal_id,
+    )
+    .await
+    .map_err(|error| ApiError::Internal(format!("failed to check the MCP OAuth grant: {error}")))
 }
 
 pub(crate) async fn mcp_post(
@@ -110,6 +146,9 @@ pub(crate) async fn mcp_post(
     let Some(principal) = authenticate_mcp_bearer(&headers)? else {
         return Ok(mcp_unauthorized(&headers));
     };
+    if !mcp_grant_admits(&state, &principal).await? {
+        return Ok(mcp_unauthorized(&headers));
+    }
     if request.jsonrpc.as_deref().unwrap_or("2.0") != "2.0" {
         return Ok(mcp_json_error(
             request.id.unwrap_or(Value::Null),
@@ -469,7 +508,7 @@ struct McpJwtHeader {
 }
 
 #[derive(Debug, Deserialize)]
-struct McpJwtClaims {
+pub(crate) struct McpJwtClaims {
     aud: Value,
     exp: i64,
     #[serde(default)]
@@ -490,9 +529,40 @@ struct McpJwtClaims {
     scopes: Option<Vec<String>>,
     #[serde(default)]
     sub: Option<String>,
+    /// The `mcp_oauth_grants` row (`mog_...`) the token was issued from.
+    #[serde(default)]
+    gid: Option<String>,
+    /// The OAuth client (`moc_...`) the token was issued to.
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
-fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipal>, ApiError> {
+impl McpJwtClaims {
+    fn scope_list(&self) -> Vec<String> {
+        let mut scopes = self.scopes.clone().unwrap_or_default();
+        if let Some(scope) = &self.scope {
+            scopes.extend(scope.split_whitespace().map(ToOwned::to_owned));
+        }
+        normalize_scope_list(scopes)
+    }
+
+    /// The grant the token names, when it names a canonical one.
+    pub(crate) fn grant_id(&self) -> Option<i64> {
+        centaur_console_db::decode_oid("mog", self.gid.as_deref()?)
+    }
+
+    /// The client the token was issued to, when it names a canonical one.
+    pub(crate) fn client_id(&self) -> Option<i64> {
+        centaur_console_db::decode_oid("moc", self.client_id.as_deref()?)
+    }
+}
+
+/// Verifies a Console-issued user access token: an HS256 signature with
+/// `CENTAUR_JWT_SIGNING_SECRET`, an unexpired `exp`, `nbf`/`iat` inside the
+/// clock-skew allowance, and Console's public issuer. Audience is left to the
+/// caller: the MCP and session resources check their own. `Ok(None)` is a
+/// token that is not one of these.
+pub(crate) fn verify_console_user_jwt(token: &str) -> Result<Option<McpJwtClaims>, ApiError> {
     let secret = jwt_signing_secret()
         .filter(|secret| !secret.trim().is_empty())
         .ok_or_else(|| {
@@ -542,21 +612,48 @@ fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipa
     if !same_url(&claims.iss, &issuer) {
         return Ok(None);
     }
-    if !audience_contains(&claims.aud, &mcp_resource_url(headers)) {
-        return Ok(None);
-    }
     if claims.principal_id.trim().is_empty() {
         return Ok(None);
     }
+    Ok(Some(claims))
+}
 
-    let mut scopes = claims.scopes.unwrap_or_default();
-    if let Some(scope) = claims.scope {
-        scopes.extend(scope.split_whitespace().map(ToOwned::to_owned));
+fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipal>, ApiError> {
+    let Some(claims) = verify_console_user_jwt(token)? else {
+        return Ok(None);
+    };
+    if !audience_contains(&claims.aud, &mcp_resource_url(headers)) {
+        return Ok(None);
     }
-    scopes = normalize_scope_list(scopes);
+    let scopes = claims.scope_list();
     if scopes.is_empty() {
         return Ok(None);
     }
+    // A token that names a grant must name it canonically, with the client,
+    // user, and principal it was issued to, so the grant can be re-checked.
+    let grant = match claims.gid.as_deref() {
+        None => None,
+        Some(_) => {
+            let ids = (
+                claims.grant_id(),
+                claims
+                    .sub
+                    .as_deref()
+                    .and_then(|sub| centaur_console_db::decode_oid("usr", sub)),
+                claims.client_id(),
+                centaur_console_db::decode_oid("prn", &claims.principal_id),
+            );
+            let (Some(grant_id), Some(user_id), Some(client_id), Some(principal_id)) = ids else {
+                return Ok(None);
+            };
+            Some(McpGrantClaim {
+                grant_id,
+                user_id,
+                client_id,
+                principal_id,
+            })
+        }
+    };
     let expires_at = OffsetDateTime::from_unix_timestamp(claims.exp).ok();
     let token_id = claims.jti.unwrap_or_else(|| {
         let digest = Sha256::digest(token.as_bytes());
@@ -580,6 +677,167 @@ fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipa
         name,
         scopes,
         expires_at,
+        grant,
+    }))
+}
+
+/// The session API scopes a user access token may carry.
+pub(crate) const SESSION_OAUTH_SCOPES: [&str; 2] = ["sessions:read", "sessions:write"];
+
+/// Whether session OAuth is on: `CENTAUR_SESSION_OAUTH_ENABLED`, off by
+/// default. It is the kill switch for the whole feature: off, Console refuses
+/// session-scope authorization and token requests, and api-rs refuses session
+/// access tokens.
+pub(crate) fn session_oauth_enabled() -> bool {
+    static CELL: OnceLock<Option<String>> = OnceLock::new();
+    parse_flag(
+        static_env(&CELL, "CENTAUR_SESSION_OAUTH_ENABLED").as_deref(),
+        false,
+    )
+}
+
+/// Whether consenting to session scopes requires a Console session that signed
+/// in through SSO: `CENTAUR_SESSION_OAUTH_REQUIRE_SSO`, on by default.
+pub(crate) fn session_oauth_require_sso() -> bool {
+    static CELL: OnceLock<Option<String>> = OnceLock::new();
+    parse_flag(
+        static_env(&CELL, "CENTAUR_SESSION_OAUTH_REQUIRE_SSO").as_deref(),
+        true,
+    )
+}
+
+fn parse_flag(value: Option<&str>, default: bool) -> bool {
+    match value.map(|value| value.trim().to_ascii_lowercase()) {
+        Some(value) if matches!(value.as_str(), "true" | "1" | "yes" | "on") => true,
+        Some(value) if matches!(value.as_str(), "false" | "0" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
+/// The session API's OAuth resource (the access token audience): the
+/// canonical deployment URL `CENTAUR_MCP_PUBLIC_URL` with `/mcp` replaced by
+/// `/api/session`. It is derived from configuration only, never from request
+/// headers, and Console and api-rs share this one definition.
+pub(crate) fn session_resource_url() -> Option<String> {
+    let mcp = normalize_mcp_endpoint_url(mcp_public_url_env().as_deref()?)?;
+    Some(format!("{}/api/session", mcp.strip_suffix("/mcp")?))
+}
+
+/// `GET /.well-known/oauth-protected-resource/api/session` (RFC 9728).
+pub(crate) async fn session_oauth_resource_metadata() -> Result<Json<Value>, ApiError> {
+    if !session_oauth_enabled() {
+        return Err(ApiError::NotFound("session OAuth is disabled".to_owned()));
+    }
+    let resource = session_resource_url().ok_or_else(|| {
+        ApiError::ServiceUnavailable("the session OAuth resource is not configured".to_owned())
+    })?;
+    let issuer = mcp_authorization_server_url().ok_or_else(|| {
+        ApiError::ServiceUnavailable("the session OAuth issuer is not configured".to_owned())
+    })?;
+    Ok(Json(json!({
+        "resource": resource,
+        "authorization_servers": [issuer],
+        "scopes_supported": SESSION_OAUTH_SCOPES,
+        "bearer_methods_supported": ["header"],
+    })))
+}
+
+/// A verified session access token: a Console user's delegation of session
+/// scopes to one admin-registered client, through one grant.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionOAuth {
+    pub(crate) user_id: i64,
+    pub(crate) user_oid: String,
+    pub(crate) principal_id: i64,
+    pub(crate) principal_oid: String,
+    pub(crate) client_id: i64,
+    pub(crate) client_oid: String,
+    pub(crate) grant_id: i64,
+    pub(crate) grant_oid: String,
+    pub(crate) scopes: Vec<String>,
+    /// Unix seconds.
+    pub(crate) expires_at: i64,
+}
+
+impl SessionOAuth {
+    /// Every thread key this token may touch starts with this prefix.
+    pub(crate) fn thread_key_prefix(&self) -> String {
+        format!("user:{}:", self.principal_oid)
+    }
+
+    /// Whether `thread_key` is in the user's own namespace,
+    /// `user:<principal oid>:<rest>` with a non-empty rest.
+    pub(crate) fn owns_thread_key(&self, thread_key: &str) -> bool {
+        thread_key
+            .strip_prefix(self.thread_key_prefix().as_str())
+            .is_some_and(|rest| !rest.is_empty())
+    }
+}
+
+/// Verifies a session access token. `Ok(None)` is a token that does not claim
+/// the session resource as its single audience, so another verifier may own
+/// it. A token that claims it but does not verify (signature, issuer, expiry,
+/// scopes, identity claims) is `Unauthorized`.
+///
+/// The audience must be one JSON string equal to [`session_resource_url`]
+/// byte for byte; an array or a normalized match is refused, so no MCP or
+/// multi-audience token can pose as a session token.
+pub(crate) fn authenticate_session_oauth(
+    headers: &HeaderMap,
+) -> Result<Option<SessionOAuth>, ApiError> {
+    let Some(token) = bearer_token(headers) else {
+        return Ok(None);
+    };
+    let Some(resource) = session_resource_url() else {
+        return Ok(None);
+    };
+    // Only a token that claims the session audience is verified here; every
+    // other bearer credential falls through to its own verifier untouched.
+    let claimed_audience = token
+        .split('.')
+        .nth(1)
+        .and_then(decode_base64url_json::<Value>)
+        .and_then(|payload| {
+            payload
+                .get("aud")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    if claimed_audience.as_deref() != Some(resource.as_str()) {
+        return Ok(None);
+    }
+    let invalid = || ApiError::Unauthorized("invalid session access token".to_owned());
+    let Some(claims) = verify_console_user_jwt(&token)? else {
+        return Err(invalid());
+    };
+    if claims.aud.as_str() != Some(resource.as_str()) {
+        return Err(invalid());
+    }
+    let scopes = claims.scope_list();
+    if scopes.is_empty()
+        || scopes
+            .iter()
+            .any(|scope| !SESSION_OAUTH_SCOPES.contains(&scope.as_str()))
+    {
+        return Err(invalid());
+    }
+    let user_oid = claims.sub.clone().ok_or_else(invalid)?;
+    let user_id = centaur_console_db::decode_oid("usr", &user_oid).ok_or_else(invalid)?;
+    let principal_id =
+        centaur_console_db::decode_oid("prn", &claims.principal_id).ok_or_else(invalid)?;
+    let grant_id = claims.grant_id().ok_or_else(invalid)?;
+    let client_id = claims.client_id().ok_or_else(invalid)?;
+    Ok(Some(SessionOAuth {
+        user_id,
+        user_oid,
+        principal_id,
+        principal_oid: claims.principal_id.clone(),
+        client_id,
+        client_oid: claims.client_id.clone().unwrap_or_default(),
+        grant_id,
+        grant_oid: claims.gid.clone().unwrap_or_default(),
+        scopes,
+        expires_at: claims.exp,
     }))
 }
 
@@ -904,6 +1162,119 @@ mod mcp_tests {
         assert!(principal.expires_at.is_some());
     }
 
+    fn session_claims() -> Value {
+        json!({
+            "iss": "https://console.example.test",
+            "sub": centaur_console_db::oid("usr", 7),
+            "aud": "https://api.example.test/api/session",
+            "exp": OffsetDateTime::now_utc().unix_timestamp() + 900,
+            "iat": OffsetDateTime::now_utc().unix_timestamp(),
+            "scope": "sessions:read sessions:write",
+            "principal_id": centaur_console_db::oid("prn", 8),
+            "client_id": centaur_console_db::oid("moc", 9),
+            "gid": centaur_console_db::oid("mog", 10),
+        })
+    }
+
+    #[test]
+    fn session_tokens_need_the_exact_single_session_audience_and_canonical_ids() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
+            ("CENTAUR_MCP_PUBLIC_URL", "https://api.example.test/mcp"),
+            ("CENTAUR_CONSOLE_PUBLIC_URL", "https://console.example.test"),
+        ]);
+        assert_eq!(
+            session_resource_url().as_deref(),
+            Some("https://api.example.test/api/session")
+        );
+        let user = authenticate_session_oauth(&mcp_auth_headers(&test_jwt(
+            "test-secret",
+            session_claims(),
+        )))
+        .unwrap()
+        .unwrap();
+        assert_eq!(user.user_id, 7);
+        assert_eq!(user.principal_id, 8);
+        assert_eq!(user.client_id, 9);
+        assert_eq!(user.grant_id, 10);
+        assert_eq!(user.scopes, ["sessions:read", "sessions:write"]);
+        assert_eq!(
+            user.thread_key_prefix(),
+            format!("user:{}:", user.principal_oid)
+        );
+
+        // Not a session token at all: other verifiers may own it.
+        for aud in [
+            json!("https://api.example.test/mcp"),
+            json!("https://api.example.test/api/session/"),
+            json!("https://API.example.test/api/session"),
+            json!(["https://api.example.test/api/session"]),
+            json!([
+                "https://api.example.test/api/session",
+                "https://api.example.test/mcp"
+            ]),
+        ] {
+            let mut claims = session_claims();
+            claims["aud"] = aud.clone();
+            let headers = mcp_auth_headers(&test_jwt("test-secret", claims));
+            assert!(
+                authenticate_session_oauth(&headers).unwrap().is_none(),
+                "{aud}"
+            );
+        }
+
+        // Claims the session audience but does not verify: refused.
+        let mut refused = vec![test_jwt("other-secret", session_claims())];
+        for (field, value) in [
+            ("iss", json!("https://evil.example.test")),
+            ("exp", json!(OffsetDateTime::now_utc().unix_timestamp() - 1)),
+            ("scope", json!("sessions:read mcp:tools")),
+            ("scope", json!("")),
+            ("sub", json!("7")),
+            ("sub", json!(centaur_console_db::oid("prn", 7))),
+            ("principal_id", json!("console-user-someone")),
+            ("gid", json!("mog_")),
+            ("gid", Value::Null),
+            ("client_id", json!(centaur_console_db::oid("acl", 9))),
+        ] {
+            let mut claims = session_claims();
+            claims[field] = value;
+            refused.push(test_jwt("test-secret", claims));
+        }
+        for token in refused {
+            assert!(
+                matches!(
+                    authenticate_session_oauth(&mcp_auth_headers(&token)),
+                    Err(ApiError::Unauthorized(_))
+                ),
+                "{}",
+                crate::api_jwt::decode_jwt_payload(&token).unwrap()
+            );
+        }
+
+        // A session token is never an MCP token.
+        let headers = mcp_auth_headers(&test_jwt("test-secret", session_claims()));
+        assert!(authenticate_mcp_bearer(&headers).unwrap().is_none());
+    }
+
+    #[test]
+    fn session_oauth_flags_default_off_and_sso_required() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[]);
+        // SAFETY: the lock is held.
+        unsafe {
+            env::remove_var("CENTAUR_SESSION_OAUTH_ENABLED");
+            env::remove_var("CENTAUR_SESSION_OAUTH_REQUIRE_SSO");
+        }
+        assert!(!session_oauth_enabled());
+        assert!(session_oauth_require_sso());
+        assert!(parse_flag(Some(" TRUE "), false));
+        assert!(!parse_flag(Some("off"), true));
+        assert!(parse_flag(Some("maybe"), true));
+        assert!(!parse_flag(Some("maybe"), false));
+    }
+
     #[test]
     fn mcp_jwt_rejects_wrong_audience() {
         let _lock = ENV_LOCK.lock().unwrap();
@@ -1157,6 +1528,7 @@ mod mcp_tests {
             name: "Test".to_owned(),
             scopes: vec!["mcp:tools".to_owned()],
             expires_at: None,
+            grant: None,
         };
         for (tool, arguments) in [
             ("search", Value::Null),

@@ -3,6 +3,7 @@ import admin from "@/features/admin";
 import authPages from "@/features/auth-pages";
 import automation from "@/features/automation";
 import bots from "@/features/bots";
+import connectedApps from "@/features/connected-apps";
 import credentials from "@/features/credentials";
 import oauthApps from "@/features/oauth-apps";
 import principals from "@/features/principals";
@@ -21,4 +22,5 @@ export const features: FeatureModule[] = [
   admin,
   automation,
   skills,
+  connectedApps,
 ];
