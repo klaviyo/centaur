@@ -182,6 +182,8 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     : (firstPageData?.page.next_after_id ??
       (events.length > 0 ? (events[events.length - 1]?.id ?? null) : null));
 
+  // Only a complete page-1 snapshot (read inside the same REPEATABLE READ tx as
+  // `last_event_id`) can advance the tail watermark.
   const firstPageWatermark =
     firstPageData && !firstPageData.page.has_more ? firstPageData.last_event_id : 0;
   const lastObservedBoardEventId = Math.max(
@@ -329,7 +331,9 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
               events: merged,
               hasMore: advancedBeyondCursor ? page.page.has_more : base.hasMore,
               nextAfterId: nextCursor,
-              lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
+              lastObservedBoardEventId: page.page.has_more
+                ? base.lastObservedBoardEventId
+                : Math.max(base.lastObservedBoardEventId, page.last_event_id),
               forwardFailure: null,
             };
           });

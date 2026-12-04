@@ -505,13 +505,13 @@ describe("Swarm Boards UI", () => {
     const user = userEvent.setup();
     const encoded = encodeURIComponent(SAMPLE_BOARD);
     let expanded = false;
-    const requestedAfterIds: { afterId: number; kind: string | null }[] = [];
+    const requestedAfterIds: { afterId: number; item: string | null }[] = [];
 
     mockApi({
       [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
         const afterId = Number(url.searchParams.get("after_id") ?? "0");
         const limit = Number(url.searchParams.get("limit") ?? "100");
-        const kind = url.searchParams.get("kind");
+        const item = url.searchParams.get("item");
         if (limit === 1) {
           return {
             data: {
@@ -522,7 +522,7 @@ describe("Swarm Boards UI", () => {
             },
           };
         }
-        requestedAfterIds.push({ afterId, kind });
+        requestedAfterIds.push({ afterId, item });
         if (afterId === 0) {
           if (!expanded) {
             return {
@@ -583,9 +583,12 @@ describe("Swarm Boards UI", () => {
     });
 
     expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
-    // Explicitly assert the empty tail fetch ran at after_id=102 before expanding.
+    // Apply an item filter (`Q1`) so the empty tail and Load more requests exercise a real filter.
+    const [firstItemChip] = screen.getAllByRole("button", { name: "Q1" });
+    expect(firstItemChip).toBeDefined();
+    if (firstItemChip) await user.click(firstItemChip);
     await waitFor(() =>
-      expect(requestedAfterIds.some((req) => req.afterId === 102)).toBe(true),
+      expect(requestedAfterIds.some((req) => req.afterId === 102 && req.item === "Q1")).toBe(true),
     );
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
 
@@ -594,7 +597,9 @@ describe("Swarm Boards UI", () => {
     const loadMoreBtn = await screen.findByRole("button", { name: "Load more" });
     await user.click(loadMoreBtn);
     expect(await screen.findByText("Page 2 matching event #105")).toBeInTheDocument();
-    expect(requestedAfterIds.filter((req) => req.afterId === 102).length).toBeGreaterThanOrEqual(2);
+    expect(
+      requestedAfterIds.filter((req) => req.afterId === 102 && req.item === "Q1").length,
+    ).toBeGreaterThanOrEqual(2);
   });
 
   it("does not let a truncated page-1 refetch suppress tail catch-up for later events", async () => {
@@ -678,6 +683,85 @@ describe("Swarm Boards UI", () => {
 
     expect(await screen.findByText("Event #104 caught up after reconnect")).toBeInTheDocument();
     expect(tailCursors).toContain(103);
+  });
+
+  it("auto-catches up from event 100 to 101 across a full page boundary on summary reconnect", async () => {
+    const encoded = encodeURIComponent(SAMPLE_BOARD);
+    let hasEvent101 = false;
+    const requestedCursors: number[] = [];
+    const hundredEvents = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      kind: "STATUS",
+      item: "Q1",
+      author: "peer:alpha",
+      author_name: "worker-alpha",
+      message: `Event #${i + 1}`,
+      slack_ts: `1796.${String(i + 1).padStart(6, "0")}`,
+    }));
+
+    mockApi({
+      [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
+        const afterId = Number(url.searchParams.get("after_id") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "100");
+        if (limit === 1) {
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              event_count: hasEvent101 ? 101 : 100,
+              last_event_id: hasEvent101 ? 101 : 100,
+              events: hundredEvents.slice(0, 1),
+            },
+          };
+        }
+        requestedCursors.push(afterId);
+        if (afterId === 0) {
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              event_count: hasEvent101 ? 101 : 100,
+              last_event_id: hasEvent101 ? 101 : 100,
+              events: hundredEvents,
+              page: { after_id: 0, limit: 100, has_more: hasEvent101, next_after_id: 100 },
+            },
+          };
+        }
+        return {
+          data: {
+            ...DETAIL_PAGE_1,
+            event_count: 101,
+            last_event_id: 101,
+            events: [
+              {
+                id: 101,
+                kind: "DONE",
+                item: "Q1",
+                author: "peer:alpha",
+                author_name: "worker-alpha",
+                message: "Event #101 crossed page boundary",
+                slack_ts: "1796.000101",
+              },
+            ],
+            page: { after_id: 100, limit: 100, has_more: false, next_after_id: 101 },
+          },
+        };
+      },
+    });
+
+    const { queryClient } = renderRoute(<SwarmBoardDetailPage />, {
+      path: "/console/swarm_boards/:board",
+      url: `/console/swarm_boards/${encoded}`,
+      me: adminMe(),
+    });
+
+    expect(await screen.findByText("Event #100")).toBeInTheDocument();
+
+    // Event 101 arrives while disconnected; summary refetches on reconnect while
+    // healthy page 1 keeps refetchOnReconnect=false, so tail catch-up fetches after_id=100!
+    hasEvent101 = true;
+    await queryClient.refetchQueries({ queryKey: ["swarm_boards", "detail", SAMPLE_BOARD], exact: true });
+
+    expect(await screen.findByText("Event #101 crossed page boundary")).toBeInTheDocument();
+    expect(requestedCursors).toEqual([0, 100]);
   });
 
   it("renders zero-event boards with spawned peers cleanly in list view", async () => {
