@@ -241,9 +241,9 @@ export function useSwarmBoardFirstPage(
         },
         signal,
       ),
-    // Let `useSwarmBoardSummary` drive live tail catch-up across reconnects and
-    // focus changes so a healthy cached page 1 is not replaced by a truncated
-    // refetch at a full page boundary; preserve automatic recovery on error.
+    // Let `useSwarmBoardSummary` drive live tail catch-up across reconnects so a
+    // healthy cached page 1 is not replaced by a truncated refetch at a full
+    // page boundary; preserve automatic recovery on error.
     refetchOnWindowFocus: (query) => query.state.status === "error",
     refetchOnReconnect: (query) => query.state.status === "error",
   });

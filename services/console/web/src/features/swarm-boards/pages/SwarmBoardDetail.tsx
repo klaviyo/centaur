@@ -448,11 +448,8 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
   const handleManualRefresh = () => {
     lastPolledSummaryAtRef.current = Date.now();
     void summary.refetch();
-    const shouldRefetchFirstPage = !extraBeyondFirstPage || firstPage.isError;
-    if (shouldRefetchFirstPage) {
+    if (firstPage.isError || !firstPageData) {
       void firstPage.refetch();
-      // Page 1 reload refreshes the first page's rows; only re-run forward or
-      // pending recovery if a prior failure remains.
       if (activeExtra.forwardFailure) {
         void fetchPages(activeExtra.forwardFailure.kind, activeExtra.forwardFailure.cursor);
       }
@@ -465,7 +462,10 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
       void revalidatePending(activeExtra.pendingFailure?.cursor);
     }
     if (!hasMore || activeExtra.forwardFailure?.kind === "tail") {
-      void fetchPages("tail", activeExtra.forwardFailure?.kind === "tail" ? activeExtra.forwardFailure.cursor : undefined);
+      void fetchPages(
+        "tail",
+        activeExtra.forwardFailure?.kind === "tail" ? activeExtra.forwardFailure.cursor : undefined,
+      );
     }
   };
 
