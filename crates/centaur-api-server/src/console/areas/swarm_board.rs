@@ -2,13 +2,13 @@ use crate::{
     ApiError, AppState,
     auth::Capability,
     console::{
-        guard::GuardedRoutes,
+        guard::{GuardedRoutes, SandboxDelegated},
         http::{ConsoleError, DEFAULT_PAGE_LIMIT, DataPayload, MAX_PAGE_LIMIT},
         sandbox::SandboxContext,
     },
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -321,7 +321,7 @@ struct SwarmBoardSummary {
     updated_at: Option<OffsetDateTime>,
     event_count: i64,
     last_event_id: i64,
-    last_event: SwarmBoardEvent,
+    last_event: Option<SwarmBoardEvent>,
     item_counts: ItemStatusCounts,
     peer_counts: PeerCounts,
 }
@@ -443,11 +443,11 @@ struct BoardSummaryRow {
     principal: Option<String>,
     created_at: Option<OffsetDateTime>,
     updated_at: Option<OffsetDateTime>,
-    last_kind: String,
-    last_item: String,
-    last_author: String,
-    last_author_name: String,
-    last_message: String,
+    last_kind: Option<String>,
+    last_item: Option<String>,
+    last_author: Option<String>,
+    last_author_name: Option<String>,
+    last_message: Option<String>,
     last_slack_ts: Option<String>,
 }
 
@@ -608,7 +608,10 @@ fn parse_list_params(query: &HashMap<String, String>) -> Result<ListBoardsParams
                 .ok_or_else(|| {
                     ConsoleError::bad_request("offset must be a non-negative integer")
                 })?;
-            ((offset / limit) + 1, offset)
+            let page = (offset / limit)
+                .checked_add(1)
+                .ok_or_else(|| ConsoleError::bad_request("offset is too large"))?;
+            (page, offset)
         }
         (None, None) => (1, 0),
         (Some(_), Some(_)) => unreachable!(),
@@ -673,14 +676,28 @@ fn parse_slack_thread(board: &str) -> Option<SlackThreadRef> {
     })
 }
 
+fn session_db_unavailable() -> ConsoleError {
+    ConsoleError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "session database is unavailable",
+    )
+    .with_reason("session_database_unavailable")
+}
+
 fn session_pool(state: &AppState) -> Result<sqlx::PgPool, ConsoleError> {
-    state.pool().map_err(|_| {
-        ConsoleError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "session database is unavailable",
-        )
-        .with_reason("session_database_unavailable")
-    })
+    state.pool().map_err(|_| session_db_unavailable())
+}
+
+fn reject_sandbox_delegated(
+    delegated: Option<Extension<SandboxDelegated>>,
+) -> Result<(), ConsoleError> {
+    match delegated {
+        Some(_) => Err(ConsoleError::new(
+            StatusCode::FORBIDDEN,
+            "swarm board admin endpoints require a signed-in browser session or admin API key",
+        )),
+        None => Ok(()),
+    }
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -784,6 +801,9 @@ fn derive_items_and_authors<'a>(
             }
             _ => {}
         }
+        if entry.status != ItemStatus::Done {
+            entry.verified = false;
+        }
     }
 
     let mut counts = ItemStatusCounts {
@@ -806,7 +826,7 @@ fn derive_peer_state(
     state: &str,
     stop_requested: bool,
     execution_status: Option<&str>,
-    has_wait: bool,
+    has_current_wait: bool,
 ) -> String {
     if stop_requested {
         return "stopped".to_owned();
@@ -820,7 +840,7 @@ fn derive_peer_state(
     if matches!(execution_status, Some("queued" | "running")) {
         return "running".to_owned();
     }
-    if has_wait {
+    if state == "started" && execution_status == Some("completed") && has_current_wait {
         return "parked".to_owned();
     }
     match execution_status {
@@ -831,10 +851,23 @@ fn derive_peer_state(
     }
 }
 
+fn map_begin_tx_error(error: sqlx::Error) -> ConsoleError {
+    match error {
+        sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_) => {
+            tracing::warn!(%error, "session database unavailable while starting transaction");
+            session_db_unavailable()
+        }
+        other => ConsoleError::from(other),
+    }
+}
+
 async fn begin_read_only_tx(
     pool: &sqlx::PgPool,
 ) -> Result<Transaction<'static, Postgres>, ConsoleError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin().await.map_err(map_begin_tx_error)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
@@ -843,25 +876,54 @@ async fn begin_read_only_tx(
 
 async fn list_boards(
     State(state): State<AppState>,
+    delegated: Option<Extension<SandboxDelegated>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ConsoleError> {
+    reject_sandbox_delegated(delegated)?;
     let params = parse_list_params(&query)?;
     let pool = session_pool(&state)?;
     let mut tx = begin_read_only_tx(&pool).await?;
 
     let total: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM (
-            SELECT e.board
-            FROM swarm_board_events e
-            GROUP BY e.board
-            HAVING ($1::text IS NULL OR bool_or(
-                e.board ILIKE $1 ESCAPE '\\'
-                OR e.item ILIKE $1 ESCAPE '\\'
-                OR e.author_name ILIKE $1 ESCAPE '\\'
-                OR e.author ILIKE $1 ESCAPE '\\'
-            ))
-            AND ($2::bigint IS NULL OR max(e.id) < $2)
-         ) boards",
+        "WITH board_keys AS (
+            SELECT board FROM swarm_board_events
+            UNION
+            SELECT parent_thread_key AS board FROM session_peer_spawns
+         ),
+         board_activity AS (
+            SELECT
+                k.board,
+                coalesce(count(e.id), 0)::bigint AS event_count,
+                coalesce(max(e.id), 0) AS last_event_id
+            FROM board_keys k
+            LEFT JOIN swarm_board_events e ON e.board = k.board
+            GROUP BY k.board
+         )
+         SELECT count(*)::bigint
+         FROM board_activity a
+         WHERE ($2::bigint IS NULL OR a.last_event_id < $2)
+           AND (
+               $1::text IS NULL
+               OR a.board ILIKE $1 ESCAPE '\\'
+               OR EXISTS (
+                   SELECT 1 FROM swarm_board_events e
+                   WHERE e.board = a.board
+                     AND (
+                         e.item ILIKE $1 ESCAPE '\\'
+                         OR e.author_name ILIKE $1 ESCAPE '\\'
+                         OR e.author ILIKE $1 ESCAPE '\\'
+                     )
+               )
+               OR EXISTS (
+                   SELECT 1 FROM session_peer_spawns p
+                   LEFT JOIN sessions ps ON ps.thread_key = p.child_thread_key
+                   WHERE p.parent_thread_key = a.board
+                     AND (
+                         p.child_thread_key ILIKE $1 ESCAPE '\\'
+                         OR coalesce(ps.metadata->'peer'->>'name', '') ILIKE $1 ESCAPE '\\'
+                     )
+               )
+           )",
     )
     .bind(params.search.as_deref())
     .bind(params.before_event_id)
@@ -869,21 +931,47 @@ async fn list_boards(
     .await?;
 
     let board_rows: Vec<BoardSummaryRow> = sqlx::query_as(
-        "WITH ranked AS (
+        "WITH board_keys AS (
+            SELECT board FROM swarm_board_events
+            UNION
+            SELECT parent_thread_key AS board FROM session_peer_spawns
+         ),
+         board_activity AS (
             SELECT
-                e.board,
-                count(*)::bigint AS event_count,
-                max(e.id) AS last_event_id
-            FROM swarm_board_events e
-            GROUP BY e.board
-            HAVING ($1::text IS NULL OR bool_or(
-                e.board ILIKE $1 ESCAPE '\\'
-                OR e.item ILIKE $1 ESCAPE '\\'
-                OR e.author_name ILIKE $1 ESCAPE '\\'
-                OR e.author ILIKE $1 ESCAPE '\\'
-            ))
-            AND ($2::bigint IS NULL OR max(e.id) < $2)
-            ORDER BY max(e.id) DESC
+                k.board,
+                coalesce(count(e.id), 0)::bigint AS event_count,
+                coalesce(max(e.id), 0) AS last_event_id
+            FROM board_keys k
+            LEFT JOIN swarm_board_events e ON e.board = k.board
+            GROUP BY k.board
+         ),
+         ranked AS (
+            SELECT a.board, a.event_count, a.last_event_id
+            FROM board_activity a
+            WHERE ($2::bigint IS NULL OR a.last_event_id < $2)
+              AND (
+                  $1::text IS NULL
+                  OR a.board ILIKE $1 ESCAPE '\\'
+                  OR EXISTS (
+                      SELECT 1 FROM swarm_board_events e
+                      WHERE e.board = a.board
+                        AND (
+                            e.item ILIKE $1 ESCAPE '\\'
+                            OR e.author_name ILIKE $1 ESCAPE '\\'
+                            OR e.author ILIKE $1 ESCAPE '\\'
+                        )
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM session_peer_spawns p
+                      LEFT JOIN sessions ps ON ps.thread_key = p.child_thread_key
+                      WHERE p.parent_thread_key = a.board
+                        AND (
+                            p.child_thread_key ILIKE $1 ESCAPE '\\'
+                            OR coalesce(ps.metadata->'peer'->>'name', '') ILIKE $1 ESCAPE '\\'
+                        )
+                  )
+              )
+            ORDER BY a.last_event_id DESC, a.board ASC
             LIMIT $3 OFFSET $4
          )
          SELECT
@@ -901,9 +989,9 @@ async fn list_boards(
             le.message AS last_message,
             le.slack_ts AS last_slack_ts
          FROM ranked r
-         JOIN swarm_board_events le ON le.id = r.last_event_id
+         LEFT JOIN swarm_board_events le ON le.id = r.last_event_id
          LEFT JOIN sessions s ON s.thread_key = r.board
-         ORDER BY r.last_event_id DESC",
+         ORDER BY r.last_event_id DESC, r.board ASC",
     )
     .bind(params.search.as_deref())
     .bind(params.before_event_id)
@@ -959,9 +1047,12 @@ async fn list_boards(
                 count(*) FILTER (
                     WHERE NOT p.stop_requested
                       AND p.state = 'started'
+                      AND e.status = 'completed'
                       AND EXISTS (
                           SELECT 1 FROM swarm_board_waits w
-                          WHERE w.board = p.parent_thread_key AND w.peer = p.child_thread_key
+                          WHERE w.board = p.parent_thread_key
+                            AND w.peer = p.child_thread_key
+                            AND w.execution_id = coalesce(p.resumed_execution_id, p.execution_id)
                       )
                 )::bigint AS parked,
                 count(*) FILTER (WHERE p.stop_requested)::bigint AS stopped
@@ -996,6 +1087,26 @@ async fn list_boards(
             let item_counts = item_counts_by_board.remove(&row.board).unwrap_or_default();
             let peer_counts = peer_counts_by_board.remove(&row.board).unwrap_or_default();
             let slack = parse_slack_thread(&row.board);
+            let last_event = match (
+                row.last_kind,
+                row.last_item,
+                row.last_author,
+                row.last_author_name,
+                row.last_message,
+            ) {
+                (Some(kind), Some(item), Some(author), Some(author_name), Some(message)) => {
+                    Some(SwarmBoardEvent {
+                        id: row.last_event_id,
+                        kind,
+                        item,
+                        author,
+                        author_name,
+                        message,
+                        slack_ts: row.last_slack_ts,
+                    })
+                }
+                _ => None,
+            };
             SwarmBoardSummary {
                 board: row.board,
                 slack,
@@ -1005,15 +1116,7 @@ async fn list_boards(
                 updated_at: row.updated_at,
                 event_count: row.event_count,
                 last_event_id: row.last_event_id,
-                last_event: SwarmBoardEvent {
-                    id: row.last_event_id,
-                    kind: row.last_kind,
-                    item: row.last_item,
-                    author: row.last_author,
-                    author_name: row.last_author_name,
-                    message: row.last_message,
-                    slack_ts: row.last_slack_ts,
-                },
+                last_event,
                 item_counts,
                 peer_counts,
             }
@@ -1027,7 +1130,9 @@ async fn list_boards(
     };
     let has_more = params.offset.saturating_add(data.len() as i64) < total;
     let next_before_event_id = if has_more {
-        data.last().map(|board| board.last_event_id)
+        data.last()
+            .map(|board| board.last_event_id)
+            .filter(|id| *id > 0)
     } else {
         None
     };
@@ -1049,9 +1154,11 @@ async fn list_boards(
 
 async fn show_board(
     State(state): State<AppState>,
+    delegated: Option<Extension<SandboxDelegated>>,
     Path(board): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ConsoleError> {
+    reject_sandbox_delegated(delegated)?;
     let params = parse_show_params(&query)?;
     let pool = session_pool(&state)?;
     let mut tx = begin_read_only_tx(&pool).await?;
@@ -1181,8 +1288,17 @@ async fn show_board(
             w.next_check,
             w.registered_at
          FROM swarm_board_waits w
+         JOIN session_peer_spawns p
+           ON p.child_thread_key = w.peer
+          AND p.parent_thread_key = w.board
+          AND coalesce(p.resumed_execution_id, p.execution_id) = w.execution_id
+         JOIN session_executions e
+           ON e.execution_id = w.execution_id
          LEFT JOIN sessions s ON s.thread_key = w.peer
          WHERE w.board = $1
+           AND NOT p.stop_requested
+           AND p.state = 'started'
+           AND e.status = 'completed'
          ORDER BY w.registered_at ASC, w.execution_id ASC",
     )
     .bind(&board)
@@ -1222,27 +1338,26 @@ async fn show_board(
                     wait.peer == row.child_thread_key
                         && current_execution_id.as_deref() == Some(wait.execution_id.as_str())
                 })
-                .or_else(|| waits.iter().find(|wait| wait.peer == row.child_thread_key))
                 .cloned();
-            let has_wait = wait.is_some();
+            let has_parked_wait = wait.is_some();
             if row.stop_requested {
                 peer_counts.stopped += 1;
-            } else {
-                if row.state == "reserved"
-                    || (row.state == "started"
-                        && matches!(row.execution_status.as_deref(), Some("queued" | "running")))
-                {
-                    peer_counts.active += 1;
-                }
-                if row.state == "started" && has_wait {
-                    peer_counts.parked += 1;
-                }
+            } else if row.state == "reserved"
+                || (row.state == "started"
+                    && matches!(row.execution_status.as_deref(), Some("queued" | "running")))
+            {
+                peer_counts.active += 1;
+            } else if row.state == "started"
+                && row.execution_status.as_deref() == Some("completed")
+                && has_parked_wait
+            {
+                peer_counts.parked += 1;
             }
             let derived_state = derive_peer_state(
                 &row.state,
                 row.stop_requested,
                 row.execution_status.as_deref(),
-                has_wait,
+                has_parked_wait,
             );
             SwarmBoardPeer {
                 child_thread_key: row.child_thread_key,
@@ -1370,10 +1485,56 @@ mod tests {
         assert_eq!(items[5].owner.as_deref(), Some("peer:p1"));
 
         assert_eq!(authors.len(), 3);
+
+        // Verified clears if an item later leaves Done (e.g. CLAIM -> VERIFIED -> FIX).
+        let reopened = [
+            (1, "CLAIM", "R1", "peer:p1", "worker-1", "Taking R1"),
+            (
+                2,
+                "VERIFIED",
+                "R1",
+                "slack:C:1.1",
+                "coordinator",
+                "Verified R1",
+            ),
+            (
+                3,
+                "FIX",
+                "R1",
+                "peer:p1",
+                "worker-1",
+                "Reopening R1 for fix",
+            ),
+        ];
+        let (reopened_items, _, _) = derive_items_and_authors(reopened);
+        assert_eq!(reopened_items[0].status, ItemStatus::Claimed);
+        assert!(!reopened_items[0].verified);
     }
 
     #[test]
     fn parse_list_and_show_params_validate_inputs() {
+        let mut q = HashMap::new();
+        q.insert("limit".to_owned(), "1".to_owned());
+        q.insert("offset".to_owned(), i64::MAX.to_string());
+        assert_eq!(
+            parse_list_params(&q).unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut q = HashMap::new();
+        q.insert("limit".to_owned(), "2".to_owned());
+        q.insert("offset".to_owned(), "10".to_owned());
+        let valid_offset = parse_list_params(&q).unwrap();
+        assert_eq!(valid_offset.offset, 10);
+        assert_eq!(valid_offset.page, 6);
+
+        let unavailable = map_begin_tx_error(sqlx::Error::PoolTimedOut);
+        assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            unavailable.details,
+            Some(json!({"reason": "session_database_unavailable"}))
+        );
+
         let mut q = HashMap::new();
         q.insert("page".to_owned(), "2".to_owned());
         q.insert("offset".to_owned(), "10".to_owned());

@@ -200,7 +200,7 @@ async fn console_me(
                 "api_keys": admin && !delegated,
                 "settings": admin,
                 "workflows": admin,
-                "swarm_boards": admin,
+                "swarm_boards": admin && !delegated,
                 "integrations": active,
                 "skills": active,
                 "scheduled_tasks": active,

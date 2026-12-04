@@ -237,6 +237,10 @@ describe("Swarm Boards UI", () => {
     mockApi({
       [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
         const afterId = Number(url.searchParams.get("after_id") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "100");
+        if (limit === 1) {
+          return { data: { ...DETAIL_PAGE_1, events: DETAIL_PAGE_1.events.slice(0, 1) } };
+        }
         return { data: afterId === 0 ? DETAIL_PAGE_1 : DETAIL_PAGE_2 };
       },
     });
@@ -249,7 +253,7 @@ describe("Swarm Boards UI", () => {
     expect(await screen.findByText("C09SWARM · 1796123456.000100")).toBeInTheDocument();
     expect(screen.getByText("Parked wait filter")).toBeInTheDocument();
     expect(screen.getByText("after_id=102 · kind=DONE · item=Q2")).toBeInTheDocument();
-    expect(screen.getByText("Seed Q1")).toBeInTheDocument();
+    expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
 
     const link = screen.getByRole("link", { name: "https://example.test/logs/9" });
     expect(link).toHaveAttribute("href", "https://example.test/logs/9");
@@ -257,5 +261,25 @@ describe("Swarm Boards UI", () => {
 
     await user.click(screen.getByRole("button", { name: "Load more" }));
     await waitFor(() => expect(screen.getByText("Pending Slack")).toBeInTheDocument());
+  });
+
+  it("renders zero-event boards with spawned peers cleanly in list view", async () => {
+    mockApi({
+      "GET /api/v1/console/swarm_boards": {
+        ...LIST_FIXTURE,
+        data: [
+          {
+            ...LIST_FIXTURE.data[0],
+            event_count: 0,
+            last_event_id: 0,
+            last_event: null,
+            item_counts: { total: 0, open: 0, claimed: 0, done: 0, failed: 0, help: 0 },
+          },
+        ],
+      },
+    });
+    renderRoute(<SwarmBoardsListPage />, { path: "/console/swarm_boards", me: adminMe() });
+    expect(await screen.findByText("No events yet")).toBeInTheDocument();
+    expect(screen.getByText("0 events")).toBeInTheDocument();
   });
 });

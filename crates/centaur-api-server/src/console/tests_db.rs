@@ -3226,10 +3226,37 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
     sbx_claims["capabilities"] = json!(["swarm.board"]);
     let sbx_token = sandbox_token(JWT_SECRET, &sbx_claims);
 
-    // Seed two swarm boards scoped by `f.unique`.
+    // Also mint a valid delegated admin sandbox token (Slack DM in home workspace linked
+    // to active admin) to prove delegated sandbox credentials are rejected from swarm board admin reads.
+    let home_team = format!("T-home-{}", &f.unique[..12]);
+    let dm_pid = f.principal("slack_dm", Some(&home_team), f.admin).await;
+    let (dm_proxy_id, dm_sandbox_name) = named_proxy(&f, dm_pid, "dm-sbx").await;
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+         (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ($1, $2, 'general', 'U-bot', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(f.name("homechan"))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let delegated_token = sandbox_token(
+        JWT_SECRET,
+        &sandbox_claims(
+            &oid("prx", dm_proxy_id),
+            &dm_sandbox_name,
+            &oid("prn", dm_pid),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        ),
+    );
+
+    // Seed three swarm boards scoped by `f.unique`:
+    // board_a (1 event), board_b (11 events + peers/waits), board_c (0 events + 1 spawned peer).
     let board_a = format!("slack:C{}A:1796123456.000100", f.unique);
     let board_b = format!("slack:C{}B:1796123457.000200", f.unique);
-    for board in [&board_a, &board_b] {
+    let board_c = format!("slack:C{}C:1796123458.000300", f.unique);
+    for board in [&board_a, &board_b, &board_c] {
         sqlx::query(
             "INSERT INTO sessions (thread_key, iron_control_principal, harness_type, status) \
              VALUES ($1, $2, 'claudecode', 'executing')",
@@ -3241,16 +3268,59 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
         .unwrap();
     }
 
-    // Seed peers (one running, one parked, one stopped) on board_b.
+    // Seed a zero-event board's spawned peer on board_c.
+    let peer_c = format!("peer:zero-{}", f.unique);
+    let exe_c = f.name("exe_zero");
+    sqlx::query(
+        "INSERT INTO sessions (thread_key, iron_control_principal, harness_type, status, metadata) \
+         VALUES ($1, $2, 'claudecode', 'executing', $3)",
+    )
+    .bind(&peer_c)
+    .bind(&principal)
+    .bind(json!({"peer": {"name": "worker-zero"}}))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session_executions (execution_id, thread_key, status) \
+         VALUES ($1, $2, 'running')",
+    )
+    .bind(&exe_c)
+    .bind(&peer_c)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session_peer_spawns \
+         (principal, parent_thread_key, child_thread_key, idempotency_key, request_digest, \
+          state, execution_id) \
+         VALUES ($1, $2, $3, 'zero', 'digest', 'started', $4)",
+    )
+    .bind(&principal)
+    .bind(&board_c)
+    .bind(&peer_c)
+    .bind(&exe_c)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Seed peers on board_b:
+    // - running peer (with a pre-completion wait that must NOT be counted as parked yet)
+    // - completed peer with a current wait (counted as parked)
+    // - failed peer with a leftover wait (must NOT be counted as active or parked)
+    // - stopped peer
     let peer_run = format!("peer:run-{}", f.unique);
     let peer_park = format!("peer:park-{}", f.unique);
+    let peer_fail = format!("peer:fail-{}", f.unique);
     let peer_stop = format!("peer:stop-{}", f.unique);
     let exe_run = f.name("exe_run");
     let exe_park = f.name("exe_park");
+    let exe_fail = f.name("exe_fail");
     let exe_stop = f.name("exe_stop");
     for (peer_key, peer_name, exe_id, exe_status, stop_req) in [
         (&peer_run, "worker-alpha", &exe_run, "running", false),
         (&peer_park, "worker-beta", &exe_park, "completed", false),
+        (&peer_fail, "worker-delta", &exe_fail, "failed", false),
         (&peer_stop, "worker-gamma", &exe_stop, "cancelled", true),
     ] {
         sqlx::query(
@@ -3424,18 +3494,29 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
         board_b_ids.push(id);
     }
 
-    // Register a parked wait for peer_park on board_b.
-    sqlx::query(
-        "INSERT INTO swarm_board_waits (execution_id, peer, board, after_id, kind, item) \
-         VALUES ($1, $2, $3, $4, 'VERIFIED', 'DONE_1')",
-    )
-    .bind(&exe_park)
-    .bind(&peer_park)
-    .bind(&board_b)
-    .bind(board_b_ids[8])
-    .execute(pool)
-    .await
-    .unwrap();
+    // Register waits on board_b:
+    // - peer_park (completed) -> active parked wait
+    // - peer_run (still running) -> not yet parked
+    // - peer_fail (failed) -> stale wait, must not count as parked
+    for (exe_id, peer_key, kind, item) in [
+        (&exe_park, &peer_park, "VERIFIED", "DONE_1"),
+        (&exe_run, &peer_run, "DONE", "CLAIMED_1"),
+        (&exe_fail, &peer_fail, "HELP", "FAIL_1"),
+    ] {
+        sqlx::query(
+            "INSERT INTO swarm_board_waits (execution_id, peer, board, after_id, kind, item) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(exe_id)
+        .bind(peer_key)
+        .bind(&board_b)
+        .bind(board_b_ids[8])
+        .bind(kind)
+        .bind(item)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
 
     // --- AC1: Auth matrix on both surfaces ---
     let encoded_b = urlencoding::encode(&board_b);
@@ -3524,6 +3605,46 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
         .status(),
         StatusCode::FORBIDDEN
     );
+
+    // Valid delegated admin sandbox token authenticates on `/me` (with nav.swarm_boards=false)
+    // yet is rejected (403) on both Console and Bearer swarm board endpoints.
+    let delegated_me = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                "/api/v1/console/me",
+                &[("authorization", &format!("Bearer {delegated_token}"))],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(delegated_me["data"]["auth_method"], "sandbox");
+    assert_eq!(delegated_me["data"]["nav"]["swarm_boards"], false);
+    for path in [
+        &console_list_path,
+        &console_detail_encoded,
+        &bearer_list_path,
+        &bearer_detail_encoded,
+    ] {
+        assert_eq!(
+            send(
+                &app,
+                request(
+                    Method::GET,
+                    path,
+                    &[("authorization", &format!("Bearer {delegated_token}"))],
+                    Body::empty(),
+                ),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+            "delegated sandbox token must be rejected on {path}"
+        );
+    }
 
     // Cross-surface credential isolation: API key cannot call console surface; cookie cannot call bearer surface.
     assert_eq!(
@@ -3620,9 +3741,9 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
     let bearer_list = json_body(bearer_list_resp).await;
     assert_eq!(console_list, bearer_list);
 
-    // Boards ordered by last_event_id desc (board_b before board_a).
+    // Boards ordered by last_event_id desc, board asc (board_b -> board_a -> zero-event board_c).
     let boards = bearer_list["data"].as_array().unwrap();
-    assert_eq!(boards.len(), 2);
+    assert_eq!(boards.len(), 3);
     assert_eq!(boards[0]["board"], board_b);
     assert_eq!(boards[0]["slack"]["channel"], format!("C{}B", f.unique));
     assert_eq!(boards[0]["slack"]["thread_ts"], "1796123457.000200");
@@ -3637,11 +3758,38 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
     assert_eq!(
         boards[0]["peer_counts"],
         json!({
-            "total": 3, "active": 1, "parked": 1, "stopped": 1
+            "total": 4, "active": 1, "parked": 1, "stopped": 1
         })
     );
     assert_eq!(boards[1]["board"], board_a);
     assert_eq!(boards[1]["last_event_id"], board_a_id);
+    assert_eq!(boards[2]["board"], board_c);
+    assert_eq!(boards[2]["event_count"], 0);
+    assert_eq!(boards[2]["last_event_id"], 0);
+    assert_eq!(boards[2]["last_event"], Value::Null);
+    assert_eq!(
+        boards[2]["peer_counts"],
+        json!({
+            "total": 1, "active": 1, "parked": 0, "stopped": 0
+        })
+    );
+
+    // Zero-event board with spawned peers also resolves on detail.
+    let board_c_detail = json_body(
+        send(
+            &app,
+            request(
+                Method::GET,
+                &format!("/api/v1/swarm_boards/{}", urlencoding::encode(&board_c)),
+                &[("authorization", &format!("Bearer {admin_key}"))],
+                Body::empty(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(board_c_detail["data"]["event_count"], 0);
+    assert_eq!(board_c_detail["data"]["peers"].as_array().unwrap().len(), 1);
 
     // List pagination via limit + offset and cursor before_event_id.
     let list_page1 = json_body(
@@ -3666,7 +3814,7 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
             &app,
             request(
                 Method::GET,
-                &format!("{bearer_list_path}&limit=1&before_event_id={cursor}"),
+                &format!("{bearer_list_path}&limit=2&before_event_id={cursor}"),
                 &[("authorization", &format!("Bearer {admin_key}"))],
                 Body::empty(),
             ),
@@ -3674,8 +3822,9 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
         .await,
     )
     .await;
-    assert_eq!(list_page2["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list_page2["data"].as_array().unwrap().len(), 2);
     assert_eq!(list_page2["data"][0]["board"], board_a);
+    assert_eq!(list_page2["data"][1]["board"], board_c);
     assert_eq!(list_page2["meta"]["has_more"], false);
 
     // Detail parity: ConsoleAdmin encoded == OperatorApi encoded == OperatorApi raw colons.
@@ -3749,14 +3898,23 @@ async fn swarm_boards_admin_read_api_auth_parity_and_dump() {
     assert_eq!(item_by_name("HELP_1")["status"], "help");
 
     let peers = data["peers"].as_array().unwrap();
-    assert_eq!(peers.len(), 3);
+    assert_eq!(peers.len(), 4);
     assert_eq!(peers[0]["derived_state"], "running");
+    assert_eq!(peers[0]["wait"], Value::Null);
     assert_eq!(peers[1]["derived_state"], "parked");
     assert_eq!(peers[1]["wait"]["kind"], "VERIFIED");
     assert_eq!(peers[1]["wait"]["item"], "DONE_1");
     assert_eq!(peers[1]["wait"]["after_id"], board_b_ids[8]);
-    assert_eq!(peers[2]["derived_state"], "stopped");
+    assert_eq!(peers[2]["derived_state"], "failed");
+    assert_eq!(peers[2]["wait"], Value::Null);
+    assert_eq!(peers[3]["derived_state"], "stopped");
     assert_eq!(data["waits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        data["peer_counts"],
+        json!({
+            "total": 4, "active": 1, "parked": 1, "stopped": 1
+        })
+    );
 
     // --- AC2: Multi-page dreamer dump via after_id + next_after_id ---
     let mut after_id = 0_i64;

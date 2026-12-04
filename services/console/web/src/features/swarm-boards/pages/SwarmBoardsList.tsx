@@ -99,20 +99,23 @@ const columns: Column<SwarmBoardSummary>[] = [
   {
     id: "latest",
     header: "Latest event",
-    cell: (row) => (
-      <div className="min-w-0 max-w-sm">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <EventKindBadge kind={row.last_event.kind} />
-          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-            {row.last_event.item}
-          </span>
-          <span className="text-xs text-muted-foreground">{row.last_event.author_name}</span>
+    cell: (row) =>
+      row.last_event ? (
+        <div className="min-w-0 max-w-sm">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <EventKindBadge kind={row.last_event.kind} />
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+              {row.last_event.item}
+            </span>
+            <span className="text-xs text-muted-foreground">{row.last_event.author_name}</span>
+          </div>
+          <p className="mt-1 truncate text-xs text-muted-foreground" title={row.last_event.message}>
+            {row.last_event.message || "—"}
+          </p>
         </div>
-        <p className="mt-1 truncate text-xs text-muted-foreground" title={row.last_event.message}>
-          {row.last_event.message || "—"}
-        </p>
-      </div>
-    ),
+      ) : (
+        <span className="text-xs text-muted-foreground">No events yet</span>
+      ),
   },
   {
     id: "activity",
@@ -122,7 +125,7 @@ const columns: Column<SwarmBoardSummary>[] = [
       <div>
         <div className="font-medium text-foreground">{pluralize(row.event_count, "event")}</div>
         <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-          #{row.last_event_id}
+          {row.last_event_id > 0 ? `#${row.last_event_id}` : "—"}
           {row.updated_at && (
             <>
               {" · "}

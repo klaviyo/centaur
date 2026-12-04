@@ -1,4 +1,4 @@
-import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import { api, type DataEnvelope, type PageMeta } from "@/lib/api";
 import { createQueryKeys } from "@/lib/query-keys";
@@ -62,7 +62,7 @@ export interface SwarmBoardSummary {
   updated_at: string | null;
   event_count: number;
   last_event_id: number;
-  last_event: SwarmBoardEvent;
+  last_event: SwarmBoardEvent | null;
   item_counts: ItemStatusCounts;
   peer_counts: PeerCounts;
 }
@@ -170,24 +170,68 @@ export function useSwarmBoards(params: { page: number; q: string; refetchInterva
   });
 }
 
-export function useSwarmBoardTimeline(
+export interface BoardEventsQueryParams {
+  after_id: number;
+  limit: number;
+  kind?: string;
+  item?: string;
+  author?: string;
+}
+
+export async function fetchSwarmBoardPage(
   board: string,
-  params: { kind: string; item: string; author: string; limit?: number; refetchInterval?: number | false },
+  params: BoardEventsQueryParams,
+  signal?: AbortSignal,
+): Promise<SwarmBoardDetail> {
+  const body = await api.get<DataEnvelope<SwarmBoardDetail>>(
+    boardApiPath(board),
+    {
+      after_id: params.after_id,
+      limit: params.limit,
+      kind: params.kind || undefined,
+      item: params.item || undefined,
+      author: params.author || undefined,
+    },
+    signal,
+  );
+  return body.data;
+}
+
+/**
+ * Fetches board metadata, derived items, peers, and waits with `limit=1` so
+ * periodic auto-refresh stays O(1) requests regardless of how many event pages
+ * are loaded in the timeline.
+ */
+export function useSwarmBoardSummary(board: string, params: { refetchInterval?: number | false }) {
+  return useQuery({
+    queryKey: swarmBoardKeys.detail(board),
+    queryFn: ({ signal }) => fetchSwarmBoardPage(board, { after_id: 0, limit: 1 }, signal),
+    refetchInterval: params.refetchInterval,
+  });
+}
+
+/**
+ * Fetches the initial page of filtered events for the timeline. Intentionally
+ * omits `keepPreviousData` so filter changes never display stale events from a
+ * previous filter while the new page loads.
+ */
+export function useSwarmBoardFirstPage(
+  board: string,
+  params: { kind: string; item: string; author: string; limit?: number },
 ) {
   const limit = params.limit ?? 100;
-  return useInfiniteQuery({
+  return useQuery({
     queryKey: swarmBoardKeys.sub(board, "events", {
       kind: params.kind,
       item: params.item,
       author: params.author,
       limit,
     }),
-    initialPageParam: 0,
-    queryFn: ({ pageParam, signal }) =>
-      api.get<DataEnvelope<SwarmBoardDetail>>(
-        boardApiPath(board),
+    queryFn: ({ signal }) =>
+      fetchSwarmBoardPage(
+        board,
         {
-          after_id: pageParam,
+          after_id: 0,
           limit,
           kind: params.kind || undefined,
           item: params.item || undefined,
@@ -195,11 +239,5 @@ export function useSwarmBoardTimeline(
         },
         signal,
       ),
-    getNextPageParam: (lastPage) =>
-      lastPage.data.page.has_more && lastPage.data.page.next_after_id !== null
-        ? lastPage.data.page.next_after_id
-        : undefined,
-    placeholderData: keepPreviousData,
-    refetchInterval: params.refetchInterval,
   });
 }

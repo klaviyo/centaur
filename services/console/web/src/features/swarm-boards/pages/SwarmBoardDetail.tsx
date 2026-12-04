@@ -1,5 +1,5 @@
 import { Clock, Download, Pause, Play, RefreshCw } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 
 import { ErrorAlert, WarningAlert } from "@/components/alerts";
@@ -19,8 +19,10 @@ import { pluralize, truncateMiddle } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 import {
+  fetchSwarmBoardPage,
   SWARM_EVENT_KINDS,
-  useSwarmBoardTimeline,
+  useSwarmBoardFirstPage,
+  useSwarmBoardSummary,
   type DerivedItem,
   type ItemStatus,
   type SwarmBoardDetail,
@@ -37,58 +39,186 @@ import {
 import { LinkifiedText } from "../sections/LinkifiedText";
 import { EventKindBadge, ItemStatusPill, PeerStatePill } from "../sections/SwarmBadges";
 
-const ALL_VALUE = "__all__";
+// Outside valid_item ([A-Za-z0-9_-]), valid_kind, and author keys so it cannot
+// collide with any real board item or filter value.
+const ALL_VALUE = "*";
+const TIMELINE_PAGE_SIZE = 100;
 const MAX_LOAD_ALL_PAGES = 50;
 
 export default function SwarmBoardDetailPage() {
+  const { board = "" } = useParams();
   return (
     <RequireAccess allowed={(me) => me.nav.swarm_boards}>
-      <SwarmBoardDetailRoute />
+      <SwarmBoardDetailRoute key={board} board={board} />
     </RequireAccess>
   );
 }
 
-function SwarmBoardDetailRoute() {
-  const { board = "" } = useParams();
+interface ExtraTimelineState {
+  filterKey: string;
+  events: SwarmBoardEvent[];
+  hasMore: boolean | null;
+  nextAfterId: number | null;
+  lastObservedBoardEventId: number;
+  error: unknown;
+}
+
+function emptyExtraState(filterKey: string): ExtraTimelineState {
+  return {
+    filterKey,
+    events: [],
+    hasMore: null,
+    nextAfterId: null,
+    lastObservedBoardEventId: 0,
+    error: null,
+  };
+}
+
+function mergeEvents(base: SwarmBoardEvent[], extra: SwarmBoardEvent[]): SwarmBoardEvent[] {
+  if (extra.length === 0) return base;
+  const seen = new Set<number>();
+  const out: SwarmBoardEvent[] = [];
+  for (const event of base) {
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
+    out.push(event);
+  }
+  for (const event of extra) {
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
+    out.push(event);
+  }
+  return out;
+}
+
+function SwarmBoardDetailRoute({ board }: { board: string }) {
   const [statusFilter, setStatusFilter] = useState<ItemStatus | "all">("all");
   const [kindFilter, setKindFilter] = useState("");
   const [itemFilter, setItemFilter] = useState("");
   const [authorFilter, setAuthorFilter] = useState("");
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [loadingAll, setLoadingAll] = useState(false);
-  const mountedRef = useRef(true);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
+  const filterKey = `${board}\0${kindFilter}\0${itemFilter}\0${authorFilter}`;
+  const [extra, setExtra] = useState<ExtraTimelineState>(() => emptyExtraState(filterKey));
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingAll, setLoadingAll] = useState(false);
+
+  const runGenRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const cancelInFlightPagination = useCallback(() => {
+    runGenRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLoadingMore(false);
+    setLoadingAll(false);
   }, []);
 
-  const query = useSwarmBoardTimeline(board, {
+  useEffect(() => {
+    cancelInFlightPagination();
+    setExtra(emptyExtraState(filterKey));
+    return () => {
+      cancelInFlightPagination();
+    };
+  }, [filterKey, cancelInFlightPagination]);
+
+  const summary = useSwarmBoardSummary(board, {
+    refetchInterval: autoRefresh ? AUTO_REFRESH_INTERVAL_MS : false,
+  });
+
+  const firstPage = useSwarmBoardFirstPage(board, {
     kind: kindFilter,
     item: itemFilter,
     author: authorFilter,
-    limit: 100,
-    refetchInterval: autoRefresh && !loadingAll ? AUTO_REFRESH_INTERVAL_MS : false,
+    limit: TIMELINE_PAGE_SIZE,
   });
 
-  const pages = query.data?.pages;
-  const latest = pages && pages.length > 0 ? pages[pages.length - 1]?.data : undefined;
-  const events = useMemo(() => {
-    const seen = new Set<number>();
-    const out: SwarmBoardEvent[] = [];
-    for (const page of pages ?? []) {
-      for (const event of page.data.events) {
-        if (seen.has(event.id)) continue;
-        seen.add(event.id);
-        out.push(event);
-      }
-    }
-    return out;
-  }, [pages]);
+  const activeExtra = extra.filterKey === filterKey ? extra : emptyExtraState(filterKey);
+  const firstPageData = firstPage.data;
+  const events = useMemo(
+    () => mergeEvents(firstPageData?.events ?? [], activeExtra.events),
+    [firstPageData, activeExtra.events],
+  );
 
-  const titleLabel = latest ? boardDisplayLabel(latest.board, latest.slack).primary : board;
+  const hasMore = activeExtra.hasMore ?? Boolean(firstPage.data?.page.has_more);
+  const nextAfterId =
+    activeExtra.nextAfterId ??
+    firstPage.data?.page.next_after_id ??
+    (events.length > 0 ? events[events.length - 1]?.id ?? null : null);
+
+  const lastObservedBoardEventId = Math.max(
+    activeExtra.lastObservedBoardEventId,
+    firstPage.data?.last_event_id ?? 0,
+  );
+  const summaryLastEventId = summary.data?.last_event_id ?? 0;
+
+  // Tail-only auto-refresh: when the viewer is at the tail and the O(1) summary
+  // poll sees new events (including across a full 100-event page boundary),
+  // fetch only events after the last displayed ID and append them.
+  const tailAfterId = nextAfterId ?? 0;
+  useEffect(() => {
+    if (!autoRefresh || loadingMore || loadingAll || firstPage.isLoading || firstPage.isError) return;
+    if (hasMore || summaryLastEventId <= lastObservedBoardEventId) return;
+
+    const gen = runGenRef.current;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const page = await fetchSwarmBoardPage(
+          board,
+          {
+            after_id: tailAfterId,
+            limit: TIMELINE_PAGE_SIZE,
+            kind: kindFilter || undefined,
+            item: itemFilter || undefined,
+            author: authorFilter || undefined,
+          },
+          controller.signal,
+        );
+        if (runGenRef.current !== gen) return;
+        setExtra((prev) => {
+          const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
+          const merged = mergeEvents(base.events, page.events);
+          return {
+            filterKey,
+            events: merged,
+            hasMore: page.page.has_more,
+            nextAfterId: page.page.next_after_id ?? base.nextAfterId,
+            lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
+            error: null,
+          };
+        });
+      } catch (error) {
+        if (controller.signal.aborted || runGenRef.current !== gen) return;
+        setExtra((prev) => ({
+          ...(prev.filterKey === filterKey ? prev : emptyExtraState(filterKey)),
+          error,
+        }));
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    autoRefresh,
+    board,
+    filterKey,
+    firstPage.isError,
+    firstPage.isLoading,
+    hasMore,
+    itemFilter,
+    kindFilter,
+    authorFilter,
+    lastObservedBoardEventId,
+    loadingAll,
+    loadingMore,
+    summaryLastEventId,
+    tailAfterId,
+  ]);
+
+  const detail = summary.data;
+  const titleLabel = detail ? boardDisplayLabel(detail.board, detail.slack).primary : board;
   useDocumentTitle(titleLabel);
 
   const back = (
@@ -97,9 +227,9 @@ function SwarmBoardDetailRoute() {
     </div>
   );
 
-  if (query.isLoading) return <p className="text-sm text-muted-foreground">Loading…</p>;
+  if (summary.isLoading) return <p className="text-sm text-muted-foreground">Loading…</p>;
 
-  if (query.error instanceof ApiError && query.error.reason === "session_database_unavailable") {
+  if (summary.error instanceof ApiError && summary.error.reason === "session_database_unavailable") {
     return (
       <>
         {back}
@@ -107,7 +237,7 @@ function SwarmBoardDetailRoute() {
       </>
     );
   }
-  if (query.error instanceof ApiError && query.error.status === 404) {
+  if (summary.error instanceof ApiError && summary.error.status === 404) {
     return (
       <>
         {back}
@@ -117,34 +247,92 @@ function SwarmBoardDetailRoute() {
       </>
     );
   }
-  if (query.isError || !latest) {
+  if (summary.isError || !detail) {
     return (
       <>
         {back}
-        <ErrorAlert>Could not load this swarm board: {errorMessage(query.error)}</ErrorAlert>
+        <ErrorAlert>Could not load this swarm board: {errorMessage(summary.error)}</ErrorAlert>
       </>
     );
   }
 
-  const loadAll = async () => {
-    if (loadingAll || !query.hasNextPage) return;
-    setLoadingAll(true);
+  const fetchNext = async (mode: "one" | "all") => {
+    if (loadingMore || loadingAll || firstPage.isLoading || !hasMore || nextAfterId === null) return;
+    const gen = ++runGenRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoadingMore(mode === "one");
+    setLoadingAll(mode === "all");
+
+    let cursor: number | null = nextAfterId;
+    let remaining = mode === "all" ? MAX_LOAD_ALL_PAGES : 1;
+
     try {
-      let fetched = 0;
-      while (mountedRef.current && fetched < MAX_LOAD_ALL_PAGES) {
-        const result = await query.fetchNextPage();
-        fetched += 1;
-        if (!result.hasNextPage || result.isError) break;
+      while (remaining > 0 && cursor !== null && runGenRef.current === gen) {
+        const page = await fetchSwarmBoardPage(
+          board,
+          {
+            after_id: cursor,
+            limit: TIMELINE_PAGE_SIZE,
+            kind: kindFilter || undefined,
+            item: itemFilter || undefined,
+            author: authorFilter || undefined,
+          },
+          controller.signal,
+        );
+        if (runGenRef.current !== gen) return;
+        setExtra((prev) => {
+          const base = prev.filterKey === filterKey ? prev : emptyExtraState(filterKey);
+          return {
+            filterKey,
+            events: mergeEvents(base.events, page.events),
+            hasMore: page.page.has_more,
+            nextAfterId: page.page.next_after_id ?? base.nextAfterId,
+            lastObservedBoardEventId: Math.max(base.lastObservedBoardEventId, page.last_event_id),
+            error: null,
+          };
+        });
+        remaining -= 1;
+        if (!page.page.has_more || page.page.next_after_id === null || page.page.next_after_id <= cursor) {
+          break;
+        }
+        cursor = page.page.next_after_id;
       }
+    } catch (error) {
+      if (controller.signal.aborted || runGenRef.current !== gen) return;
+      setExtra((prev) => ({
+        ...(prev.filterKey === filterKey ? prev : emptyExtraState(filterKey)),
+        error,
+      }));
     } finally {
-      if (mountedRef.current) setLoadingAll(false);
+      if (runGenRef.current === gen) {
+        setLoadingMore(false);
+        setLoadingAll(false);
+        abortRef.current = null;
+      }
+    }
+  };
+
+  const handleManualRefresh = () => {
+    void summary.refetch();
+    if (!hasMore && nextAfterId !== null && events.length > 0) {
+      // Tail poll will automatically pick up anything new when summary updates;
+      // if no extra pages were appended yet, also refetch the first page cleanly.
+      if (activeExtra.events.length === 0) {
+        void firstPage.refetch();
+      }
+    } else {
+      void firstPage.refetch();
     }
   };
 
   return (
     <SwarmBoardView
-      detail={latest}
+      detail={detail}
       events={events}
+      timelineLoading={firstPage.isLoading}
+      timelineError={firstPage.error ?? activeExtra.error}
       statusFilter={statusFilter}
       onStatusFilterChange={setStatusFilter}
       kindFilter={kindFilter}
@@ -155,13 +343,13 @@ function SwarmBoardDetailRoute() {
       onAuthorFilterChange={setAuthorFilter}
       autoRefresh={autoRefresh}
       onToggleAutoRefresh={() => setAutoRefresh((current) => !current)}
-      isFetching={query.isFetching}
-      onRefresh={() => void query.refetch()}
-      hasNextPage={Boolean(query.hasNextPage)}
-      isFetchingNextPage={query.isFetchingNextPage}
+      isFetching={summary.isFetching || firstPage.isFetching || loadingMore || loadingAll}
+      onRefresh={handleManualRefresh}
+      hasNextPage={hasMore && !firstPage.isLoading}
+      isFetchingNextPage={loadingMore}
       loadingAll={loadingAll}
-      onLoadMore={() => void query.fetchNextPage()}
-      onLoadAll={() => void loadAll()}
+      onLoadMore={() => void fetchNext("one")}
+      onLoadAll={() => void fetchNext("all")}
     />
   );
 }
@@ -169,6 +357,8 @@ function SwarmBoardDetailRoute() {
 interface SwarmBoardViewProps {
   detail: SwarmBoardDetail;
   events: SwarmBoardEvent[];
+  timelineLoading: boolean;
+  timelineError: unknown;
   statusFilter: ItemStatus | "all";
   onStatusFilterChange: (next: ItemStatus | "all") => void;
   kindFilter: string;
@@ -191,6 +381,8 @@ interface SwarmBoardViewProps {
 function SwarmBoardView({
   detail,
   events,
+  timelineLoading,
+  timelineError,
   statusFilter,
   onStatusFilterChange,
   kindFilter,
@@ -216,10 +408,13 @@ function SwarmBoardView({
     [detail.items, statusFilter],
   );
 
-  const filterByItem = (itemName: string) => {
-    onItemFilterChange(itemName);
-    document.getElementById("swarm-event-timeline")?.scrollIntoView({ behavior: "smooth", block: "start" });
-  };
+  const filterByItem = useCallback(
+    (itemName: string) => {
+      onItemFilterChange(itemName);
+      document.getElementById("swarm-event-timeline")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    },
+    [onItemFilterChange],
+  );
 
   const itemColumns: Column<DerivedItem>[] = useMemo(
     () => [
@@ -292,8 +487,7 @@ function SwarmBoardView({
         ),
       },
     ],
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
+    [filterByItem],
   );
 
   const statusTabs: { id: ItemStatus | "all"; label: string; count: number }[] = [
@@ -434,9 +628,16 @@ function SwarmBoardView({
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <SectionHeading>Event Timeline</SectionHeading>
           <span className="text-xs text-muted-foreground">
-            Showing {events.length.toLocaleString("en-US")}
-            {!hasFilters ? ` of ${detail.event_count.toLocaleString("en-US")}` : ""} {events.length === 1 ? "event" : "events"}
-            {hasNextPage ? " (more available)" : ""}
+            {timelineLoading ? (
+              "Loading events…"
+            ) : (
+              <>
+                Showing {events.length.toLocaleString("en-US")}
+                {!hasFilters ? ` of ${detail.event_count.toLocaleString("en-US")}` : ""}{" "}
+                {events.length === 1 ? "event" : "events"}
+                {hasNextPage ? " (more available)" : ""}
+              </>
+            )}
           </span>
         </div>
 
@@ -508,7 +709,27 @@ function SwarmBoardView({
           )}
         </div>
 
-        {events.length === 0 ? (
+        {Boolean(timelineError) && (
+          <ErrorAlert className="mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>Could not load board events: {errorMessage(timelineError)}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={hasNextPage ? onLoadMore : onRefresh}
+              >
+                Retry
+              </Button>
+            </div>
+          </ErrorAlert>
+        )}
+
+        {timelineLoading ? (
+          <div className="rounded-xl border bg-card px-5 py-6 text-sm text-muted-foreground shadow-xs">
+            Loading events…
+          </div>
+        ) : events.length === 0 ? (
           <EmptyState>
             {hasFilters ? "No events match the selected filters." : "No events have been posted yet."}
           </EmptyState>
@@ -549,9 +770,11 @@ function SwarmBoardView({
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs text-muted-foreground">
-            {hasNextPage
-              ? "Older-to-newer cursor pagination active."
-              : `Reached the end of ${hasFilters ? "matching " : ""}board events.`}
+            {timelineLoading
+              ? "Fetching filtered events…"
+              : hasNextPage
+                ? "Older-to-newer cursor pagination active."
+                : `Reached the end of ${hasFilters ? "matching " : ""}board events.`}
           </span>
           {hasNextPage && (
             <div className="flex items-center gap-2">
