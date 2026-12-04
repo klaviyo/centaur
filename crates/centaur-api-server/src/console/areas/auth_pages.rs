@@ -1,7 +1,7 @@
 //! Console area: browser-facing authentication routes.
 //!
 //! SSO sign-in and the MCP OAuth authorization server's metadata, registration,
-//! consent, and token endpoints. The SPA shell and its assets are static and
+//! consent, token, and revocation endpoints. The SPA shell and its assets are static and
 //! live in `console::static_files`.
 
 mod mcp_oauth;
@@ -72,6 +72,10 @@ pub(crate) fn pages(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/mcp/oauth/token",
             axum::routing::post(mcp_oauth::token).fallback(not_found_for_method),
+        )
+        .route(
+            "/mcp/oauth/revoke",
+            axum::routing::post(mcp_oauth::revoke).fallback(not_found_for_method),
         )
 }
 

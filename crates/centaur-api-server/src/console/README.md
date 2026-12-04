@@ -51,7 +51,8 @@ guard as on the public host.
 | Surface | Paths | Credential | Console host | Any other host |
 | --- | --- | --- | --- | --- |
 | SPA shell, root public files | `/`, `/console/*`, other browser navigations, `/icon.svg` | Console session cookie when signed in | yes | 404 |
-| Server-rendered pages | `/login`, `/logout`, `/pending`, `/auth/*`, `/oauth/:slug/{start,callback}`, `/mcp/oauth/*`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration` | form/session cookie | yes | 404 |
+| Server-rendered pages | `/login`, `/logout`, `/pending`, `/auth/*`, `/oauth/:slug/{start,callback}`, `/mcp/oauth/{authorize,register}`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration` | form/session cookie | yes | 404 |
+| MCP OAuth token and revocation | `/mcp/oauth/token`, `/mcp/oauth/revoke` | OAuth client authentication | yes | yes (`BOTH_HOSTS`) |
 | OAuth page assets | `/assets/oauth-page/*` | none | yes | 404 |
 | Console API | `/api/v1/console/*` | `console.*` capability: session cookie, delegated sandbox token, or another credential that holds it | yes | credential-bearing requests only; a cookie-only request is 404 |
 | Bearer API | the rest of `/api/v1/*` | `operator.api`: Console API key whose owner is an active admin | yes | yes |
@@ -59,6 +60,7 @@ guard as on the public host.
 | api-rs session, sandbox, Slack, workflow, scheduled-task, admin, and webhook routes | `/api/session/*`, `/api/sandboxes/*`, `/api/slack/*`, `/api/workflows/*`, `/api/scheduled-tasks/*`, `/api/admin/*`, `/api/webhooks/*` | the capability each route declares | 404 | yes |
 | Health and metrics | `/healthz`, `/readyz`, `/metrics` | none | 404 | yes |
 | MCP server and protected-resource metadata | `/mcp`, `/.well-known/oauth-protected-resource[/mcp]` | MCP auth | 404 | yes |
+| Session OAuth protected-resource metadata | `/.well-known/oauth-protected-resource/api/session` | none | 404 | yes |
 | API-client token issuance | `/oauth/token` | API client | 404 | yes |
 
 Consequences worth keeping:
@@ -126,6 +128,7 @@ capability.
 | Static admin key (`CENTAUR_APIRS_ADMIN_API_KEY`) | `api-rs-admin` | every api-rs capability (`Capability::API_RS`) |
 | Ingress key | the bot | `sessions.read`/`sessions.write`, `workflows.events`, and for slackbot `workflows.actions`/`slack_external_teams.read`; platform-prefix scoped |
 | API client token | the API client | its live scopes: `sessions.read` and `sessions.write` (+ `sessions.sandbox_release`) |
+| Session OAuth token (`CallerClass::User`) | the Console user (`usr_...`), acting as their console-user principal | its scopes: `sessions.read`, and `sessions.write` + `sessions.sandbox_release`; only the session routes in `guard::user_route_allowed`, only `user:<principal oid>:` thread keys, only sessions persisted as owned by that principal, and only while the grant, user, and client are live |
 | MCP OAuth token | the MCP principal | unchanged; `/mcp` is its own protocol boundary and does not use this route catalog |
 
 Operator (`operator.api`) is deliberately narrower than a Console session: user
@@ -197,6 +200,38 @@ Error bodies are `{"error":{"message":...,"details":{"reason":...}}}`; use
 sandbox surfaces keep their previous bodies (`invalid or missing API key` /
 `invalid (or missing) sandbox token`); the unified guard picks the envelope from
 the route's required capability, not from the URL.
+
+## Session OAuth
+
+Session OAuth lets a Console user delegate their own session API access to an
+admin-registered confidential client. The full threat model and operator
+guide is `docs/session-oauth.md`; the code-level rules are:
+
+- `CENTAUR_SESSION_OAUTH_ENABLED` (default off) is the kill switch on both
+  sides: Console refuses session-scope authorization and token requests, and
+  the guard refuses session tokens.
+- Dynamic client registration (`POST /mcp/oauth/register`) still creates only
+  public `mcp:tools` clients. Session scopes (`sessions:read`,
+  `sessions:write`) need an admin-registered `client_secret_basic` client; the
+  schema enforces that with check constraints on `mcp_oauth_clients`.
+- Consent for session scopes needs a cookie whose `amr` is `sso` (unless
+  `CENTAUR_SESSION_OAUTH_REQUIRE_SSO=false`), an exact `https://` registered
+  redirect URI, and the exact resource `mcp::session_resource_url()`.
+  `sessions:write` adds a high-privilege warning and a required
+  `acknowledge_high_privilege=yes` checkbox (422 without it).
+- Each code exchange creates an `mcp_oauth_grants` row, the refresh-token
+  family. Refresh tokens rotate in one transaction; presenting a rotated token
+  revokes the family (`replay`). Session grants idle out after 14 days and end
+  after 30; access tokens live 15 minutes and carry the grant as `gid`.
+- `POST /mcp/oauth/revoke` (RFC 7009) revokes the grant behind a refresh token
+  or an access token's `gid`, answering `200 {}` for any token.
+- The guard (`authorize_session_oauth`) verifies the token's single exact
+  audience, re-checks the grant with `grant_is_live` on every request, and
+  admits only the user's own namespace and persisted sessions. An open event
+  stream is cut at the token's expiry or on revocation by
+  `stream_access::cut_at`, which also bounds API client streams.
+- Connected apps (`/oauth_grants`) and the admin grant and client routes
+  (`/admin/oauth_grants`, `/mcp_oauth_clients`) live in `areas/oauth_grants.rs`.
 
 ## Session cookie and Origin
 

@@ -214,6 +214,7 @@ fn session_cookie(user_id: i64) -> String {
         .cookie()
         .set_cookie_header(&crate::console::session_cookie::ConsoleSession::signed_in(
             user_id,
+            crate::console::session_cookie::SignInMethod::Sso,
         ))
         .unwrap()
         .to_str()
@@ -250,7 +251,10 @@ fn request(
 }
 
 fn console_headers(user_id: i64) -> Vec<(&'static str, String)> {
-    let session = crate::console::session_cookie::ConsoleSession::signed_in(user_id);
+    let session = crate::console::session_cookie::ConsoleSession::signed_in(
+        user_id,
+        crate::console::session_cookie::SignInMethod::Sso,
+    );
     let cookie = config()
         .cookie()
         .set_cookie_header(&session)

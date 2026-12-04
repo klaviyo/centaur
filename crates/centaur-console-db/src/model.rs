@@ -217,6 +217,8 @@ console_models! {
     McpOauthAuthorizationCode: "mcp_oauth_authorization_codes", "moa", "McpOauthAuthorizationCode", false, None;
     /// `McpOauthRefreshToken`
     McpOauthRefreshToken: "mcp_oauth_refresh_tokens", "mor", "McpOauthRefreshToken", false, None;
+    /// `McpOauthGrant` (the refresh-token family one consent creates)
+    McpOauthGrant: "mcp_oauth_grants", "mog", "McpOauthGrant", false, None;
     /// `User`
     User: "users", "usr", "User", false, None;
     /// `UserIdentity` (nested under a user)

@@ -31,6 +31,8 @@ use crate::{
     console_session::ConsoleSessionConfig,
 };
 
+mod session_oauth;
+
 const SESSION_SECRET: &str =
     "test-only-console-session-secret-0000000000000000000000000000000000000000000000000000";
 const CONSOLE_HOST: &str = "console.example.test";
@@ -1590,6 +1592,7 @@ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
         .cookie()
         .set_cookie_header(&crate::console::session_cookie::ConsoleSession::signed_in(
             fixture.admin,
+            crate::console::session_cookie::SignInMethod::Sso,
         ))
         .unwrap();
     let response = send(

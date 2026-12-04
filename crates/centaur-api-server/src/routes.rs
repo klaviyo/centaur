@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    convert::TryFrom,
+    convert::{Infallible, TryFrom},
     env,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
@@ -33,7 +33,7 @@ use centaur_workflows::{
     CreateWorkflowRunRequest, WebhookFilter, WorkflowRuntime, WorkflowWebhookAuth,
     WorkflowWebhookSpec, WorkflowWebhookTriggerKey,
 };
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,14 +44,17 @@ use tracing::Span;
 use crate::{
     ApiError,
     api_clients::{
-        ApiClientContext, api_client_metadata, api_client_read_access_ended, end_events_when,
-        issue_api_client_token, select_principal,
+        ApiClientContext, api_client_metadata, api_client_still_reads, issue_api_client_token,
+        select_principal,
     },
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability, LINEARBOT_IDENTITY},
     console_session::ConsoleSessionConfig,
     hands::{create_hand_lease, touch_hand_lease},
-    mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
+    mcp::{
+        SessionOAuth, mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata,
+        session_oauth_resource_metadata,
+    },
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
     types::{
@@ -303,6 +306,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             post(create_or_get_session).get(get_session_context),
             [
                 (Method::GET, Capability::SessionsRead),
+                (Method::HEAD, Capability::SessionsRead),
                 (Method::POST, Capability::SessionsWrite),
             ],
         )
@@ -399,6 +403,10 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/api/webhooks/{slug}", any(invoke_workflow_webhook))
+        .route(
+            "/.well-known/oauth-protected-resource/api/session",
+            get(session_oauth_resource_metadata),
+        )
         .merge(protected);
     if state.hands_enabled() {
         // Hands authenticate with the turn token itself, not the Console or
@@ -597,6 +605,7 @@ async fn create_or_get_session(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
+    user: Option<Extension<SessionOAuth>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
@@ -608,8 +617,29 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
     let target = SessionTarget::from_thread_key(&thread_key);
-    let outcome = match api_client {
-        Some(Extension(client)) => {
+    let outcome = match (api_client, user) {
+        (_, Some(Extension(user))) => {
+            // The principal comes from sign-in, never from the body.
+            if request.principal.is_some() {
+                return Err(ApiError::BadRequest(
+                    "principal comes from the access token and may not be set".to_owned(),
+                ));
+            }
+            // The guard admitted this key as the user's own (or new). A
+            // concurrent create can still bind it first, so an existing
+            // session is never restarted onto another harness here.
+            runtime
+                .create_or_get_session_with_principal(
+                    &thread_key,
+                    &harness_type,
+                    request.persona_id.as_deref(),
+                    Some(user_metadata(&user, request.metadata)),
+                    HarnessConflictPolicy::Reject,
+                    Some(&user.principal_oid),
+                )
+                .await?
+        }
+        (Some(Extension(client)), None) => {
             if matches!(target, SessionTarget::SlackBot { .. }) {
                 return Err(ApiError::Forbidden(
                     "named Slack bot sessions may only be created by Slack ingress".to_owned(),
@@ -634,12 +664,12 @@ async fn create_or_get_session(
                 )
                 .await?
         }
-        None if request.principal.is_some() => {
+        (None, None) if request.principal.is_some() => {
             return Err(ApiError::BadRequest(
                 "principal is accepted only from API clients".to_owned(),
             ));
         }
-        None => match target
+        (None, None) => match target
             .admit(&state, &caller, &thread_key, request.metadata.as_ref())
             .await?
         {
@@ -803,17 +833,21 @@ async fn execute_session(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
+    user: Option<Extension<SessionOAuth>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<ExecuteSessionRequest>,
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    let metadata = match api_client {
-        Some(Extension(client)) => {
+    let metadata = match (api_client, user) {
+        (_, Some(Extension(user))) => Some(user_metadata(&user, request.metadata)),
+        (Some(Extension(client)), None) => {
             admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
             Some(api_client_metadata(client.client_id(), request.metadata))
         }
-        None => sanitize_execute_metadata(caller.class(), caller.identity(), request.metadata),
+        (None, None) => {
+            sanitize_execute_metadata(caller.class(), caller.identity(), request.metadata)
+        }
     };
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
@@ -855,6 +889,21 @@ async fn admit_api_client_execution(
     let attached = client.principals(&state.console_db()?).await?;
     select_principal(&attached, None, Some(bound))?;
     Ok(())
+}
+
+/// Caller-supplied metadata from a session OAuth user, nested so none of its
+/// keys can pose as an identity assertion the runtime trusts from chat
+/// ingresses, next to the identity the token proved.
+pub(crate) fn user_metadata(user: &SessionOAuth, metadata: Option<Value>) -> Value {
+    let mut wrapped = json!({
+        "console_user_id": user.user_oid,
+        "oauth_client_id": user.client_oid,
+        "oauth_grant_id": user.grant_oid,
+    });
+    if let Some(metadata) = metadata.filter(|metadata| !metadata.is_null()) {
+        wrapped["user_metadata"] = metadata;
+    }
+    wrapped
 }
 
 async fn get_active_slack_bots(
@@ -1107,6 +1156,9 @@ async fn stream_events(
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
     SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let after_event_id = query.after_event_id.unwrap_or(0);
+    // A delegated caller's access is checked per request; an open stream is
+    // cut exactly at its token's expiry and when a recheck finds it revoked.
+    let access = stream_access_for(&state, &caller)?;
     // `nanocode` turns are streamed by the brain. Proxy its SSE body byte for
     // byte: the framing is already the api-rs framing.
     if let Some(body) = runtime
@@ -1114,11 +1166,14 @@ async fn stream_events(
         .await?
     {
         let body = body.map(|chunk| chunk.map_err(std::io::Error::other));
-        let body = if caller.class() == CallerClass::ApiClient {
-            let ended = api_client_read_access_ended(state.console_db()?, caller.clone());
-            end_body_when(body, ended).boxed()
-        } else {
-            body.boxed()
+        let body = match access {
+            Some(StreamAccess { deadline, recheck }) => {
+                crate::stream_access::cut_at(body, deadline, recheck, |reason| {
+                    Ok(reason.sse_bytes())
+                })
+                .boxed()
+            }
+            None => body.boxed(),
         };
         return Response::builder()
             .status(StatusCode::OK)
@@ -1147,48 +1202,93 @@ async fn stream_events(
                 .unwrap_or_else(|error| opaque(&error)),
             Err(error) => opaque(&error),
         };
-        Ok(sse)
+        Ok::<_, Infallible>(sse)
     });
-    // An API client's access is checked per request; an open stream re-checks
-    // it so revocation and token expiry also end long-lived streams.
-    let stream = if caller.class() == CallerClass::ApiClient {
-        let ended = api_client_read_access_ended(state.console_db()?, caller.clone());
-        end_events_when(stream, ended).boxed()
-    } else {
-        stream.boxed()
+    let stream = match access {
+        Some(StreamAccess { deadline, recheck }) => {
+            crate::stream_access::cut_at(stream, deadline, recheck, |reason| Ok(reason.sse_event()))
+                .boxed()
+        }
+        None => stream.boxed(),
     };
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response())
 }
 
-/// `body`, ended once `ended` resolves. Used for proxied event bodies, where
-/// the last frame is the same opaque stream error a native stream sends.
-fn end_body_when<S>(
-    body: S,
-    ended: impl std::future::Future<Output = ()> + Send + 'static,
-) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static
-where
-    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
-{
-    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ended = {
-        let cut = cut.clone();
-        async move {
-            ended.await;
-            cut.store(true, std::sync::atomic::Ordering::SeqCst);
+/// How often an open stream rechecks a session OAuth user's grant.
+const USER_STREAM_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// How often an open stream rechecks an API client.
+const API_CLIENT_STREAM_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+type AccessRecheck =
+    Box<dyn FnMut() -> futures_util::future::BoxFuture<'static, bool> + Send + 'static>;
+
+/// The deadline and live recheck that bound a delegated caller's stream.
+struct StreamAccess {
+    deadline: crate::stream_access::AccessDeadline,
+    recheck: AccessRecheck,
+}
+
+/// The stream bound for `caller`: API clients and session OAuth users are cut
+/// at their token's expiry and on revocation; service callers are not.
+fn stream_access_for(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+) -> Result<Option<StreamAccess>, ApiError> {
+    use crate::stream_access::AccessDeadline;
+    match caller.class() {
+        CallerClass::User => {
+            let Some(oauth) = caller.session_oauth().cloned() else {
+                return Err(ApiError::Forbidden(
+                    "caller is not authorized for this session".to_owned(),
+                ));
+            };
+            let pool = state.console_db()?;
+            let deadline =
+                AccessDeadline::from_unix_expiry(oauth.expires_at, USER_STREAM_RECHECK_INTERVAL);
+            let recheck: AccessRecheck = Box::new(move || {
+                let pool = pool.clone();
+                let oauth = oauth.clone();
+                Box::pin(async move {
+                    if !crate::mcp::session_oauth_enabled() {
+                        return false;
+                    }
+                    match crate::console::guard::session_oauth_grant_live(&pool, &oauth).await {
+                        Ok(live) => live,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %error,
+                                "failed to re-check a session grant on an event stream"
+                            );
+                            true
+                        }
+                    }
+                })
+            });
+            Ok(Some(StreamAccess { deadline, recheck }))
         }
-    };
-    body.take_until(ended).chain(
-        futures_util::stream::once(async move { cut.load(std::sync::atomic::Ordering::SeqCst) })
-            .filter_map(|cut| {
-                futures_util::future::ready(cut.then(|| {
-                    Ok(Bytes::from_static(
-                        b"event: session.stream_error\ndata: {\"error\":\"API client access ended; request a new token\"}\n\n",
-                    ))
-                }))
-            }),
-    )
+        CallerClass::ApiClient => {
+            let Some(expires_at) = caller.api_client_token().map(|token| token.expires_at) else {
+                // A Console API key is an operator credential, not a token.
+                return Ok(None);
+            };
+            let pool = state.console_db()?;
+            let caller = caller.clone();
+            let deadline =
+                AccessDeadline::from_unix_expiry(expires_at, API_CLIENT_STREAM_RECHECK_INTERVAL);
+            let recheck: AccessRecheck = Box::new(move || {
+                let pool = pool.clone();
+                let caller = caller.clone();
+                Box::pin(async move { api_client_still_reads(&pool, &caller).await })
+            });
+            Ok(Some(StreamAccess { deadline, recheck }))
+        }
+        CallerClass::Admin
+        | CallerClass::Console
+        | CallerClass::Ingress
+        | CallerClass::Principal => Ok(None),
+    }
 }
 
 async fn authorize_principal_session_read(
@@ -2238,14 +2338,23 @@ mod webhook_tests {
         assert!(matches!(error, ApiError::Internal(_)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn proxied_bodies_pass_through_until_the_body_ends() {
         let body = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
             b"id: 1048704\nevent: session.execution_started\ndata: {}\n\n",
         ))]);
-        let frames = end_body_when(body, std::future::pending())
-            .collect::<Vec<_>>()
-            .await;
+        let deadline = crate::stream_access::AccessDeadline {
+            at: tokio::time::Instant::now() + Duration::from_secs(60),
+            recheck_every: Duration::from_secs(10),
+        };
+        let frames = crate::stream_access::cut_at(
+            body,
+            deadline,
+            || std::future::ready(true),
+            |reason| Ok(reason.sse_bytes()),
+        )
+        .collect::<Vec<_>>()
+        .await;
         assert_eq!(frames.len(), 1);
         assert_eq!(
             frames[0].as_ref().unwrap(),
@@ -2253,18 +2362,25 @@ mod webhook_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn proxied_bodies_end_with_a_stream_error_when_access_is_revoked() {
-        let body = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
-            b"id: 1048704\nevent: session.execution_started\ndata: {}\n\n",
-        ))]);
-        let frames = end_body_when(body, std::future::ready(()))
-            .collect::<Vec<_>>()
-            .await;
+        let body = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let deadline = crate::stream_access::AccessDeadline {
+            at: tokio::time::Instant::now() + Duration::from_secs(3600),
+            recheck_every: Duration::from_secs(10),
+        };
+        let frames = crate::stream_access::cut_at(
+            body,
+            deadline,
+            || std::future::ready(false),
+            |reason| Ok(reason.sse_bytes()),
+        )
+        .collect::<Vec<_>>()
+        .await;
         assert_eq!(frames.len(), 1);
         assert_eq!(
             String::from_utf8(frames[0].as_ref().unwrap().to_vec()).unwrap(),
-            "event: session.stream_error\ndata: {\"error\":\"API client access ended; request a new token\"}\n\n"
+            "\n\nevent: session.stream_error\ndata: {\"error\":\"access_revoked\",\"message\":\"access was revoked\"}\n\n"
         );
     }
 }

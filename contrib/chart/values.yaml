@@ -777,6 +777,13 @@ apiRs:
   # OAuth protected-resource metadata, and api-rs starts no Code Mode sandboxes.
   # Rendered as CENTAUR_MCP_ENABLED.
   mcpEnabled: true
+  # Session OAuth: Console users connect admin-registered confidential clients
+  # to their own sessions through /mcp/oauth (scopes sessions:read and
+  # sessions:write). Off refuses session-scope consent and token requests and
+  # every session access token; it is the feature's kill switch. Requires
+  # CENTAUR_MCP_PUBLIC_URL. See docs/session-oauth.md. Rendered as
+  # CENTAUR_SESSION_OAUTH_ENABLED.
+  sessionOAuthEnabled: false
   sandboxReadyTimeoutSecs: 90
   # Warm pool of default-harness sandboxes with full repo-cache access.
   # Ignored when sandboxWarmPools is set.

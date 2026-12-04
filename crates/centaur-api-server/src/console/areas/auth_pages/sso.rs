@@ -32,7 +32,7 @@ use crate::{
     console::{
         pages::{landing_path, login_error, redirect},
         request::ConsoleQuery,
-        session_cookie::{self, ConsoleSession},
+        session_cookie::{self, ConsoleSession, SignInMethod},
     },
     console_session::ConsoleSessionConfig,
 };
@@ -316,7 +316,7 @@ pub(super) async fn callback(
         .as_ref()
         .and_then(|session| session.return_to())
         .and_then(crate::console::return_path::safe);
-    let mut session = ConsoleSession::signed_in(user.id);
+    let mut session = ConsoleSession::signed_in(user.id, SignInMethod::Sso);
     let location = if user.status == ConsoleUserStatus::Active {
         remembered.unwrap_or_else(|| landing_path(&user))
     } else {

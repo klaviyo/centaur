@@ -504,6 +504,7 @@
       "properties": {
         "syncInfraSecrets": { "type": "boolean" },
         "mcpEnabled": { "type": "boolean" },
+        "sessionOAuthEnabled": { "type": "boolean" },
         "mcpPublicUrl": { "type": "string" },
         "sessionPrincipalAdmission": {
           "type": "string",

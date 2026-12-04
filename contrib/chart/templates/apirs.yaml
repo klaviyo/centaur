@@ -336,6 +336,10 @@ spec:
             - name: CENTAUR_MCP_ENABLED
               value: {{ .Values.apiRs.mcpEnabled | quote }}
 {{- end }}
+{{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_SESSION_OAUTH_ENABLED") }}
+            - name: CENTAUR_SESSION_OAUTH_ENABLED
+              value: {{ .Values.apiRs.sessionOAuthEnabled | default false | quote }}
+{{- end }}
             - name: IRON_CONTROL_SYNC_INFRA_SECRETS
               value: {{ .Values.apiRs.syncInfraSecrets | quote }}
 {{- with .Values.slackbotv2.externalOrgAllowlist }}

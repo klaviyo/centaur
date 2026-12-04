@@ -4,6 +4,7 @@
 import { useQuery, useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
 
 import { api, type DataEnvelope } from "@/lib/api";
+import type { OauthGrant, OauthGrantList, OauthRegistrationSource } from "@/lib/oauth-grants";
 import { createQueryKeys } from "@/lib/query-keys";
 
 export const adminKeys = createQueryKeys("admin");
@@ -254,4 +255,134 @@ export async function replaceSlackExternalTeams(queryClient: QueryClient, text: 
   });
   queryClient.setQueryData(slackTeamsKey, body);
   return body;
+}
+
+// Session OAuth: OAuth clients users can authorize to run their sessions, and
+// the grants (consents) users gave them. A created or rotated client secret is
+// returned once and never cached, like an API client secret.
+
+export const MCP_OAUTH_CLIENT_SCOPES = ["sessions:read", "sessions:write"] as const;
+
+export interface McpOauthClient {
+  id: string;
+  name: string;
+  redirect_uris: string[];
+  scopes: string[];
+  grant_types: string[];
+  token_endpoint_auth_method: "none" | "client_secret_basic";
+  registration_source: OauthRegistrationSource;
+  disabled: boolean;
+  disabled_at: string | null;
+  secret_rotated_at: string | null;
+  created_by: { id: string; email: string } | null;
+  last_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+  live_grants_count: number;
+}
+
+/** The create / rotate_secret response: the only place the secret appears. */
+export type IssuedMcpOauthClient = McpOauthClient & { client_secret: string };
+
+export interface McpOauthClientInput {
+  name: string;
+  redirect_uris: string[];
+  scopes: string[];
+}
+
+const mcpClientsBase = "/api/v1/console/mcp_oauth_clients";
+const mcpClientsListKey = adminKeys.list({ resource: "mcp_oauth_clients" });
+const mcpClientKey = (id: string) => adminKeys.detail(`mcp_oauth_client:${id}`);
+const mcpClientPath = (id: string) => `${mcpClientsBase}/${id}`;
+// Partial key: matches every admin grant list whatever its filters.
+const oauthGrantsKey = adminKeys.list({ resource: "oauth_grants" });
+
+export function useMcpOauthClients() {
+  return useQuery({
+    queryKey: mcpClientsListKey,
+    queryFn: ({ signal }) => api.get<CountedList<McpOauthClient>>(mcpClientsBase, undefined, signal),
+    select: (body) => body.data,
+  });
+}
+
+export function useMcpOauthClient(id: string) {
+  return useSuspenseQuery({
+    queryKey: mcpClientKey(id),
+    queryFn: ({ signal }) => api.get<DataEnvelope<McpOauthClient>>(mcpClientPath(id), undefined, signal),
+    select: (body) => body.data,
+  });
+}
+
+/** Client changes that revoke grants refresh the client, the list, and every grant list. */
+const refreshMcpOauthClient = (queryClient: QueryClient, id: string) =>
+  Promise.all([
+    queryClient.invalidateQueries({ queryKey: mcpClientKey(id) }),
+    queryClient.invalidateQueries({ queryKey: mcpClientsListKey }),
+    queryClient.invalidateQueries({ queryKey: oauthGrantsKey }),
+  ]);
+
+/** The response carries the plaintext client secret; never cache it. */
+export async function createMcpOauthClient(queryClient: QueryClient, data: McpOauthClientInput) {
+  const body = await api.post<DataEnvelope<IssuedMcpOauthClient>>(mcpClientsBase, { data });
+  await queryClient.invalidateQueries({ queryKey: mcpClientsListKey });
+  return body;
+}
+
+/** Changing redirect URIs or scopes revokes every grant of the client. */
+export async function updateMcpOauthClient(queryClient: QueryClient, id: string, data: Partial<McpOauthClientInput>) {
+  const body = await api.patch<DataEnvelope<McpOauthClient>>(mcpClientPath(id), { data });
+  await refreshMcpOauthClient(queryClient, id);
+  return body;
+}
+
+/** The response carries the new plaintext client secret; never cache it. */
+export async function rotateMcpOauthClientSecret(queryClient: QueryClient, id: string) {
+  const body = await api.post<DataEnvelope<IssuedMcpOauthClient>>(`${mcpClientPath(id)}/rotate_secret`);
+  await refreshMcpOauthClient(queryClient, id);
+  return body;
+}
+
+/** Disabling revokes every grant of the client. */
+export async function setMcpOauthClientEnabled(queryClient: QueryClient, id: string, enabled: boolean) {
+  await api.post(`${mcpClientPath(id)}/${enabled ? "enable" : "disable"}`);
+  await refreshMcpOauthClient(queryClient, id);
+}
+
+export async function deleteMcpOauthClient(queryClient: QueryClient, id: string) {
+  await api.delete(mcpClientPath(id));
+  // Not the detail query: dropping it while its page is mounted would refetch it.
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: mcpClientsListKey }),
+    queryClient.invalidateQueries({ queryKey: oauthGrantsKey }),
+  ]);
+}
+
+export interface OauthGrantFilters {
+  user?: string;
+  client?: string;
+  include_inactive?: boolean;
+}
+
+const adminGrantsBase = "/api/v1/console/admin/oauth_grants";
+
+export function useAdminOauthGrants(filters: OauthGrantFilters = {}) {
+  const query = {
+    user: filters.user,
+    client: filters.client,
+    include_inactive: filters.include_inactive ? "true" : undefined,
+  };
+  return useQuery({
+    queryKey: adminKeys.list({ resource: "oauth_grants", ...query }),
+    queryFn: ({ signal }) => api.get<OauthGrantList>(adminGrantsBase, query, signal),
+    select: (body) => body.data,
+  });
+}
+
+export async function revokeAdminOauthGrant(queryClient: QueryClient, grant: OauthGrant) {
+  await api.delete(`${adminGrantsBase}/${grant.id}`);
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: oauthGrantsKey }),
+    queryClient.invalidateQueries({ queryKey: mcpClientKey(grant.client.id) }),
+    queryClient.invalidateQueries({ queryKey: mcpClientsListKey }),
+  ]);
 }

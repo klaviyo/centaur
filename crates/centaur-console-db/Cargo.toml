@@ -19,6 +19,7 @@ regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 sqids = "0.4"
 sqlx.workspace = true
 ssh-key.workspace = true

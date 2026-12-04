@@ -11,6 +11,7 @@ use crate::{
     api_jwt::{API_JWT_AUDIENCE, bearer_token, decode_jwt_payload, verify_hs256_jwt},
     console::sandbox::SandboxBinding,
     console::session_cookie::ConsoleSession,
+    mcp::SessionOAuth,
 };
 use centaur_console_db::ConsoleUser;
 
@@ -95,7 +96,9 @@ impl Capability {
         Self::SlackExternalTeamsWrite,
     ];
 
-    /// The capabilities an API client OAuth scope grants.
+    /// The capabilities an API client OAuth scope grants. A session OAuth
+    /// user token's scopes map the same way, so `sessions:write` never brings
+    /// `SandboxesDrain`, workflows, or Slack with it.
     pub(crate) fn from_api_client_scope(scope: &str) -> &'static [Self] {
         match scope {
             "sessions:read" => &[Self::SessionsRead],
@@ -244,6 +247,9 @@ pub(crate) enum CallerClass {
     Ingress,
     Principal,
     ApiClient,
+    /// A Console user acting through a session OAuth access token that a
+    /// confidential client holds on their behalf.
+    User,
 }
 
 impl CallerClass {
@@ -254,6 +260,7 @@ impl CallerClass {
             Self::Ingress => "ingress",
             Self::Principal => "principal",
             Self::ApiClient => "api_client",
+            Self::User => "user",
         }
     }
 }
@@ -275,6 +282,8 @@ pub(crate) struct AuthenticatedCaller {
     bearer_api_key: Option<i64>,
     /// The proxy binding and sandbox claims of a sandbox credential.
     sandbox: Option<SandboxBinding>,
+    /// The verified token of a [`CallerClass::User`] caller.
+    session_oauth: Option<SessionOAuth>,
 }
 
 /// What an API client access token says about its validity.
@@ -307,7 +316,37 @@ impl AuthenticatedCaller {
             console_session: None,
             bearer_api_key: None,
             sandbox: None,
+            session_oauth: None,
         }
+    }
+
+    /// The caller a verified session OAuth token authenticates: the user, with
+    /// only the session capabilities its scopes grant, reading and writing
+    /// only sessions their console-user principal owns.
+    pub(crate) fn for_session_oauth(oauth: SessionOAuth) -> Self {
+        let capabilities = oauth
+            .scopes
+            .iter()
+            .flat_map(|scope| Capability::from_api_client_scope(scope))
+            .copied()
+            .collect();
+        Self {
+            class: CallerClass::User,
+            identity: oauth.user_oid.clone(),
+            capabilities,
+            platform_prefixes: None,
+            principal_subject: Some(oauth.principal_oid.clone()),
+            api_client_token: None,
+            console_user: None,
+            console_session: None,
+            bearer_api_key: None,
+            sandbox: None,
+            session_oauth: Some(oauth),
+        }
+    }
+
+    pub(crate) fn session_oauth(&self) -> Option<&SessionOAuth> {
+        self.session_oauth.as_ref()
     }
 
     pub(crate) fn api_client_token(&self) -> Option<&ApiClientToken> {
@@ -617,6 +656,7 @@ impl ApiAuthConfig {
             console_session: None,
             bearer_api_key: None,
             sandbox: None,
+            session_oauth: None,
         })
     }
 }
@@ -719,6 +759,7 @@ fn static_caller(
             console_session: None,
             bearer_api_key: None,
             sandbox: None,
+            session_oauth: None,
         },
     }
 }

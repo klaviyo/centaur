@@ -1,5 +1,5 @@
 //! Console's Users page: every console user, and the approve/disable/promote/
-//! demote actions. Disabling also revokes the user's MCP OAuth refresh tokens.
+//! demote actions. Disabling also revokes the user's MCP OAuth grants.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -143,8 +143,8 @@ pub async fn approve_user(pool: &PgPool, id: i64, approver_id: i64) -> Result<()
     Ok(())
 }
 
-/// Disable the account and revoke its usable MCP OAuth refresh tokens, in the
-/// same transaction.
+/// Disable the account and revoke its OAuth grants and their refresh tokens,
+/// in the same transaction.
 pub async fn disable_user(pool: &PgPool, id: i64) -> Result<()> {
     let mut transaction = pool.begin().await?;
     sqlx::query(&write::update_sql(UserModel::TABLE, &["status"]))
@@ -152,15 +152,9 @@ pub async fn disable_user(pool: &PgPool, id: i64) -> Result<()> {
         .bind(id)
         .execute(&mut *transaction)
         .await?;
-    // Revocation stamps both time columns, so it is not an ordinary timestamped
-    // attribute update.
-    sqlx::query(
-        "UPDATE mcp_oauth_refresh_tokens SET revoked_at = now(), updated_at = now() \
-         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()",
-    )
-    .bind(id)
-    .execute(&mut *transaction)
-    .await?;
+    // Every grant the user consented to stops at once, with its refresh
+    // tokens, stamped `account_disabled`.
+    crate::areas::auth_pages::revoke_grants_for_user(&mut transaction, id).await?;
     transaction.commit().await?;
     Ok(())
 }

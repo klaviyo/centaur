@@ -6,7 +6,7 @@
 
 mod api_clients;
 mod api_keys;
-mod common;
+pub(crate) mod common;
 mod proxies;
 mod system_settings;
 mod users;

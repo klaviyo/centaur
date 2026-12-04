@@ -37,7 +37,7 @@ use crate::{
         http::{ConsoleError, request_origin},
         request::{ConsoleForm, ConsoleQuery},
         return_path,
-        session_cookie::ConsoleSession,
+        session_cookie::{ConsoleSession, SignInMethod},
     },
     console_session::ConsoleSessionConfig,
 };
@@ -263,7 +263,7 @@ async fn login_submit(
     }
 
     let return_to = session.return_to().and_then(return_path::safe);
-    let mut next = ConsoleSession::signed_in(user.id);
+    let mut next = ConsoleSession::signed_in(user.id, SignInMethod::Password);
     let location = if user.status == ConsoleUserStatus::Active {
         return_to.unwrap_or_else(|| landing_path(&user))
     } else {

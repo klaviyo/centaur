@@ -1,7 +1,9 @@
 //! The stateless Console session cookie.
 //!
 //! It is an AES-256-GCM cookie named `_centaur_console_session`. The payload
-//! carries the user id, its issue time, and an optional return path. It is
+//! carries the user id, its issue time, how the user signed in (`amr`: `sso` or
+//! `password`), and an optional return path. A cookie written before `amr`
+//! existed decodes with no sign-in method, which no SSO-only gate accepts. It is
 //! encrypted with an authenticated cipher, so tampering, a wrong key, or an
 //! expired cookie is simply an anonymous request. Unsafe requests are protected
 //! by an exact `Origin` check, not by a token in this payload.
@@ -91,6 +93,7 @@ impl SessionCookieConfig {
         Some(ConsoleSession {
             user_id: payload.user_id,
             issued_at: payload.issued_at,
+            amr: payload.amr.as_deref().and_then(SignInMethod::from_str),
             return_to: payload.return_to,
         })
     }
@@ -112,6 +115,7 @@ impl SessionCookieConfig {
             v: VERSION,
             user_id: session.user_id,
             issued_at: session.issued_at,
+            amr: session.amr.map(|method| method.as_str().to_owned()),
             return_to: session.return_to.clone(),
         })
     }
@@ -194,8 +198,37 @@ struct SessionPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user_id: Option<i64>,
     issued_at: i64,
+    /// How the user authenticated, RFC 8176 style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    amr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     return_to: Option<String>,
+}
+
+/// How a signed-in Console session authenticated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SignInMethod {
+    /// An SSO provider verified the user.
+    Sso,
+    /// Email and password.
+    Password,
+}
+
+impl SignInMethod {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sso => "sso",
+            Self::Password => "password",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "sso" => Some(Self::Sso),
+            "password" => Some(Self::Password),
+            _ => None,
+        }
+    }
 }
 
 /// The decoded state of one Console session.
@@ -203,6 +236,7 @@ struct SessionPayload {
 pub(crate) struct ConsoleSession {
     user_id: Option<i64>,
     issued_at: i64,
+    amr: Option<SignInMethod>,
     return_to: Option<String>,
 }
 
@@ -213,11 +247,23 @@ impl ConsoleSession {
         Self {
             user_id: None,
             issued_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+            amr: None,
             return_to: None,
         }
     }
 
-    pub(crate) fn signed_in(user_id: i64) -> Self {
+    /// A new signed-in session that authenticated with `method`.
+    pub(crate) fn signed_in(user_id: i64, method: SignInMethod) -> Self {
+        Self {
+            user_id: Some(user_id),
+            amr: Some(method),
+            ..Self::anonymous()
+        }
+    }
+
+    /// A payload envelope that names a user but is not a sign-in: the OAuth
+    /// app flow seals its state in one. It carries no sign-in method.
+    pub(crate) fn state_envelope(user_id: i64) -> Self {
         Self {
             user_id: Some(user_id),
             ..Self::anonymous()
@@ -226,6 +272,17 @@ impl ConsoleSession {
 
     pub(crate) fn user_id(&self) -> Option<i64> {
         self.user_id
+    }
+
+    /// How the session signed in. `None` for an anonymous session or a cookie
+    /// written before the method was recorded.
+    pub(crate) fn sign_in_method(&self) -> Option<SignInMethod> {
+        self.amr
+    }
+
+    /// Whether an SSO provider authenticated this session.
+    pub(crate) fn signed_in_with_sso(&self) -> bool {
+        self.user_id.is_some() && self.sign_in_method() == Some(SignInMethod::Sso)
     }
 
     pub(crate) fn return_to(&self) -> Option<&str> {
@@ -272,7 +329,7 @@ mod tests {
     #[test]
     fn console_session_cookie_round_trips_state() {
         let config = config();
-        let mut session = ConsoleSession::signed_in(42);
+        let mut session = ConsoleSession::signed_in(42, SignInMethod::Sso);
         session.set_return_to("/console/credentials?kind=oauth");
         let encoded = config.encode(&session).unwrap();
         assert!(
@@ -286,7 +343,7 @@ mod tests {
     fn console_session_cookie_prefers_the_last_duplicate_cookie() {
         let config = config();
         let first = ConsoleSession::anonymous();
-        let last = ConsoleSession::signed_in(7);
+        let last = ConsoleSession::signed_in(7, SignInMethod::Password);
         let first = config.encode(&first).unwrap();
         let last = config.encode(&last).unwrap();
         let mut headers = HeaderMap::new();
@@ -305,7 +362,7 @@ mod tests {
     #[test]
     fn console_session_cookie_rejects_tampering_and_wrong_keys() {
         let config = config();
-        let session = ConsoleSession::signed_in(42);
+        let session = ConsoleSession::signed_in(42, SignInMethod::Sso);
         let encoded = config.encode(&session).unwrap();
         for index in [0, 4, encoded.len() / 2, encoded.len() - 1] {
             let mut bytes = encoded.clone().into_bytes();
@@ -375,7 +432,7 @@ mod tests {
     #[test]
     fn console_session_cookie_reads_only_its_own_name() {
         let config = config();
-        let session = ConsoleSession::signed_in(7);
+        let session = ConsoleSession::signed_in(7, SignInMethod::Password);
         let value = config.encode(&session).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -385,6 +442,43 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(config.session_from_headers(&headers), Some(session));
+    }
+
+    #[test]
+    fn console_session_cookie_records_how_the_user_signed_in() {
+        let config = config();
+        let sso = config
+            .decode(
+                &config
+                    .encode(&ConsoleSession::signed_in(3, SignInMethod::Sso))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(sso.sign_in_method(), Some(SignInMethod::Sso));
+        assert!(sso.signed_in_with_sso());
+        let password = config
+            .decode(
+                &config
+                    .encode(&ConsoleSession::signed_in(3, SignInMethod::Password))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(!password.signed_in_with_sso());
+
+        // A cookie written before `amr` existed still decodes, with no method.
+        let legacy = config
+            .encode_payload(&SessionPayload {
+                v: VERSION,
+                user_id: Some(3),
+                issued_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+                amr: None,
+                return_to: None,
+            })
+            .unwrap();
+        let legacy = config.decode(&legacy).unwrap();
+        assert_eq!(legacy.user_id(), Some(3));
+        assert_eq!(legacy.sign_in_method(), None);
+        assert!(!legacy.signed_in_with_sso());
     }
 
     #[test]

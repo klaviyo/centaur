@@ -1,5 +1,18 @@
 //! MCP OAuth authorization server: metadata, dynamic client registration, the
-//! server-rendered consent page, and the token endpoint.
+//! server-rendered consent page, the token endpoint, and RFC 7009 revocation.
+//!
+//! Two kinds of grant share these endpoints:
+//! - `mcp:tools` for the `/mcp` resource, from public clients that registered
+//!   themselves (RFC 7591). Unchanged behavior.
+//! - Session OAuth: `sessions:read`/`sessions:write` for the api-rs session
+//!   resource ([`session_resource_url`]), only from admin-registered
+//!   confidential clients authenticating with `client_secret_basic`, only
+//!   while `CENTAUR_SESSION_OAUTH_ENABLED` is on, only from an SSO-signed-in
+//!   Console session (unless `CENTAUR_SESSION_OAUTH_REQUIRE_SSO=false`), and,
+//!   for `sessions:write`, only after the user ticks a high-privilege
+//!   acknowledgement. Session grants rotate refresh tokens with replay
+//!   detection, idle out after 14 days, end after 30, and mint 15-minute
+//!   access tokens that carry the grant id (`gid`) api-rs re-checks live.
 //!
 //! Responses keep the Console endpoint's wire contract: identical metadata,
 //! redirect errors, consent form fields, JSON error messages, and
@@ -13,7 +26,7 @@ use axum::{
     extract::{OriginalUri, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE},
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE},
     },
     response::{IntoResponse, Response},
 };
@@ -21,11 +34,15 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use centaur_console_db::{
     ConsoleUser, ConsoleUserStatus,
     areas::auth_pages::{
-        DEFAULT_GRANT_TYPES, DEFAULT_RESPONSE_TYPES, DEFAULT_SCOPES, McpClient, NewMcpClient,
-        allowed_redirect_uri, consume_authorization_code, create_authorization_code,
-        create_mcp_client, create_refresh_token, find_mcp_client, find_usable_authorization_code,
-        find_usable_refresh_token, principal_foreign_id, provision_user_principal,
-        revoke_refresh_tokens_for_user, rotate_refresh_token, touch_mcp_client_last_used,
+        DEFAULT_GRANT_TYPES, DEFAULT_RESPONSE_TYPES, DEFAULT_SCOPES, McpClient, NewGrant,
+        NewMcpClient, REFRESH_TOKEN_TTL_SECONDS, RevokeReason, RotateOutcome, SESSION_SCOPES,
+        allowed_redirect_uri, consume_authorization_code, create_authorization_code, create_grant,
+        create_mcp_client, create_refresh_token, find_grant, find_mcp_client,
+        find_refresh_token_by_hash, find_usable_authorization_code, is_session_scope,
+        principal_foreign_id, provision_user_principal, requests_session_scope, revoke_grant,
+        revoke_refresh_tokens_for_user, rotate_refresh_token, session_access_token_ttl_seconds,
+        session_grant_max_seconds, session_refresh_idle_seconds, strict_https_redirect_uri,
+        touch_mcp_client_last_used,
     },
     find_console_user,
     model::{self, ConsoleModel},
@@ -50,9 +67,15 @@ use crate::{
         request::{ConsoleBody, ConsoleForm, ConsoleQuery},
     },
     console_session::ConsoleSessionConfig,
+    mcp::{
+        session_oauth_enabled, session_oauth_require_sso, session_resource_url,
+        verify_console_user_jwt,
+    },
 };
 
 const ACCESS_TOKEN_TTL_SECONDS: i64 = 60 * 60;
+/// The client authentication methods the token and revocation endpoints take.
+const CLIENT_AUTH_METHODS: [&str; 2] = ["none", "client_secret_basic"];
 
 /// `POST /mcp/oauth/register`: RFC 7591 client metadata as a JSON body.
 ///
@@ -146,15 +169,22 @@ pub(super) struct AuthorizationParams {
     code_challenge_method: Option<String>,
     #[serde(default)]
     decision: Option<String>,
+    /// The consent form's high-privilege checkbox: `yes` when ticked.
+    #[serde(default)]
+    acknowledge_high_privilege: Option<String>,
 }
 
-/// `POST /mcp/oauth/token`: RFC 6749 token request, either grant type.
+/// `POST /mcp/oauth/token`: RFC 6749 token request, either grant type. A
+/// confidential client authenticates with HTTP Basic or, alternatively, a form
+/// `client_secret`; a public client sends only `client_id`.
 #[derive(Debug, Deserialize)]
 pub(super) struct TokenRequest {
     #[serde(default)]
     grant_type: Option<String>,
     #[serde(default)]
     client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
     #[serde(default)]
     code: Option<String>,
     #[serde(default)]
@@ -165,6 +195,20 @@ pub(super) struct TokenRequest {
     refresh_token: Option<String>,
 }
 
+/// `POST /mcp/oauth/revoke`: RFC 7009. The client authenticates as at the
+/// token endpoint.
+#[derive(Debug, Deserialize)]
+pub(super) struct RevokeRequest {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    token_type_hint: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
 /// GET /.well-known/oauth-authorization-server and openid-configuration.
 pub(super) async fn metadata(State(state): State<AppState>, _headers: HeaderMap) -> Response {
     let base = public_base_url(console_config(&state));
@@ -173,11 +217,15 @@ pub(super) async fn metadata(State(state): State<AppState>, _headers: HeaderMap)
             authorization_endpoint: absolute_url(&base, "/mcp/oauth/authorize"),
             token_endpoint: absolute_url(&base, "/mcp/oauth/token"),
             registration_endpoint: absolute_url(&base, "/mcp/oauth/register"),
+            revocation_endpoint: absolute_url(&base, "/mcp/oauth/revoke"),
             issuer: base,
             response_types_supported: DEFAULT_RESPONSE_TYPES,
             grant_types_supported: DEFAULT_GRANT_TYPES,
             code_challenge_methods_supported: ["S256"],
-            token_endpoint_auth_methods_supported: ["none"],
+            token_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS,
+            revocation_endpoint_auth_methods_supported: CLIENT_AUTH_METHODS,
+            // Session scopes are not advertised: only admin-registered clients
+            // can use them, and those learn them from their registration.
             scopes_supported: DEFAULT_SCOPES,
             resource_parameter_supported: true,
         })
@@ -192,10 +240,12 @@ struct MetadataPayload {
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: String,
+    revocation_endpoint: String,
     response_types_supported: [&'static str; 1],
     grant_types_supported: [&'static str; 2],
     code_challenge_methods_supported: [&'static str; 1],
-    token_endpoint_auth_methods_supported: [&'static str; 1],
+    token_endpoint_auth_methods_supported: [&'static str; 2],
+    revocation_endpoint_auth_methods_supported: [&'static str; 2],
     scopes_supported: [&'static str; 1],
     resource_parameter_supported: bool,
 }
@@ -323,15 +373,19 @@ pub(super) async fn authorize_page(
         Ok(authorization) => authorization,
         Err(response) => return response,
     };
+    if let Err(response) = require_sso_for_session_scopes(&config, &headers, &authorization) {
+        return response;
+    }
     let form_fields = authorization.hidden_fields();
-    let html = consent_html(
-        &authorization.client.name,
-        &redirect_host(&authorization.redirect_uri),
-        &authorization.resource,
-        &authorization.scopes.join(" "),
-        &user.email,
-        &form_fields,
-    );
+    let html = consent_html(&ConsentView {
+        client_name: &authorization.client.name,
+        redirect_host: &redirect_host(&authorization.redirect_uri),
+        resource: &authorization.resource,
+        scopes: &authorization.scopes,
+        email: &user.email,
+        admin_registered: authorization.client.is_admin_registered(),
+        form_fields: &form_fields,
+    });
     html_page(StatusCode::OK, html)
 }
 
@@ -360,6 +414,9 @@ pub(super) async fn approve(
         Ok(authorization) => authorization,
         Err(response) => return response,
     };
+    if let Err(response) = require_sso_for_session_scopes(&config, &headers, &authorization) {
+        return response;
+    }
     if params.decision.as_deref() != Some("approve") {
         return authorization_redirect(
             &authorization.client,
@@ -368,6 +425,10 @@ pub(super) async fn approve(
             "access_denied",
             "The user denied the authorization request.",
         );
+    }
+    if authorization.high_privilege() && params.acknowledge_high_privilege.as_deref() != Some("yes")
+    {
+        return acknowledgement_required();
     }
 
     let principal = match provision_user_principal(&pool, &user).await {
@@ -396,7 +457,51 @@ pub(super) async fn approve(
     if let Err(error) = touch_mcp_client_last_used(&pool, authorization.client.id).await {
         return ConsoleError::internal(error).into_response();
     }
+    if authorization.session {
+        tracing::info!(
+            client_id = %authorization.client.public_client_id(),
+            user_id = %model::User::oid(user.id),
+            scope = %authorization.scopes.join(" "),
+            "session OAuth consent granted"
+        );
+    }
     success_redirect(&authorization.redirect_uri, params.state.as_deref(), &code)
+}
+
+/// Session scopes need a Console session that signed in through SSO, so a
+/// password (or pre-`amr`) session cannot delegate them.
+#[allow(clippy::result_large_err)]
+fn require_sso_for_session_scopes(
+    config: &ConsoleSessionConfig,
+    headers: &HeaderMap,
+    authorization: &Authorization,
+) -> Result<(), Response> {
+    if !authorization.session || !session_oauth_require_sso() {
+        return Ok(());
+    }
+    let signed_in_with_sso = config
+        .session_from_headers(headers)
+        .is_some_and(|session| session.signed_in_with_sso());
+    if signed_in_with_sso {
+        return Ok(());
+    }
+    Err(crate::console::pages::server_error_page(
+        StatusCode::FORBIDDEN,
+        "Single sign-on required",
+        "Connecting an app to your sessions requires signing in with single sign-on. \
+         Sign out, sign back in with your SSO provider, and try again.",
+        Some("/logout"),
+    ))
+}
+
+fn acknowledgement_required() -> Response {
+    crate::console::pages::server_error_page(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Confirmation required",
+        "This app asks for full control of your sessions. Go back, read the warning, \
+         and tick the confirmation box to allow it.",
+        None,
+    )
 }
 
 /// POST /mcp/oauth/token
@@ -433,17 +538,114 @@ pub(super) async fn token(
     no_store(response)
 }
 
+/// The client credentials a token or revocation request presented.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PresentedClient {
+    client_id: String,
+    secret: Option<String>,
+}
+
+/// Reads the client's credentials from HTTP Basic or the form, never both. A
+/// Basic header must carry `client_id:client_secret`, each form-encoded first
+/// (RFC 6749 section 2.3.1); a form `client_id` alongside Basic must match it.
 #[allow(clippy::result_large_err)]
-async fn resolve_grant_client(pool: &sqlx::PgPool, client_id: &str) -> Result<McpClient, Response> {
-    match find_mcp_client(pool, client_id).await {
-        Ok(Some(client)) => Ok(client),
-        Ok(None) => Err(oauth_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_client",
-            "Unknown client.",
-        )),
-        Err(error) => Err(ConsoleError::internal(error).into_response()),
+fn presented_client(
+    headers: &HeaderMap,
+    form_client_id: Option<&str>,
+    form_secret: Option<&str>,
+) -> Result<PresentedClient, Response> {
+    let basic = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic"))
+        .map(|(_, encoded)| encoded.trim());
+    let form_secret = form_secret.filter(|secret| !secret.is_empty());
+    let form_client_id = form_client_id
+        .map(str::trim)
+        .filter(|client_id| !client_id.is_empty());
+    let Some(encoded) = basic else {
+        return Ok(PresentedClient {
+            client_id: form_client_id.unwrap_or_default().to_owned(),
+            secret: form_secret.map(str::to_owned),
+        });
+    };
+    if form_secret.is_some() {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Use one client authentication method.",
+        ));
     }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .ok_or_else(invalid_client)?;
+    let (id, secret) = decoded.split_once(':').ok_or_else(invalid_client)?;
+    let decode = |value: &str| {
+        urlencoding::decode(&value.replace('+', " "))
+            .map(|value| value.into_owned())
+            .map_err(|_| invalid_client())
+    };
+    let (id, secret) = (decode(id)?, decode(secret)?);
+    if form_client_id.is_some_and(|form_id| form_id != id) {
+        return Err(invalid_client());
+    }
+    Ok(PresentedClient {
+        client_id: id,
+        secret: Some(secret),
+    })
+}
+
+/// Authenticates the client of a token or revocation request. A confidential
+/// client must present its secret; a public client must not present one. An
+/// unknown or disabled client, or a wrong secret, is `401 invalid_client`.
+#[allow(clippy::result_large_err)]
+async fn authenticate_client(
+    pool: &sqlx::PgPool,
+    headers: &HeaderMap,
+    form_client_id: Option<&str>,
+    form_secret: Option<&str>,
+) -> Result<McpClient, Response> {
+    let presented = presented_client(headers, form_client_id, form_secret)?;
+    let client = match find_mcp_client(pool, &presented.client_id).await {
+        Ok(Some(client)) => client,
+        Ok(None) => return Err(invalid_client()),
+        Err(error) => return Err(ConsoleError::internal(error).into_response()),
+    };
+    if client.is_disabled() {
+        return Err(invalid_client());
+    }
+    let authenticated = match (client.is_confidential(), presented.secret.as_deref()) {
+        (true, Some(secret)) => client.verify_secret(secret),
+        (true, None) => false,
+        (false, None) => true,
+        (false, Some(_)) => false,
+    };
+    if !authenticated {
+        tracing::info!(
+            client_id = %client.public_client_id(),
+            "OAuth client authentication failed"
+        );
+        return Err(invalid_client());
+    }
+    Ok(client)
+}
+
+/// `401 invalid_client` with the Basic challenge RFC 6749 section 5.2 requires
+/// when a client may authenticate through the `Authorization` header.
+fn invalid_client() -> Response {
+    let mut response = oauth_error(
+        StatusCode::UNAUTHORIZED,
+        "invalid_client",
+        "Client authentication failed.",
+    );
+    response.headers_mut().insert(
+        WWW_AUTHENTICATE,
+        HeaderValue::from_static(r#"Basic realm="centaur-console", charset="UTF-8""#),
+    );
+    response
 }
 
 #[allow(clippy::result_large_err)]
@@ -459,9 +661,57 @@ async fn active_grant_user(
     }
 }
 
+/// The lifetimes one kind of grant uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GrantLifetimes {
+    /// The grant's absolute cap; `None` is uncapped.
+    grant_max: Option<i64>,
+    refresh_ttl: i64,
+    access_ttl: i64,
+}
+
+impl GrantLifetimes {
+    fn for_resource(session: bool, mcp_access_ttl: i64) -> Self {
+        if session {
+            Self {
+                grant_max: Some(session_grant_max_seconds()),
+                refresh_ttl: session_refresh_idle_seconds(),
+                access_ttl: session_access_token_ttl_seconds(),
+            }
+        } else {
+            Self {
+                grant_max: None,
+                refresh_ttl: REFRESH_TOKEN_TTL_SECONDS,
+                access_ttl: mcp_access_ttl,
+            }
+        }
+    }
+}
+
+/// Whether a code or refresh token is for the session resource.
+fn is_session_grant(resource: &str, scopes: &[String]) -> bool {
+    requests_session_scope(scopes) || session_resource_url().as_deref() == Some(resource)
+}
+
+/// A session grant is refused while the kill switch is off or once its client
+/// may no longer hold session scopes.
+fn session_grant_refusal(client: &McpClient) -> Option<Response> {
+    if !session_oauth_enabled() {
+        return Some(invalid_grant("Session OAuth is disabled."));
+    }
+    if !client.may_hold_session_scopes() {
+        return Some(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unauthorized_client",
+            "This client may not hold session scopes.",
+        ));
+    }
+    None
+}
+
 async fn exchange_authorization_code(
     state: &AppState,
-    _headers: &HeaderMap,
+    headers: &HeaderMap,
     request: &TokenRequest,
     ttl: i64,
 ) -> Response {
@@ -469,8 +719,14 @@ async fn exchange_authorization_code(
         Ok(pool) => pool,
         Err(error) => return error.into_response(),
     };
-    let client_id = request.client_id.clone().unwrap_or_default();
-    let client = match resolve_grant_client(&pool, &client_id).await {
+    let client = match authenticate_client(
+        &pool,
+        headers,
+        request.client_id.as_deref(),
+        request.client_secret.as_deref(),
+    )
+    .await
+    {
         Ok(client) => client,
         Err(response) => return response,
     };
@@ -491,6 +747,10 @@ async fn exchange_authorization_code(
         &request.code_verifier.clone().unwrap_or_default(),
     ) {
         return invalid_grant("PKCE verification failed.");
+    }
+    let session = is_session_grant(&code.resource, &code.scopes);
+    if session && let Some(refusal) = session_grant_refusal(&client) {
+        return refusal;
     }
     let user = match active_grant_user(
         &pool,
@@ -515,17 +775,28 @@ async fn exchange_authorization_code(
         }
         return invalid_grant("User account is not active.");
     }
-    let refresh = match create_refresh_token(
-        &pool,
-        client.id,
-        user.id,
-        code.principal_id,
-        &code.resource,
-        &code.scopes,
-    )
-    .await
-    {
-        Ok(refresh) => refresh,
+    let lifetimes = GrantLifetimes::for_resource(session, ttl);
+    let issued = async {
+        let mut tx = pool.begin().await?;
+        let grant_id = create_grant(
+            &mut tx,
+            &NewGrant {
+                client_id: client.id,
+                user_id: user.id,
+                principal_id: code.principal_id,
+                resource: &code.resource,
+                scopes: &code.scopes,
+                max_lifetime_seconds: lifetimes.grant_max,
+            },
+        )
+        .await?;
+        let (_, refresh) = create_refresh_token(&mut tx, grant_id, lifetimes.refresh_ttl).await?;
+        tx.commit().await?;
+        Ok::<_, centaur_console_db::Error>((grant_id, refresh))
+    }
+    .await;
+    let (grant_id, refresh) = match issued {
+        Ok(issued) => issued,
         Err(error) => return ConsoleError::internal(error).into_response(),
     };
     if let Err(error) = touch_mcp_client_last_used(&pool, client.id).await {
@@ -534,22 +805,23 @@ async fn exchange_authorization_code(
     render_token_response(
         &pool,
         Grant {
+            id: grant_id,
             client: &client,
             user: &user,
             principal_id: code.principal_id,
             resource: &code.resource,
             scopes: &code.scopes,
             refresh_token: &refresh,
+            access_ttl: access_ttl_within_grant(lifetimes.access_ttl, lifetimes.grant_max),
         },
         console_config(state),
-        ttl,
     )
     .await
 }
 
 async fn exchange_refresh_token(
     state: &AppState,
-    _headers: &HeaderMap,
+    headers: &HeaderMap,
     request: &TokenRequest,
     ttl: i64,
 ) -> Response {
@@ -557,19 +829,29 @@ async fn exchange_refresh_token(
         Ok(pool) => pool,
         Err(error) => return error.into_response(),
     };
-    let client_id = request.client_id.clone().unwrap_or_default();
-    let client = match resolve_grant_client(&pool, &client_id).await {
+    let client = match authenticate_client(
+        &pool,
+        headers,
+        request.client_id.as_deref(),
+        request.client_secret.as_deref(),
+    )
+    .await
+    {
         Ok(client) => client,
         Err(response) => return response,
     };
     let refresh_value = request.refresh_token.clone().unwrap_or_default();
-    let refresh = match find_usable_refresh_token(&pool, &refresh_value).await {
+    let refresh = match find_refresh_token_by_hash(&pool, &refresh_value).await {
         Ok(Some(refresh)) => refresh,
         Ok(None) => return invalid_grant("Refresh token is invalid or expired."),
         Err(error) => return ConsoleError::internal(error).into_response(),
     };
     if refresh.client_id != client.id {
         return invalid_grant("Refresh token was not issued to this client.");
+    }
+    let session = is_session_grant(&refresh.resource, &refresh.scopes);
+    if session && let Some(refusal) = session_grant_refusal(&client) {
+        return refusal;
     }
     let user = match active_grant_user(
         &pool,
@@ -587,19 +869,21 @@ async fn exchange_refresh_token(
         }
         return invalid_grant("User account is not active.");
     }
-    let rotated = match rotate_refresh_token(
-        &pool,
-        refresh.id,
-        client.id,
-        user.id,
-        refresh.principal_id,
-        &refresh.resource,
-        &refresh.scopes,
-    )
-    .await
-    {
-        Ok(Some(token)) => token,
-        Ok(None) => return invalid_grant("Refresh token is invalid or expired."),
+    let lifetimes = GrantLifetimes::for_resource(session, ttl);
+    let rotated = match rotate_refresh_token(&pool, refresh.id, lifetimes.refresh_ttl).await {
+        Ok(RotateOutcome::Rotated { refresh_token }) => refresh_token,
+        Ok(RotateOutcome::Replayed { grant_id }) => {
+            // A rotated token came back: either the client retried or someone
+            // else holds a copy. The whole family is revoked either way.
+            tracing::warn!(
+                grant_id = %model::McpOauthGrant::oid(grant_id),
+                client_id = %client.public_client_id(),
+                user_id = %model::User::oid(refresh.user_id),
+                "refresh token replay detected; revoked the grant"
+            );
+            return invalid_grant("Refresh token is invalid or expired.");
+        }
+        Ok(RotateOutcome::Invalid) => return invalid_grant("Refresh token is invalid or expired."),
         Err(error) => return ConsoleError::internal(error).into_response(),
     };
     if let Err(error) = touch_mcp_client_last_used(&pool, client.id).await {
@@ -608,26 +892,145 @@ async fn exchange_refresh_token(
     render_token_response(
         &pool,
         Grant {
+            id: refresh.grant_id,
             client: &client,
             user: &user,
             principal_id: refresh.principal_id,
             resource: &refresh.resource,
             scopes: &refresh.scopes,
             refresh_token: &rotated,
+            access_ttl: access_ttl_within_grant(
+                lifetimes.access_ttl,
+                refresh.grant_remaining_seconds,
+            ),
         },
         console_config(state),
-        ttl,
     )
     .await
 }
 
+/// An access token never outlives its grant's absolute cap.
+fn access_ttl_within_grant(ttl: i64, grant_remaining_seconds: Option<i64>) -> i64 {
+    match grant_remaining_seconds {
+        Some(remaining) => ttl.min(remaining.max(1)),
+        None => ttl,
+    }
+}
+
+/// POST /mcp/oauth/revoke (RFC 7009).
+///
+/// Revokes the grant behind a refresh token or a Console access token (by its
+/// `gid` claim), when that grant belongs to the authenticated client. Every
+/// outcome other than failed client authentication or a missing `token` is
+/// `200 {}`, so the endpoint does not reveal whether a token existed.
+pub(super) async fn revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConsoleForm(request): ConsoleForm<RevokeRequest>,
+) -> Response {
+    let pool = match state.console_session_db() {
+        Ok(pool) => pool,
+        Err(error) => return no_store(error.into_response()),
+    };
+    let client = match authenticate_client(
+        &pool,
+        &headers,
+        request.client_id.as_deref(),
+        request.client_secret.as_deref(),
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(response) => return no_store(response),
+    };
+    let Some(token) = request.token.as_deref().filter(|token| !token.is_empty()) else {
+        return no_store(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "token is required.",
+        ));
+    };
+    let grant_id = match grant_named_by(&pool, token, request.token_type_hint.as_deref()).await {
+        Ok(grant_id) => grant_id,
+        Err(error) => return no_store(ConsoleError::internal(error).into_response()),
+    };
+    if let Some((grant_id, grant_client_id)) = grant_id {
+        if grant_client_id == client.id {
+            match revoke_grant(&pool, grant_id, RevokeReason::Client, None).await {
+                Ok(true) => tracing::info!(
+                    grant_id = %model::McpOauthGrant::oid(grant_id),
+                    client_id = %client.public_client_id(),
+                    "OAuth grant revoked by its client"
+                ),
+                Ok(false) => {}
+                Err(error) => return no_store(ConsoleError::internal(error).into_response()),
+            }
+        } else {
+            tracing::info!(
+                client_id = %client.public_client_id(),
+                "client tried to revoke another client's token; ignored"
+            );
+        }
+    }
+    no_store(server_page(
+        axum::Json(serde_json::json!({})).into_response(),
+    ))
+}
+
+/// The `(grant id, client id)` a revocation request's token names: a refresh
+/// token by its digest, or a verified Console access token by its `gid`. The
+/// hint only orders the lookups.
+async fn grant_named_by(
+    pool: &sqlx::PgPool,
+    token: &str,
+    hint: Option<&str>,
+) -> Result<Option<(i64, i64)>, centaur_console_db::Error> {
+    let looks_like_jwt = token.matches('.').count() == 2;
+    let access_first = hint == Some("access_token") || (hint.is_none() && looks_like_jwt);
+    let by_access_token = || async {
+        if !looks_like_jwt {
+            return Ok(None);
+        }
+        let Ok(Some(claims)) = verify_console_user_jwt(token) else {
+            return Ok(None);
+        };
+        let (Some(grant_id), Some(client_id)) = (claims.grant_id(), claims.client_id()) else {
+            return Ok(None);
+        };
+        Ok(find_grant(pool, grant_id)
+            .await?
+            .filter(|grant| grant.client_id == client_id)
+            .map(|grant| (grant.id, grant.client_id)))
+    };
+    let by_refresh_token = || async {
+        Ok::<_, centaur_console_db::Error>(
+            find_refresh_token_by_hash(pool, token)
+                .await?
+                .map(|refresh| (refresh.grant_id, refresh.client_id)),
+        )
+    };
+    if access_first {
+        if let Some(found) = by_access_token().await? {
+            return Ok(Some(found));
+        }
+        by_refresh_token().await
+    } else {
+        if let Some(found) = by_refresh_token().await? {
+            return Ok(Some(found));
+        }
+        by_access_token().await
+    }
+}
+
 struct Grant<'a> {
+    id: i64,
     client: &'a McpClient,
     user: &'a ConsoleUser,
     principal_id: i64,
     resource: &'a str,
     scopes: &'a [String],
     refresh_token: &'a str,
+    access_ttl: i64,
 }
 
 #[allow(clippy::result_large_err)]
@@ -648,13 +1051,13 @@ async fn render_token_response(
     pool: &sqlx::PgPool,
     grant: Grant<'_>,
     config: &ConsoleSessionConfig,
-    ttl: i64,
 ) -> Response {
     let secret = match jwt_signing_secret() {
         Ok(secret) => secret,
         Err(response) => return response,
     };
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let ttl = grant.access_ttl;
     let scope = grant.scopes.join(" ");
     let foreign_id = match principal_foreign_id(pool, grant.principal_id).await {
         Ok(Some(foreign_id)) => foreign_id,
@@ -672,6 +1075,7 @@ async fn render_token_response(
         jti: format!("mcpjwt_{}", random_hex(16)),
         scope: &scope,
         client_id: grant.client.public_client_id(),
+        gid: model::McpOauthGrant::oid(grant.id),
         principal_id: model::Principal::oid(grant.principal_id),
         principal_foreign_id: foreign_id,
         email: &grant.user.email,
@@ -714,6 +1118,9 @@ struct AccessTokenClaims<'a> {
     jti: String,
     scope: &'a str,
     client_id: String,
+    /// The grant (`mog_...`): api-rs re-checks it on every session request and
+    /// the revocation endpoint revokes it.
+    gid: String,
     principal_id: String,
     principal_foreign_id: String,
     email: &'a str,
@@ -763,6 +1170,8 @@ struct Authorization {
     scopes: Vec<String>,
     code_challenge: String,
     state: Option<String>,
+    /// Whether the request is for session scopes.
+    session: bool,
 }
 
 impl Authorization {
@@ -777,6 +1186,11 @@ impl Authorization {
             ("code_challenge".to_owned(), self.code_challenge.clone()),
             ("code_challenge_method".to_owned(), "S256".to_owned()),
         ]
+    }
+
+    /// Whether consent needs the high-privilege acknowledgement.
+    fn high_privilege(&self) -> bool {
+        self.scopes.iter().any(|scope| scope == "sessions:write")
     }
 }
 
@@ -795,8 +1209,8 @@ async fn validate_authorization(
 ) -> Result<Authorization, Response> {
     let client_id = params.client_id.clone().unwrap_or_default();
     let client = match find_mcp_client(pool, &client_id).await {
-        Ok(Some(client)) => client,
-        Ok(None) => return Err(plain_error("Unknown client.")),
+        Ok(Some(client)) if !client.is_disabled() => client,
+        Ok(_) => return Err(plain_error("Unknown client.")),
         Err(error) => return Err(ConsoleError::internal(error).into_response()),
     };
     let redirect_uri = params.redirect_uri.clone().unwrap_or_default();
@@ -838,29 +1252,75 @@ async fn validate_authorization(
         ));
     }
     let scopes = normalize_scope_param(params.scope.clone(), &DEFAULT_SCOPES);
-    let unsupported: Vec<&str> = scopes
-        .iter()
-        .filter(|scope| !DEFAULT_SCOPES.contains(&scope.as_str()))
-        .map(String::as_str)
-        .collect();
-    if !unsupported.is_empty() {
-        return Err(authorization_redirect(
+    let session = scopes.iter().any(|scope| is_session_scope(scope));
+    let redirect_error = |error: &str, description: &str| {
+        authorization_redirect(
             &client,
             &redirect_uri,
             params.state.as_deref(),
-            "invalid_scope",
-            &format!("Unsupported scope: {}.", unsupported.join(" ")),
-        ));
+            error,
+            description,
+        )
+    };
+    if session {
+        if !session_oauth_enabled() {
+            return Err(redirect_error(
+                "invalid_scope",
+                "Session OAuth is disabled.",
+            ));
+        }
+        if !client.may_hold_session_scopes() {
+            return Err(redirect_error(
+                "unauthorized_client",
+                "This client may not request session scopes.",
+            ));
+        }
+        // Session scopes are never mixed with any other scope, and a client
+        // gets only the session scopes an admin registered it for.
+        let outside: Vec<&str> = scopes
+            .iter()
+            .filter(|scope| {
+                !SESSION_SCOPES.contains(&scope.as_str()) || !client.scopes.contains(scope)
+            })
+            .map(String::as_str)
+            .collect();
+        if !outside.is_empty() {
+            return Err(redirect_error(
+                "invalid_scope",
+                &format!("Unsupported scope: {}.", outside.join(" ")),
+            ));
+        }
+        // `redirect_uri_allowed` already matched a registered URI exactly; a
+        // session grant additionally never leaves `https://`.
+        if !strict_https_redirect_uri(&redirect_uri) {
+            return Err(redirect_error(
+                "invalid_request",
+                "Session scopes require an https redirect_uri.",
+            ));
+        }
+    } else {
+        let unsupported: Vec<&str> = scopes
+            .iter()
+            .filter(|scope| !DEFAULT_SCOPES.contains(&scope.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !unsupported.is_empty() {
+            return Err(redirect_error(
+                "invalid_scope",
+                &format!("Unsupported scope: {}.", unsupported.join(" ")),
+            ));
+        }
     }
-    let resource = match resolve_requested_resource(params.resource.as_deref()) {
+    let resource = match resolve_requested_resource(params.resource.as_deref(), session) {
         Some(resource) => resource,
         None => {
-            return Err(authorization_redirect(
-                &client,
-                &redirect_uri,
-                params.state.as_deref(),
+            return Err(redirect_error(
                 "invalid_target",
-                "resource is required.",
+                if session {
+                    "resource must be the session API resource."
+                } else {
+                    "resource is required."
+                },
             ));
         }
     };
@@ -871,6 +1331,7 @@ async fn validate_authorization(
         scopes,
         code_challenge,
         state: params.state.clone(),
+        session,
     })
 }
 
@@ -1006,7 +1467,14 @@ fn pkce_valid(challenge: &str, verifier: &str) -> bool {
     actual.as_bytes().ct_eq(challenge.as_bytes()).unwrap_u8() == 1
 }
 
-fn resolve_requested_resource(requested: Option<&str>) -> Option<String> {
+/// The resource the grant is for. An `mcp:tools` request may omit it or name
+/// the configured MCP endpoint in any equivalent spelling. A session request
+/// must name the session resource exactly: no default, no normalization.
+fn resolve_requested_resource(requested: Option<&str>, session: bool) -> Option<String> {
+    if session {
+        let expected = session_resource_url()?;
+        return (requested == Some(expected.as_str())).then_some(expected);
+    }
     let configured = normalize_mcp_resource_url(&configured_mcp_resource_url()?)?;
     // Blank values defer to the configured resource.
     if let Some(requested) = requested.filter(|value| !value.trim().is_empty())
@@ -1048,26 +1516,80 @@ fn redirect_host(value: &str) -> String {
         .unwrap_or_default()
 }
 
-fn consent_html(
-    client_name: &str,
-    redirect_host: &str,
-    resource: &str,
-    scope: &str,
-    email: &str,
-    form_fields: &[(String, String)],
-) -> String {
+/// What the consent page shows.
+struct ConsentView<'a> {
+    client_name: &'a str,
+    redirect_host: &'a str,
+    resource: &'a str,
+    scopes: &'a [String],
+    email: &'a str,
+    admin_registered: bool,
+    form_fields: &'a [(String, String)],
+}
+
+/// The plain-language meaning of a scope on the consent page.
+fn scope_description(scope: &str) -> &'static str {
+    match scope {
+        "mcp:tools" => "Use Centaur tools through MCP as you.",
+        "sessions:read" => "Read your Centaur sessions and follow their live events.",
+        "sessions:write" => {
+            "Start and run your Centaur sessions as you: send messages, run turns, \
+             interrupt them, and release their sandboxes."
+        }
+        _ => "An unrecognized permission.",
+    }
+}
+
+fn consent_html(view: &ConsentView<'_>) -> String {
     let mut fields = String::new();
-    for (name, value) in form_fields {
+    for (name, value) in view.form_fields {
         fields.push_str(&format!(
             "<input type=\"hidden\" name=\"{}\" value=\"{}\">\n",
             escape_html(name),
             escape_html(value)
         ));
     }
+    let mut scopes = String::new();
+    for scope in view.scopes {
+        scopes.push_str(&format!(
+            "        <li>{} <span class=\"oauth-scope-name\">{}</span></li>\n",
+            escape_html(scope_description(scope)),
+            escape_html(scope)
+        ));
+    }
+    let high_privilege = view.scopes.iter().any(|scope| scope == "sessions:write");
+    let warning = if high_privilege {
+        "  <div class=\"oauth-warning\" role=\"alert\">\n\
+    <p class=\"oauth-warning-title\">High-privilege access</p>\n\
+    <p>This app will be able to act as you in Centaur: it can start sessions, send them \
+messages, and run turns with your tools and credentials. Only allow apps you trust. You can \
+revoke access at any time from Connected apps in the Console.</p>\n\
+  </div>\n"
+    } else {
+        ""
+    };
+    let acknowledge = if high_privilege {
+        "    <label class=\"oauth-acknowledge\">\n\
+      <input type=\"checkbox\" name=\"acknowledge_high_privilege\" value=\"yes\" required>\n\
+      <span>I understand this app can act as me in Centaur.</span>\n\
+    </label>\n"
+    } else {
+        ""
+    };
+    let registered = if view.admin_registered {
+        "\n    <p class=\"oauth-client-host\">Registered by a Console administrator.</p>"
+    } else {
+        ""
+    };
+    let subtitle = if view.resource.ends_with("/api/session") {
+        "Authorize access to your sessions."
+    } else {
+        "Authorize MCP access."
+    };
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\">\n\
     <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-    <title>Authorize MCP Client · Centaur Console</title>\n\
+    <title>Authorize App · Centaur Console</title>\n\
     <meta name=\"color-scheme\" content=\"dark light\">\n\
     <meta name=\"theme-color\" content=\"#0a0a0c\" media=\"(prefers-color-scheme: dark)\">\n\
     <meta name=\"theme-color\" content=\"#ffffff\" media=\"(prefers-color-scheme: light)\">\n\
@@ -1075,27 +1597,27 @@ fn consent_html(
     <link rel=\"stylesheet\" href=\"{css}\">\n  </head>\n\n  <body>\n\
     <main class=\"oauth-main\">\n      <div class=\"oauth-column\">\n\
 <div class=\"oauth-header\">\n  <img src=\"{logo}\" alt=\"Centaur\" class=\"oauth-logo\" width=\"497\" height=\"127\">\n\
-  <p class=\"oauth-subtitle\">Authorize MCP access.</p>\n</div>\n\n\
+  <p class=\"oauth-subtitle\">{subtitle}</p>\n</div>\n\n\
 <section class=\"oauth-card\" aria-labelledby=\"oauth-client-name\">\n  <div>\n\
     <h1 id=\"oauth-client-name\" class=\"oauth-client-name\">{client}</h1>\n\
-    <p class=\"oauth-client-host\">{host}</p>\n  </div>\n\n\
-  <dl class=\"oauth-details\">\n    <div>\n      <dt>Resource</dt>\n      <dd>{resource}</dd>\n    </div>\n\
-    <div>\n      <dt>Scope</dt>\n      <dd>{scope}</dd>\n    </div>\n\
+    <p class=\"oauth-client-host\">{host}</p>{registered}\n  </div>\n\n\
+  <dl class=\"oauth-details\">\n    <div>\n      <dt>This app will be able to</dt>\n      <dd>\n\
+      <ul class=\"oauth-scope-list\">\n{scopes}      </ul>\n      </dd>\n    </div>\n\
+    <div>\n      <dt>Resource</dt>\n      <dd>{resource}</dd>\n    </div>\n\
     <div>\n      <dt>Signed in as</dt>\n      <dd>{email}</dd>\n    </div>\n  </dl>\n\n\
+{warning}\
   <form class=\"oauth-form\" action=\"/mcp/oauth/authorize\" accept-charset=\"UTF-8\" method=\"post\">\n\
-{fields}\n    <div class=\"oauth-actions\">\n\
-      <button type=\"submit\" name=\"decision\" value=\"deny\" class=\"oauth-button oauth-button-outline\">Deny</button>\n\
+{fields}{acknowledge}\n    <div class=\"oauth-actions\">\n\
+      <button type=\"submit\" name=\"decision\" value=\"deny\" class=\"oauth-button oauth-button-outline\" formnovalidate>Deny</button>\n\
       <button type=\"submit\" name=\"decision\" value=\"approve\" class=\"oauth-button oauth-button-primary\">Allow</button>\n\
     </div>\n  </form>\n</section>\n\
       </div>\n    </main>\n  </body>\n</html>\n",
         css = asset_path("oauth.css"),
         logo = asset_path("centaur-lockup-white.svg"),
-        client = escape_html(client_name),
-        host = escape_html(redirect_host),
-        resource = escape_html(resource),
-        scope = escape_html(scope),
-        email = escape_html(email),
-        fields = fields,
+        client = escape_html(view.client_name),
+        host = escape_html(view.redirect_host),
+        resource = escape_html(view.resource),
+        email = escape_html(view.email),
     )
 }
 
@@ -1226,11 +1748,8 @@ mod tests {
         let response = authorization_redirect(
             &McpClient {
                 id: 1,
-                name: String::new(),
                 redirect_uris: vec!["http://127.0.0.1/cb?z=9&a=1".to_owned()],
-                grant_types: Vec::new(),
-                response_types: Vec::new(),
-                scopes: Vec::new(),
+                ..McpClient::default()
             },
             "http://127.0.0.1/cb?z=9&a=1",
             Some("state value"),
@@ -1274,19 +1793,134 @@ mod tests {
         assert!(!origin_valid(&cross_origin, &config));
     }
 
+    fn consent(scopes: &[&str], resource: &str) -> String {
+        let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+        consent_html(&ConsentView {
+            client_name: "Client <b>",
+            redirect_host: "client.example",
+            resource,
+            scopes: &scopes,
+            email: "operator@example.test",
+            admin_registered: false,
+            form_fields: &[("response_type".to_owned(), "code".to_owned())],
+        })
+    }
+
     #[test]
     fn consent_form_carries_the_authorization_fields() {
-        let html = consent_html(
-            "Client",
-            "client.example",
-            "https://console.example/mcp",
-            "mcp:tools",
-            "operator@example.test",
-            &[("response_type".to_owned(), "code".to_owned())],
-        );
+        let html = consent(&["mcp:tools"], "https://console.example/mcp");
         assert!(html.contains("action=\"/mcp/oauth/authorize\""));
         assert!(html.contains("name=\"response_type\" value=\"code\""));
         assert!(html.contains("name=\"decision\" value=\"deny\""));
         assert!(html.contains("name=\"decision\" value=\"approve\""));
+        assert!(html.contains("Client &lt;b&gt;"));
+        assert!(html.contains("Use Centaur tools through MCP as you."));
+        // A low-privilege request has no warning and no acknowledgement.
+        assert!(!html.contains("role=\"alert\""));
+        assert!(!html.contains("acknowledge_high_privilege"));
+    }
+
+    #[test]
+    fn consent_for_sessions_write_warns_and_requires_an_acknowledgement() {
+        let html = consent(
+            &["sessions:read", "sessions:write"],
+            "https://api.example.test/api/session",
+        );
+        assert!(html.contains("class=\"oauth-warning\" role=\"alert\""));
+        assert!(html.contains("High-privilege access"));
+        assert!(html.contains(
+            "<input type=\"checkbox\" name=\"acknowledge_high_privilege\" value=\"yes\" required>"
+        ));
+        assert!(html.contains("Read your Centaur sessions and follow their live events."));
+        assert!(html.contains("Start and run your Centaur sessions as you"));
+        assert!(html.contains("Authorize access to your sessions."));
+        // Denying never needs the box ticked.
+        assert!(
+            html.contains(
+                "value=\"deny\" class=\"oauth-button oauth-button-outline\" formnovalidate"
+            )
+        );
+
+        let read_only = consent(&["sessions:read"], "https://api.example.test/api/session");
+        assert!(!read_only.contains("role=\"alert\""));
+        assert!(!read_only.contains("acknowledge_high_privilege"));
+    }
+
+    fn basic(id: &str, secret: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}"));
+        headers.insert(AUTHORIZATION, format!("Basic {encoded}").parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn client_credentials_come_from_basic_or_the_form_but_not_both() {
+        assert_eq!(
+            presented_client(&basic("moc_x", "mcpcs_s%3Acret"), None, None).unwrap(),
+            PresentedClient {
+                client_id: "moc_x".to_owned(),
+                secret: Some("mcpcs_s:cret".to_owned()),
+            }
+        );
+        assert_eq!(
+            presented_client(&HeaderMap::new(), Some("moc_x"), Some("mcpcs_secret")).unwrap(),
+            PresentedClient {
+                client_id: "moc_x".to_owned(),
+                secret: Some("mcpcs_secret".to_owned()),
+            }
+        );
+        assert_eq!(
+            presented_client(&HeaderMap::new(), Some("moc_x"), None).unwrap(),
+            PresentedClient {
+                client_id: "moc_x".to_owned(),
+                secret: None,
+            }
+        );
+        let both = presented_client(&basic("moc_x", "s"), None, Some("s")).unwrap_err();
+        assert_eq!(both.status(), StatusCode::BAD_REQUEST);
+        let mismatched = presented_client(&basic("moc_x", "s"), Some("moc_y"), None).unwrap_err();
+        assert_eq!(mismatched.status(), StatusCode::UNAUTHORIZED);
+        assert!(mismatched.headers().contains_key(WWW_AUTHENTICATE));
+        let mut garbage = HeaderMap::new();
+        garbage.insert(AUTHORIZATION, "Basic !!!".parse().unwrap());
+        assert_eq!(
+            presented_client(&garbage, None, None).unwrap_err().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn session_resources_must_match_exactly() {
+        let _guard = crate::mcp::MCP_ENV_LOCK.lock().unwrap();
+        // SAFETY: the lock serializes this test's process-environment mutation.
+        unsafe { std::env::set_var("CENTAUR_MCP_PUBLIC_URL", "https://api.example.test/mcp") };
+        assert_eq!(
+            resolve_requested_resource(Some("https://api.example.test/api/session"), true),
+            Some("https://api.example.test/api/session".to_owned())
+        );
+        for refused in [
+            None,
+            Some(""),
+            Some("https://api.example.test/api/session/"),
+            Some("https://API.example.test/api/session"),
+            Some("https://api.example.test/mcp"),
+            Some("https://api.example.test/api/session#x"),
+        ] {
+            assert_eq!(
+                resolve_requested_resource(refused, true),
+                None,
+                "{refused:?}"
+            );
+        }
+        // SAFETY: see above.
+        unsafe { std::env::remove_var("CENTAUR_MCP_PUBLIC_URL") };
+    }
+
+    #[test]
+    fn access_tokens_never_outlive_their_grant() {
+        assert_eq!(access_ttl_within_grant(900, None), 900);
+        assert_eq!(access_ttl_within_grant(900, Some(30 * 24 * 3600)), 900);
+        assert_eq!(access_ttl_within_grant(900, Some(120)), 120);
+        assert_eq!(access_ttl_within_grant(900, Some(-5)), 1);
     }
 }

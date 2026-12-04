@@ -198,7 +198,7 @@ struct StatePayload {
 
 fn encode_state(config: &ConsoleSessionConfig, payload: &StatePayload) -> Option<String> {
     let json = serde_json::to_string(payload).ok()?;
-    let mut session = ConsoleSession::signed_in(payload.user_id);
+    let mut session = ConsoleSession::state_envelope(payload.user_id);
     session.set_return_to(json);
     config.cookie().encode(&session)
 }

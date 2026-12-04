@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
+import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 
 import { ErrorAlert } from "@/components/alerts";
@@ -14,9 +15,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCaption, TableCell, TableRow } from "@/components/ui/table";
 import { errorMessage } from "@/lib/api";
+import { cn } from "@/lib/utils";
 import { useSubmit } from "@/lib/use-submit";
 
 import { runUserAction, useUsers, type ConsoleUser, type UserAction } from "../api";
+import { OauthGrantsSection } from "../sections/OauthGrantsSection";
 
 const SUCCESS: Record<UserAction, (user: ConsoleUser) => string> = {
   approve: (user) => `Approved ${user.email}.`,
@@ -32,6 +35,58 @@ export default function UsersPageRoute() {
     <RequireAccess allowed={(me) => me.nav.users}>
       <UsersPage />
     </RequireAccess>
+  );
+}
+
+type UsersTab = "users" | "oauth_grants";
+
+const USERS_TABS: { id: UsersTab; label: string; to: string }[] = [
+  { id: "users", label: "Users", to: "/console/users" },
+  { id: "oauth_grants", label: "OAuth grants", to: "/console/users?tab=oauth_grants" },
+];
+
+function UsersTabs({ tab }: { tab: UsersTab }) {
+  return (
+    <nav
+      aria-label="User sections"
+      className="mb-6 inline-flex h-9 w-max max-w-full items-center overflow-x-auto rounded-lg bg-muted p-[3px] text-muted-foreground"
+    >
+      {USERS_TABS.map((item) => (
+        <Link
+          key={item.id}
+          to={item.to}
+          aria-current={item.id === tab ? "page" : undefined}
+          className={cn(
+            "inline-flex h-full flex-none items-center rounded-md border border-transparent px-3 text-sm font-medium whitespace-nowrap transition-[color,box-shadow] outline-none hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
+            item.id === tab && "bg-background text-foreground shadow-sm dark:border-input dark:bg-input/30",
+          )}
+        >
+          {item.label}
+        </Link>
+      ))}
+    </nav>
+  );
+}
+
+function UsersPage() {
+  const [searchParams] = useSearchParams();
+  const tab: UsersTab = searchParams.get("tab") === "oauth_grants" ? "oauth_grants" : "users";
+  return (
+    <>
+      <ControlTabs />
+      <PageHeader title="Users" subtitle="Operator accounts. Approve pending sign-ins, change roles, or disable access." />
+      <UsersTabs tab={tab} />
+      {tab === "oauth_grants" ? (
+        <section aria-label="OAuth grants">
+          <p className="mb-4 text-sm text-muted-foreground">
+            Apps users have authorized to act for them. Revoking a grant stops the app immediately.
+          </p>
+          <OauthGrantsSection inactiveToggle empty="No OAuth grants." />
+        </section>
+      ) : (
+        <UsersList />
+      )}
+    </>
   );
 }
 
@@ -61,7 +116,7 @@ function EmailCell({ user }: { user: ConsoleUser }) {
   );
 }
 
-function UsersPage() {
+function UsersList() {
   const users = useUsers();
   const queryClient = useQueryClient();
   const action = useSubmit((user: ConsoleUser, name: UserAction) => runUserAction(queryClient, user, name));
@@ -149,9 +204,6 @@ function UsersPage() {
 
   return (
     <>
-      <ControlTabs />
-      <PageHeader title="Users" subtitle="Operator accounts. Approve pending sign-ins, change roles, or disable access." />
-
       {users.isError && <ErrorAlert>{errorMessage(users.error)}</ErrorAlert>}
 
       {pending.length > 0 && (

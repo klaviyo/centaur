@@ -11,6 +11,7 @@ mod routes;
 mod scheduled_tasks;
 mod slack_external_teams;
 mod slack_proxy;
+mod stream_access;
 mod swarm_wakes;
 mod tool_discovery;
 pub use swarm_wakes::spawn_swarm_wakes;

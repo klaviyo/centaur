@@ -1,7 +1,9 @@
 import { Link2 } from "lucide-react";
 import { describe, expect, it } from "vitest";
 
+import { features as registeredFeatures } from "@/app/registry";
 import { isActivePath, visibleControlTabs, visibleNav } from "@/app/shell/nav";
+import { isSpaPath } from "@/app/spa-paths";
 import type { FeatureModule } from "@/app/types";
 import { adminMe, operatorMe } from "@/test/utils";
 
@@ -43,5 +45,21 @@ describe("shell navigation", () => {
   it("matches nested paths but not sibling prefixes", () => {
     expect(isActivePath("/console/roles/role_1", ["/console/roles"])).toBe(true);
     expect(isActivePath("/console/rolesx", ["/console/roles"])).toBe(false);
+  });
+
+  it("shows Connected Apps to every active user and OAuth Clients only to admins", () => {
+    const operatorLabels = visibleNav(registeredFeatures, operatorMe()).map((entry) => entry.label);
+    expect(operatorLabels).toContain("Connected Apps");
+    expect(visibleControlTabs(registeredFeatures, operatorMe()).map((tab) => tab.id)).not.toContain("mcp_oauth_clients");
+
+    expect(visibleNav(registeredFeatures, adminMe()).map((entry) => entry.label)).toContain("Connected Apps");
+    expect(visibleControlTabs(registeredFeatures, adminMe()).map((tab) => tab.id)).toContain("mcp_oauth_clients");
+  });
+
+  it("routes the session OAuth pages in the SPA", () => {
+    expect(isSpaPath("/console/connected_apps")).toBe(true);
+    expect(isSpaPath("/console/mcp_oauth_clients")).toBe(true);
+    expect(isSpaPath("/console/mcp_oauth_clients/new")).toBe(true);
+    expect(isSpaPath("/console/mcp_oauth_clients/moc_runner")).toBe(true);
   });
 });
