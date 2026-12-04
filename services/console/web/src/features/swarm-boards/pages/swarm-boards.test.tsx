@@ -505,11 +505,13 @@ describe("Swarm Boards UI", () => {
     const user = userEvent.setup();
     const encoded = encodeURIComponent(SAMPLE_BOARD);
     let expanded = false;
+    const requestedAfterIds: { afterId: number; kind: string | null }[] = [];
 
     mockApi({
       [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
         const afterId = Number(url.searchParams.get("after_id") ?? "0");
         const limit = Number(url.searchParams.get("limit") ?? "100");
+        const kind = url.searchParams.get("kind");
         if (limit === 1) {
           return {
             data: {
@@ -520,6 +522,7 @@ describe("Swarm Boards UI", () => {
             },
           };
         }
+        requestedAfterIds.push({ afterId, kind });
         if (afterId === 0) {
           if (!expanded) {
             return {
@@ -531,7 +534,6 @@ describe("Swarm Boards UI", () => {
               },
             };
           }
-          // After refresh, page 1 now reports has_more: true with events 101-102 and event 105 on page 2.
           return {
             data: {
               ...DETAIL_PAGE_1,
@@ -543,7 +545,6 @@ describe("Swarm Boards UI", () => {
           };
         }
         if (!expanded) {
-          // Empty filtered tail response for non-matching event #103.
           return {
             data: {
               ...DETAIL_PAGE_1,
@@ -581,16 +582,102 @@ describe("Swarm Boards UI", () => {
       me: adminMe(),
     });
 
-    // Wait for initial page 1 (101-102, has_more=false) and automatic empty tail fetch (last_event_id 103).
     expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument());
+    // Explicitly assert the empty tail fetch ran at after_id=102 before expanding.
+    await waitFor(() =>
+      expect(requestedAfterIds.some((req) => req.afterId === 102)).toBe(true),
+    );
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
 
-    // Now more matching events arrive so Refresh reloads page 1 with has_more: true.
     expanded = true;
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     const loadMoreBtn = await screen.findByRole("button", { name: "Load more" });
     await user.click(loadMoreBtn);
     expect(await screen.findByText("Page 2 matching event #105")).toBeInTheDocument();
+    expect(requestedAfterIds.filter((req) => req.afterId === 102).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("does not let a truncated page-1 refetch suppress tail catch-up for later events", async () => {
+    const user = userEvent.setup();
+    const encoded = encodeURIComponent(SAMPLE_BOARD);
+    let phase = 1;
+    const tailCursors: number[] = [];
+
+    mockApi({
+      [`GET /api/v1/console/swarm_boards/${encoded}`]: ({ url }: { url: URL }) => {
+        const afterId = Number(url.searchParams.get("after_id") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "100");
+        if (limit === 1) {
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              event_count: phase === 1 ? 3 : 4,
+              last_event_id: phase === 1 ? 103 : 104,
+              events: DETAIL_PAGE_1.events.slice(0, 1),
+            },
+          };
+        }
+        if (afterId === 0) {
+          // Truncated page 1 reports board-wide last_event_id=104 while only returning through 102.
+          return {
+            data: {
+              ...DETAIL_PAGE_1,
+              last_event_id: phase === 1 ? 103 : 104,
+              page: { after_id: 0, limit: 100, has_more: true, next_after_id: 102 },
+            },
+          };
+        }
+        if (afterId === 102) {
+          return {
+            data: {
+              ...DETAIL_PAGE_2,
+              last_event_id: 103,
+              events: [{ ...DETAIL_PAGE_2.events[0], slack_ts: "1796.103" }],
+              page: { after_id: 102, limit: 100, has_more: false, next_after_id: 103 },
+            },
+          };
+        }
+        tailCursors.push(afterId);
+        return {
+          data: {
+            ...DETAIL_PAGE_2,
+            event_count: 4,
+            last_event_id: 104,
+            events: [
+              {
+                id: 104,
+                kind: "STATUS",
+                item: "Q2",
+                author: "peer:alpha",
+                author_name: "worker-alpha",
+                message: "Event #104 caught up after reconnect",
+                slack_ts: "1796.104",
+              },
+            ],
+            page: { after_id: 103, limit: 100, has_more: false, next_after_id: 104 },
+          },
+        };
+      },
+    });
+
+    const { queryClient } = renderRoute(<SwarmBoardDetailPage />, {
+      path: "/console/swarm_boards/:board",
+      url: `/console/swarm_boards/${encoded}`,
+      me: adminMe(),
+    });
+
+    expect(await screen.findByText("Seed Q1")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(screen.getAllByText(/Investigating/)).toHaveLength(2));
+
+    // Simulate reconnect: truncated page 1 refetches first with board-wide last_event_id=104,
+    // then summary poll arrives. Tail catch-up must still fetch from cursor 103!
+    phase = 2;
+    await queryClient.refetchQueries({ queryKey: ["swarm_boards", "detail", SAMPLE_BOARD, "events"] });
+    await queryClient.refetchQueries({ queryKey: ["swarm_boards", "detail", SAMPLE_BOARD], exact: true });
+
+    expect(await screen.findByText("Event #104 caught up after reconnect")).toBeInTheDocument();
+    expect(tailCursors).toContain(103);
   });
 
   it("renders zero-event boards with spawned peers cleanly in list view", async () => {

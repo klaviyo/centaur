@@ -182,9 +182,11 @@ function SwarmBoardDetailRoute({ board }: { board: string }) {
     : (firstPageData?.page.next_after_id ??
       (events.length > 0 ? (events[events.length - 1]?.id ?? null) : null));
 
+  const firstPageWatermark =
+    firstPageData && !firstPageData.page.has_more ? firstPageData.last_event_id : 0;
   const lastObservedBoardEventId = Math.max(
     activeExtra.lastObservedBoardEventId,
-    firstPageData?.last_event_id ?? 0,
+    firstPageWatermark,
   );
   const summaryLastEventId = summary.data?.last_event_id ?? 0;
 
