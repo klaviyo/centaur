@@ -910,3 +910,70 @@ def test_unreact_is_discoverable() -> None:
     result = CliRunner().invoke(app, ["unreact", "--help"])
     assert result.exit_code == 0
     assert "reactions:write" in result.output
+
+
+def test_edit_calls_client_and_reports_permalink(monkeypatch) -> None:
+    calls = []
+
+    def fake_update_message(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"permalink": "https://example.slack.com/archives/C1234567890/p123000001"}
+
+    monkeypatch.setitem(
+        sys.modules, "slack.client", types.SimpleNamespace(update_message=fake_update_message)
+    )
+    result = CliRunner().invoke(
+        app, ["edit", "C1234567890", "123.000001", "fixed", "--no-attribution"]
+    )
+
+    assert result.exit_code == 0
+    assert calls == [(("C1234567890", "123.000001", "fixed"), {"no_attribution": True})]
+    assert "Message edited" in result.output
+    assert "p123000001" in result.output
+
+
+@pytest.mark.parametrize("deleted", [True, False])
+def test_delete_calls_client_and_reports_result(monkeypatch, deleted) -> None:
+    calls = []
+
+    def fake_delete_message(*args):
+        calls.append(args)
+        return {"deleted": deleted}
+
+    monkeypatch.setitem(
+        sys.modules, "slack.client", types.SimpleNamespace(delete_message=fake_delete_message)
+    )
+    result = CliRunner().invoke(app, ["delete", "C1234567890", "123.000001"])
+
+    assert result.exit_code == 0
+    assert calls == [("C1234567890", "123.000001")]
+    assert ("Message deleted" if deleted else "Message already absent") in result.output
+
+
+@pytest.mark.parametrize("command", ["edit", "delete"])
+def test_message_change_commands_report_failure(monkeypatch, command) -> None:
+    error = RuntimeError("chat.delete only changes messages this bot posted")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setitem(
+        sys.modules,
+        "slack.client",
+        types.SimpleNamespace(update_message=fail, delete_message=fail),
+    )
+    args = [command, "C1234567890", "123.456"] + (["new"] if command == "edit" else [])
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 1
+    assert str(error) in result.output
+
+
+def test_message_change_commands_are_discoverable() -> None:
+    output = CliRunner().invoke(app, ["--help"]).output
+    assert "edit" in output
+    assert "delete" in output
+    for command in ("edit", "delete"):
+        result = CliRunner().invoke(app, [command, "--help"])
+        assert result.exit_code == 0
+        assert "this bot posted" in result.output
