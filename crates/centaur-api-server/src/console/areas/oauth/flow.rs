@@ -343,7 +343,10 @@ async fn exchange_code(
         ("code".to_owned(), code.to_owned()),
         ("redirect_uri".to_owned(), redirect_uri.to_owned()),
     ];
-    let mut headers: Vec<(String, String)> = Vec::new();
+    // GitHub answers form-encoded unless asked for JSON (RFC 6749 says JSON,
+    // but GitHub's default predates it), and the parse below expects JSON.
+    let mut headers: Vec<(String, String)> =
+        vec![("Accept".to_owned(), "application/json".to_owned())];
     match provider.token_endpoint_auth_method() {
         "client_secret_basic" => {
             let Some(secret) = client_secret.filter(|value| !value.is_empty()) else {
@@ -1112,5 +1115,88 @@ mod tests {
             provider_config_digest(&right)
         );
         assert_eq!(provider_config_digest(&left).len(), 64);
+    }
+
+    /// Serves one token-endpoint request the way GitHub does: JSON only when
+    /// the request sends `Accept: application/json`, form-encoded otherwise.
+    /// The test app is a custom provider, which requires a refresh token, so
+    /// both bodies carry one.
+    async fn github_like_token_endpoint() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 16384];
+            let read = socket.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+            let wants_json = request
+                .lines()
+                .any(|line| line.starts_with("accept:") && line.contains("application/json"));
+            let (content_type, body) = if wants_json {
+                (
+                    "application/json; charset=utf-8",
+                    r#"{"access_token":"gho_test","refresh_token":"ghr_test","token_type":"bearer","scope":"repo,read:org"}"#,
+                )
+            } else {
+                (
+                    "application/x-www-form-urlencoded; charset=utf-8",
+                    "access_token=gho_test&refresh_token=ghr_test&scope=repo%2Cread%3Aorg&token_type=bearer",
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{address}/login/oauth/access_token"), handle)
+    }
+
+    fn app_with_token_endpoint(token_endpoint: &str) -> DbOauthApp {
+        let epoch = time::PrimitiveDateTime::new(time::Date::MIN, time::Time::MIDNIGHT);
+        let mut provider_config = Map::new();
+        provider_config.insert(
+            "token_endpoint".to_owned(),
+            Value::String(token_endpoint.to_owned()),
+        );
+        DbOauthApp {
+            id: 1,
+            slug: "github-like".to_owned(),
+            description: None,
+            labels: Map::new(),
+            provider: super::super::providers::CUSTOM_KEY.to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: None,
+            allowed_scopes: vec!["repo".to_owned()],
+            provider_config,
+            enabled: true,
+            always_available: false,
+            shared: false,
+            owner_only: false,
+            created_by_id: 1,
+            created_at: epoch,
+            updated_at: epoch,
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_code_parses_a_github_style_token_response() {
+        let (endpoint, server) = github_like_token_endpoint().await;
+        let app = app_with_token_endpoint(&endpoint);
+        let provider = Provider::from_app(&app).unwrap();
+        let result = exchange_code(
+            &provider,
+            &app,
+            "code",
+            "",
+            "https://console.example.test/oauth/github-like/callback",
+            Some("secret"),
+        )
+        .await;
+        server.await.unwrap();
+        let result = result.unwrap_or_else(|error| panic!("exchange failed: {}", error.reason()));
+        assert_eq!(result.access_token, "gho_test");
     }
 }
