@@ -39,7 +39,20 @@ export const CUSTOM_DAYS: [string, string][] = [
 
 // A delivery destination typed by hand must be a channel (the DM is its own mode).
 const CHANNEL_ID_PATTERN = /^[CDG][A-Z0-9]{8,}$/;
-const FIELDS = ["name", "prompt", "delivery_channel"] as const;
+const FIELDS = ["name", "prompt", "delivery_channel", "harness_type", "model"] as const;
+
+const DEFAULT_HARNESS = "default";
+
+export const HARNESS_OPTIONS: { value: string; label: string }[] = [
+  { value: DEFAULT_HARNESS, label: "Deployment default" },
+  { value: "claudecode", label: "Claude Code" },
+  { value: "codex", label: "Codex" },
+  { value: "pi", label: "Pi (Gemini / Claude / OpenAI)" },
+  { value: "omp", label: "OMP" },
+  { value: "amp", label: "Amp" },
+  { value: "hermes", label: "Hermes" },
+  { value: "nanocode", label: "Nanocode" },
+];
 
 const schema = z
   .object({
@@ -51,6 +64,8 @@ const schema = z
     custom_days: z.array(z.string()),
     custom_time: z.string(),
     enabled: z.boolean(),
+    harness_type: z.string(),
+    model: z.string().trim().max(128, "is too long (maximum is 128 characters)"),
   })
   // Rules the API would otherwise only report as a generic cron/channel error.
   .superRefine((values, ctx) => {
@@ -88,6 +103,8 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
       custom_days: task.custom_days,
       custom_time: task.custom_time,
       enabled: task.enabled,
+      harness_type: task.harness_type ?? DEFAULT_HARNESS,
+      model: task.model ?? "",
     },
   });
   const [channelValid, setChannelValid] = useState(true);
@@ -103,6 +120,8 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
         ...values,
         delivery_channel: values.delivery_mode === "channel" ? values.delivery_channel : "",
         custom_days: values.schedule_preset === "custom" ? values.custom_days : [],
+        harness_type: values.harness_type === DEFAULT_HARNESS ? null : values.harness_type,
+        model: values.model.trim() || null,
       });
     } catch (error) {
       setSaveError(error);
@@ -271,6 +290,23 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
         {cronError && (
           <p className="mt-2 text-xs text-destructive">Choose at least one day and a time.</p>
         )}
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <SelectField
+          control={form.control}
+          name="harness_type"
+          label="Harness"
+          options={HARNESS_OPTIONS}
+          hint="Optional. Leave on Deployment default to use the cluster default."
+        />
+        <TextField
+          control={form.control}
+          name="model"
+          label="Model"
+          placeholder="google/gemini-4-neon"
+          hint="Optional model ID for the selected harness."
+        />
       </div>
 
       <div className="rounded-lg border bg-muted/30 px-4 py-3">

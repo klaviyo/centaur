@@ -411,6 +411,10 @@ struct ConsoleTaskData {
     custom_time: Option<String>,
     #[serde(default)]
     custom_days: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    harness_type: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    model: Option<Option<String>>,
 }
 
 async fn console_draft(
@@ -422,6 +426,8 @@ async fn console_draft(
         name: data.name.clone().map(|name| name.unwrap_or_default()),
         prompt: data.prompt.clone().map(|prompt| prompt.unwrap_or_default()),
         enabled: data.enabled,
+        harness_type: data.harness_type.clone(),
+        model: data.model.clone(),
         ..db::TaskDraft::default()
     };
     if let Some(preset) = &data.schedule_preset {
@@ -851,6 +857,10 @@ struct SandboxTaskData {
     /// thread. A personal task cannot enable it.
     #[serde(default)]
     slack_thread: Option<bool>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    harness_type: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    model: Option<Option<String>>,
     /// `data.owner`; `"me"` asks for a personal task. Left as a `Value` so a
     /// non-string owner is a 422, not a typed-request 400.
     #[serde(default)]
@@ -871,6 +881,8 @@ async fn sandbox_draft(
         delivery_channel: data.delivery_channel.clone(),
         cron_expression: data.cron_expression.clone(),
         slack_thread: data.slack_thread,
+        harness_type: data.harness_type.clone(),
+        model: data.model.clone(),
     };
     match (personal, owner) {
         (true, db::TaskOwner::Author(author_id)) => {
