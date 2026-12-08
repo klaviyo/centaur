@@ -204,8 +204,8 @@ importers:
         specifier: ^14.28.1
         version: 14.28.1
       hono:
-        specifier: ^4.13.17
-        version: 4.13.19
+        specifier: ^5.0.0
+        version: 5.0.0
       pg:
         specifier: ^8.23.1
         version: 8.23.1
@@ -253,8 +253,8 @@ importers:
         specifier: 4.31.0
         version: 4.31.0(zod@4.6.7)
       hono:
-        specifier: ^4.13.17
-        version: 4.13.19
+        specifier: ^5.0.0
+        version: 5.0.0
       pg:
         specifier: ^8.23.1
         version: 8.23.1
@@ -299,8 +299,8 @@ importers:
         specifier: 4.31.0
         version: 4.31.0(zod@4.6.7)
       hono:
-        specifier: ^4.13.21
-        version: 4.13.23
+        specifier: ^5.0.0
+        version: 5.0.0
       pg:
         specifier: ^8.23.1
         version: 8.23.1
@@ -348,8 +348,8 @@ importers:
         specifier: 4.47.0
         version: 4.47.0(zod@4.6.7)
       hono:
-        specifier: ^4.13.21
-        version: 4.13.23
+        specifier: ^5.0.0
+        version: 5.0.0
       pg:
         specifier: ^8.23.1
         version: 8.23.1
@@ -2982,13 +2982,9 @@ packages:
   hermes-parser@0.25.1:
     resolution: {integrity: sha512-6pEjquH3rqaI6cYAXYPcz9MS4rY6R4ngRgrgfDshRptUZIc3lw0MCIJIGDj9++mfySOuPTHB4nrSW99BCvOPIA==}
 
-  hono@4.13.19:
-    resolution: {integrity: sha512-KmXvQAXwcAHV+muzbIwoJ23niEB5nMoDVr9WcRkU8mvjUECm/1+7v4Jgp7P7a+H6MLFrh+vXrGonGrGS+RQfkA==}
-    engines: {node: '>=16.9.0'}
-
-  hono@4.13.23:
-    resolution: {integrity: sha512-OS90dj7dcsftEEWCOef8jRbnHE5lbrOq0hNRqjSyPsOnaGZvvfof1KS05hQNb4kUOCfDq1mG3PmHoX37DMnHQg==}
-    engines: {node: '>=16.9.0'}
+  hono@5.0.0:
+    resolution: {integrity: sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw==}
+    engines: {node: '>=22.12.0'}
 
   hookified@1.15.1:
     resolution: {integrity: sha512-MvG/clsADq1GPM2KGo2nyfaWVyn9naPiXrqIe4jYjXNZQt238kWyOGrsyc/DmRAQ+Re6yeo6yX/yoNCG5KAEVg==}
@@ -6862,9 +6858,7 @@ snapshots:
     dependencies:
       hermes-estree: 0.25.1
 
-  hono@4.13.19: {}
-
-  hono@4.13.23: {}
+  hono@5.0.0: {}
 
   hookified@1.15.1: {}
 
