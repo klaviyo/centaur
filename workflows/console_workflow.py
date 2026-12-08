@@ -226,6 +226,12 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     turn_options: dict[str, Any] = {}
     if thread:
         turn_options["thread_key"] = f"slack:{thread[0]}:{thread[1]}"
+    harness_type = str(params.get("harness_type") or "").strip()
+    model = str(params.get("model") or "").strip()
+    if harness_type:
+        turn_options["harness_type"] = harness_type
+    if model:
+        turn_options["model"] = model
 
     async def run_agent() -> dict[str, str]:
         message_id = f"absurd-workflow:{ctx.task_id}:1:user"

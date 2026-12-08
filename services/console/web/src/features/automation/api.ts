@@ -26,6 +26,8 @@ export interface ScheduledTask {
   custom_days: string[];
   custom_time: string;
   enabled: boolean;
+  harness_type: string | null;
+  model: string | null;
   next_run_at: string | null;
   last_run_at: string | null;
   last_error: string | null;
@@ -42,6 +44,8 @@ export interface ScheduledTaskInput {
   custom_days: string[];
   custom_time: string;
   enabled: boolean;
+  harness_type?: string | null;
+  model?: string | null;
 }
 
 const tasksBase = "/api/v1/console/scheduled_tasks";
