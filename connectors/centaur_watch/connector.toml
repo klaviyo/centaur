@@ -1,0 +1,3 @@
+description = "Centaur Watch: claim, inspect, record self-refs, acknowledge, resume, or release durable watches on stateful external resources"
+
+# No secrets: iron-proxy injects a host-scoped aud="centaur-watch" JWT for CENTAUR_WATCH_URL.

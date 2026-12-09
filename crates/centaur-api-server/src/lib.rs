@@ -10,6 +10,7 @@ mod hands;
 mod mcp;
 mod routes;
 mod scheduled_tasks;
+mod session_events_feed;
 mod slack_external_teams;
 mod slack_proxy;
 mod stream_access;

@@ -438,7 +438,9 @@ pub(crate) fn user_route_allowed(method: &Method, route: &str) -> bool {
         (method, route),
         (
             &Method::GET | &Method::HEAD,
-            "/api/session/{thread_key}" | "/api/session/{thread_key}/events"
+            "/api/sessions/events"
+                | "/api/session/{thread_key}"
+                | "/api/session/{thread_key}/events"
         ) | (
             &Method::POST,
             "/api/session/{thread_key}"
@@ -458,7 +460,8 @@ fn user_route_admitted(
     let route = matched_route(request);
     let thread_key = crate::routes::session_thread_key_from_request(request);
     if user_route_allowed(request.method(), &route)
-        && thread_key.is_some_and(|key| oauth.owns_thread_key(key.as_str()))
+        && (route == "/api/sessions/events"
+            || thread_key.is_some_and(|key| oauth.owns_thread_key(key.as_str())))
     {
         return Ok(());
     }
@@ -620,9 +623,10 @@ async fn finish(
         // A user caller exists only with its verified token.
         let admitted = caller.session_oauth().is_some_and(|oauth| {
             user_route_allowed(request.method(), &route)
-                && thread_key
-                    .as_ref()
-                    .is_some_and(|key| oauth.owns_thread_key(key.as_str()))
+                && (route == "/api/sessions/events"
+                    || thread_key
+                        .as_ref()
+                        .is_some_and(|key| oauth.owns_thread_key(key.as_str())))
         });
         if !admitted {
             record_outcome("user", "forbidden");

@@ -316,6 +316,14 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
     use crate::console::guard::GuardedRoutes;
     let protected = GuardedRoutes::new(state.clone())
         .methods(
+            "/api/sessions/events",
+            get(crate::session_events_feed::stream_sessions_events),
+            [
+                (Method::GET, Capability::SessionsRead),
+                (Method::HEAD, Capability::SessionsRead),
+            ],
+        )
+        .methods(
             "/api/session/{thread_key}",
             post(create_or_get_session).get(get_session_context),
             [
@@ -572,6 +580,9 @@ pub(crate) fn api_client_may_touch(
     route: &str,
     thread_key: Option<ThreadKey>,
 ) -> bool {
+    if route == "/api/sessions/events" {
+        return true;
+    }
     route.starts_with("/api/session/")
         && thread_key.is_some_and(|thread_key| client.owns_thread_key(&thread_key))
 }
@@ -982,7 +993,7 @@ async fn get_active_slack_bots(
     Ok(Json(serde_json::json!({ "bots": bots })))
 }
 
-enum SessionTarget<'a> {
+pub(crate) enum SessionTarget<'a> {
     Default,
     SlackBot { slug: &'a str },
 }
@@ -998,7 +1009,7 @@ impl AdmittedBotCaller {
 }
 
 impl<'a> SessionTarget<'a> {
-    fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
+    pub(crate) fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
         match thread_key.slack_bot_slug() {
             Some(slug) => Self::SlackBot { slug },
             None => Self::Default,
@@ -1032,7 +1043,7 @@ impl<'a> SessionTarget<'a> {
         Ok(Some(AdmittedBotCaller { bot }))
     }
 
-    fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
+    pub(crate) fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
         let Self::SlackBot { .. } = *self else {
             return Ok(());
         };
@@ -1286,9 +1297,9 @@ type AccessRecheck =
     Box<dyn FnMut() -> futures_util::future::BoxFuture<'static, bool> + Send + 'static>;
 
 /// The deadline and live recheck that bound a delegated caller's stream.
-struct StreamAccess {
-    deadline: crate::stream_access::AccessDeadline,
-    recheck: AccessRecheck,
+pub(crate) struct StreamAccess {
+    pub(crate) deadline: crate::stream_access::AccessDeadline,
+    pub(crate) recheck: AccessRecheck,
 }
 
 /// Whether a user stream's live recheck keeps it open. It fails closed: a
@@ -1309,7 +1320,7 @@ fn stream_recheck_admits(live: Result<bool, ApiError>) -> bool {
 
 /// The stream bound for `caller`: API clients and session OAuth users are cut
 /// at their token's expiry and on revocation; service callers are not.
-fn stream_access_for(
+pub(crate) fn stream_access_for(
     state: &AppState,
     caller: &AuthenticatedCaller,
 ) -> Result<Option<StreamAccess>, ApiError> {

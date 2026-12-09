@@ -301,12 +301,15 @@ pub(crate) async fn handle_watch_wake(
     match lookup_prior_tuple_outcome(&pool, &runtime, &thread_key, &session, &wake).await? {
         PriorTupleOutcome::Running(execution_id) => {
             if wake.ack_mode == AckMode::Auto {
+                let is_brain = runtime.uses_nanocode_brain(&session);
                 spawn_completion_ack(
                     runtime,
+                    pool,
                     config,
                     thread_key.clone(),
                     execution_id.clone(),
                     wake,
+                    is_brain,
                 );
             }
             return Ok((
@@ -490,13 +493,39 @@ pub(crate) async fn handle_watch_wake(
         "enqueued session execution for watch wake"
     );
 
-    if wake.ack_mode == AckMode::Auto {
+    let is_brain = runtime.uses_nanocode_brain(&session);
+    if is_brain {
+        record_brain_lifecycle_event(
+            &pool,
+            &thread_key,
+            "session.execution_started",
+            json!({
+                "execution_id": execution.execution_id,
+                "thread_key": thread_key.as_str(),
+                "metadata": {
+                    "source": WATCH_MESSAGE_SOURCE,
+                    "summary": summary,
+                    "watch_id": wake.watch_id,
+                    "resource_key": wake.resource_key,
+                    "role": wake.role,
+                    "ownership_version": wake.ownership_version,
+                    "pending_revision": wake.pending_revision,
+                    "ack_mode": wake.ack_mode.as_str(),
+                },
+            }),
+        )
+        .await;
+    }
+
+    if wake.ack_mode == AckMode::Auto || is_brain {
         spawn_completion_ack(
             runtime,
+            pool,
             config,
             thread_key.clone(),
             execution.execution_id.clone(),
             wake,
+            is_brain,
         );
     }
 
@@ -821,14 +850,51 @@ pub(crate) fn format_wake_prompt(wake: &WakePayload) -> String {
     lines.join("\n")
 }
 
+async fn record_brain_lifecycle_event(
+    pool: &PgPool,
+    thread_key: &ThreadKey,
+    event_type: &str,
+    payload: Value,
+) {
+    // `nanocode` turns have no `session_executions` row (FK on
+    // `session_events.execution_id`), so `execution_id` is stored in `payload`
+    // and notified on `session_events` for the generic principal feed.
+    let result = sqlx::query(
+        "with inserted as (
+             insert into session_events (thread_key, execution_id, event_type, payload)
+             values ($1, null, $2, $3)
+             returning event_id
+         )
+         select pg_notify('session_events', $1 || ':' || event_id::text) from inserted",
+    )
+    .bind(thread_key.as_str())
+    .bind(event_type)
+    .bind(payload)
+    .execute(pool)
+    .await;
+    if let Err(error) = result {
+        warn!(
+            component = "watch_wake",
+            event = "watch_brain_lifecycle_mirror_failed",
+            thread_key = %thread_key,
+            event_type,
+            %error,
+            "failed to mirror nanocode watch lifecycle event"
+        );
+    }
+}
+
 fn spawn_completion_ack(
     runtime: SessionRuntime,
+    pool: PgPool,
     config: WatchWakeConfig,
     thread_key: ThreadKey,
     execution_id: String,
     wake: WakePayload,
+    mirror_brain_terminal: bool,
 ) {
-    if config.watch_url.is_none() || wake.ack_mode != AckMode::Auto {
+    let should_ack = config.watch_url.is_some() && wake.ack_mode == AckMode::Auto;
+    if !should_ack && !mirror_brain_terminal {
         return;
     }
     tokio::spawn(async move {
@@ -839,7 +905,19 @@ fn spawn_completion_ack(
         .await;
         match observed {
             Ok(Ok(Some("session.execution_completed"))) => {
-                if let Err(error) = send_watch_ack(&config, &wake).await {
+                if mirror_brain_terminal {
+                    record_brain_lifecycle_event(
+                        &pool,
+                        &thread_key,
+                        "session.execution_completed",
+                        json!({
+                            "execution_id": execution_id,
+                            "thread_key": thread_key.as_str(),
+                        }),
+                    )
+                    .await;
+                }
+                if should_ack && let Err(error) = send_watch_ack(&config, &wake).await {
                     warn!(
                         component = "watch_wake",
                         event = "watch_ack_failed",
@@ -852,6 +930,18 @@ fn spawn_completion_ack(
                 }
             }
             Ok(Ok(Some(terminal))) => {
+                if mirror_brain_terminal {
+                    record_brain_lifecycle_event(
+                        &pool,
+                        &thread_key,
+                        terminal,
+                        json!({
+                            "execution_id": execution_id,
+                            "thread_key": thread_key.as_str(),
+                        }),
+                    )
+                    .await;
+                }
                 info!(
                     component = "watch_wake",
                     event = "watch_ack_skipped_non_success",
