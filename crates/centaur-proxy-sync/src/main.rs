@@ -153,11 +153,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         api_hosts.push(console_host);
     }
+    let watch_hosts = configured_hosts("CENTAUR_WATCH_PROXY_HOSTS", "CENTAUR_WATCH_URL");
     let state = AppState {
         ssh_targets: ssh::target_policies(env::var("CENTAUR_SSH_TARGETS").ok().as_deref())?,
         pool,
         encryption: Arc::new(ActiveRecordEncryption::new(&primary_key, &salt)),
         jwt_secret: env::var("CENTAUR_JWT_SIGNING_SECRET")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+        watch_jwt_secret: env::var("CENTAUR_WATCH_JWT_SIGNING_SECRET")
             .ok()
             .filter(|value| !value.trim().is_empty()),
         codemode_sync_token: env::var("CENTAUR_CODEMODE_SYNC_TOKEN")
@@ -170,6 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .map_err(|error| format!("invalid turn token public key: {error}"))?,
         api_hosts,
+        watch_hosts,
         sync_cache: Arc::new(SyncCache::default()),
         metrics: metrics_handle,
     };

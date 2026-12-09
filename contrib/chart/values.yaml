@@ -360,6 +360,21 @@ chartRenderer:
   tolerations: []
   resources: {}
 
+# Optional companion watch-doorbell service integration. Off by default.
+# When enabled, proxy-sync mints host-scoped `aud: "centaur-watch"` JWTs for
+# `watch.url` (plus `watch.proxyHosts`), api-rs mounts `POST /api/watch/wake`,
+# and sandboxes and the Code Mode executor receive `CENTAUR_WATCH_URL`.
+watch:
+  enabled: false
+  url: ""
+  proxyHosts: []
+  # Optional Secret holding the watch JWT and Standard Webhooks wake signing
+  # secrets. When empty, uses the release's shared secretEnv Secret with
+  # secretManager.envPrefix.
+  existingSecretName: ""
+  jwtSigningSecretKey: CENTAUR_WATCH_JWT_SIGNING_SECRET
+  wakeSigningSecretKey: CENTAUR_WATCH_WAKE_SIGNING_SECRET
+
 sandbox:
   image:
     repository: centaur-agent

@@ -81,6 +81,7 @@ impl Fixture {
             pool: pool.clone(),
             encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
             jwt_secret: enabled.then(|| JWT_SECRET.to_owned()),
+            watch_jwt_secret: None,
             codemode_sync_token: Some(CODEMODE_SYNC_TOKEN.to_owned()),
             codemode_token_verifier: enabled
                 .then(|| TurnTokenVerifier::from_pem(public.as_bytes()).unwrap()),
@@ -89,6 +90,7 @@ impl Fixture {
             } else {
                 vec![]
             },
+            watch_hosts: vec![],
             sync_cache: Arc::new(SyncCache::default()),
             metrics: PrometheusBuilder::new().build_recorder().handle(),
         };

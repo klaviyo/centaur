@@ -107,6 +107,26 @@ spec:
             - name: CENTAUR_API_URL
               value: {{ printf "http://%s:%v" $apiRsName .Values.apiRs.port | quote }}
 {{- end }}
+{{- if .Values.watch.enabled }}
+{{- $watchSecretName := .Values.watch.existingSecretName | default $secretEnv }}
+{{- $watchJwtKey := printf "%s%s" $prefix .Values.watch.jwtSigningSecretKey }}
+{{- if .Values.watch.existingSecretName }}
+{{- $watchJwtKey = .Values.watch.jwtSigningSecretKey }}
+{{- end }}
+{{- if .Values.watch.url }}
+            - name: CENTAUR_WATCH_URL
+              value: {{ .Values.watch.url | quote }}
+{{- end }}
+{{- if .Values.watch.proxyHosts }}
+            - name: CENTAUR_WATCH_PROXY_HOSTS
+              value: {{ join "," .Values.watch.proxyHosts | quote }}
+{{- end }}
+            - name: CENTAUR_WATCH_JWT_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $watchSecretName }}
+                  key: {{ $watchJwtKey }}
+{{- end }}
             - name: RUST_LOG
               value: info
             - name: CENTAUR_SSH_TARGETS
