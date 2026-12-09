@@ -5,6 +5,9 @@ import { features as registeredFeatures } from "@/app/registry";
 import { isActivePath, visibleControlTabs, visibleNav } from "@/app/shell/nav";
 import { isSpaPath } from "@/app/spa-paths";
 import type { FeatureModule } from "@/app/types";
+import botsFeature from "@/features/bots";
+import rolesFeature from "@/features/roles";
+import teamsFeature from "@/features/teams";
 import { adminMe, operatorMe } from "@/test/utils";
 
 const features: FeatureModule[] = [
@@ -61,5 +64,29 @@ describe("shell navigation", () => {
     expect(isSpaPath("/console/mcp_oauth_clients")).toBe(true);
     expect(isSpaPath("/console/mcp_oauth_clients/new")).toBe(true);
     expect(isSpaPath("/console/mcp_oauth_clients/moc_runner")).toBe(true);
+  });
+
+  it("shows Teams in sidebar and Roles in Control tabs for admins, and both in sidebar for non-admin team members", () => {
+    const withTeams = [...features, botsFeature, teamsFeature, rolesFeature];
+
+    const admin = adminMe();
+    expect(visibleControlTabs(withTeams, admin).map((tab) => tab.id)).toContain("roles");
+    expect(visibleNav(withTeams, admin).map((entry) => entry.id)).toEqual([
+      "control",
+      "integrations",
+      "teams",
+    ]);
+
+    const teamMember = operatorMe({
+      nav: { ...operatorMe().nav, integrations: true, teams: true },
+    });
+    expect(visibleNav(withTeams, teamMember).map((entry) => entry.id)).toEqual([
+      "integrations",
+      "teams",
+      "roles",
+    ]);
+
+    const nonMember = operatorMe({ nav: { ...operatorMe().nav, integrations: true, teams: false } });
+    expect(visibleNav(withTeams, nonMember).map((entry) => entry.id)).toEqual(["integrations"]);
   });
 });

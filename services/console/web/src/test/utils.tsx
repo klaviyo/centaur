@@ -18,6 +18,7 @@ export function adminMe(overrides: Partial<Me> = {}): Me {
       control: true,
       principals: true,
       roles: true,
+      teams: true,
       secrets: true,
       credentials: true,
       oauth_apps: true,

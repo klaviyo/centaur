@@ -8,6 +8,7 @@ export type NavSection =
   | "control"
   | "principals"
   | "roles"
+  | "teams"
   | "secrets"
   | "credentials"
   | "oauth_apps"
