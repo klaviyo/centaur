@@ -415,6 +415,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_only_caller_can_pause_a_session_sandbox() {
+        let app = build_router_with_app_state(AppState::unready(
+            test_auth().with_test_drain("test-drain-key"),
+        ));
+        for (method, suffix, expected) in [
+            (Method::POST, "pause", StatusCode::SERVICE_UNAVAILABLE),
+            (Method::DELETE, "sandbox", StatusCode::FORBIDDEN),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(format!("/api/session/slack%3AC123%3A123.456/{suffix}"))
+                        .header(header::AUTHORIZATION, "Bearer test-drain-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{suffix}");
+        }
+    }
+
+    #[tokio::test]
     async fn ingress_key_is_platform_scoped_and_capability_limited() {
         let authorized = format!("Bearer {}", "test-slackbot-key");
         for (request, expected) in [

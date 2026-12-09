@@ -100,7 +100,7 @@ when no `Authorization` header is present) the Console session cookie.
 | Capability | Grants | Surface |
 | --- | --- | --- |
 | `sessions.read` / `sessions.write` | api-rs session reads/writes | api-rs |
-| `sessions.sandbox_release` | `DELETE /api/session/:key/sandbox` (API clients and service credentials; never an ingress key) | api-rs |
+| `sessions.sandbox_release` | `POST /api/session/:key/pause` and `DELETE /api/session/:key/sandbox` (session OAuth, API clients, and the static admin key) | api-rs |
 | `sandboxes.drain` | sandbox drain and session pause | api-rs |
 | `workflows.read` / `workflows.write` / `workflows.events` / `workflows.actions` | the workflow, scheduled-task, and Slack-button routes | api-rs |
 | `slack.proxy` | `/api/slack/*`, scoped by the sandbox token's channel lists | api-rs |

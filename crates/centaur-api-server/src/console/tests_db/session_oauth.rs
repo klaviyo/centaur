@@ -1335,6 +1335,10 @@ async fn session_oauth_db_user_tokens_reach_only_their_own_owned_sessions() {
         .as_str()
         .unwrap()
         .to_owned();
+    let writer_token = token_for(owner, "sessions:write").await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let reader_token = token_for(owner, "sessions:read").await["access_token"]
         .as_str()
         .unwrap()
@@ -1386,6 +1390,39 @@ async fn session_oauth_db_user_tokens_reach_only_their_own_owned_sessions() {
     assert_eq!(metadata["oauth_client_id"], client_id);
     assert_eq!(metadata["user_metadata"]["client"], "bridge");
 
+    let thread_key = ThreadKey::parse(key.clone()).unwrap();
+    store
+        .update_sandbox_id(&thread_key, Some("owned-sandbox"))
+        .await
+        .unwrap();
+    let execution = store
+        .create_execution(&thread_key, None, json!({}))
+        .await
+        .unwrap()
+        .execution;
+    store
+        .complete_execution(&execution.execution_id)
+        .await
+        .unwrap();
+    let response = api(
+        Method::POST,
+        format!("{}/pause", session_path(&key)),
+        writer_token,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["paused"], true);
+    assert_eq!(
+        store
+            .get_session(&thread_key)
+            .await
+            .unwrap()
+            .sandbox_id
+            .as_deref(),
+        Some("owned-sandbox"),
+    );
+
     for (method, suffix) in [
         (Method::GET, ""),
         (Method::HEAD, ""),
@@ -1430,7 +1467,7 @@ async fn session_oauth_db_user_tokens_reach_only_their_own_owned_sessions() {
         (
             Method::POST,
             format!("{}/pause", session_path(&key)),
-            owner_token.clone(),
+            other_token.clone(),
         ),
         (
             Method::POST,
@@ -1450,6 +1487,11 @@ async fn session_oauth_db_user_tokens_reach_only_their_own_owned_sessions() {
         (
             Method::POST,
             format!("{}/interrupt", session_path(&key)),
+            reader_token.clone(),
+        ),
+        (
+            Method::POST,
+            format!("{}/pause", session_path(&key)),
             reader_token.clone(),
         ),
     ] {
@@ -1492,10 +1534,15 @@ async fn session_oauth_db_user_tokens_reach_only_their_own_owned_sessions() {
             .execute(store.pool())
             .await
             .unwrap();
-        for (method, body) in [(Method::GET, None), (Method::POST, Some(create.clone()))] {
+        for (method, suffix, body) in [
+            (Method::GET, "", None),
+            (Method::POST, "", Some(create.clone())),
+            (Method::POST, "/pause", None),
+            (Method::DELETE, "/sandbox", None),
+        ] {
             let response = api(
                 method.clone(),
-                session_path(key.as_str()),
+                format!("{}{suffix}", session_path(key.as_str())),
                 owner_token.clone(),
                 body,
             )

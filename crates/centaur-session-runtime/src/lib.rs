@@ -6,6 +6,7 @@ mod fake_brain;
 mod peers;
 mod retention;
 mod title_generator;
+mod transcript;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -778,6 +779,11 @@ struct EnsureSessionSandboxRequest<'a> {
     proxy_labels: &'a BTreeMap<String, String>,
     desired_capabilities: &'a SessionSandboxCapabilities,
     execution_id: &'a str,
+}
+
+struct EnsuredSessionSandbox {
+    id: String,
+    newly_provisioned: bool,
 }
 
 struct PersonaResolution {
@@ -2228,16 +2234,6 @@ impl SessionRuntime {
                     return Err(error);
                 }
             };
-            let input_lines = match requester_principal_id {
-                Some(_) => match self
-                    .linked_requester_context(thread_key, requester_metadata.as_ref())
-                    .await
-                {
-                    Some(note) => input_lines_with_user_note(input_lines, &note),
-                    None => input_lines,
-                },
-                None => input_lines,
-            };
             let desired_capabilities = match self
                 .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
                 .await
@@ -2250,7 +2246,7 @@ impl SessionRuntime {
                 }
             };
 
-            let sandbox_id = match self
+            let EnsuredSessionSandbox { id: sandbox_id, newly_provisioned } = match self
                 .ensure_session_sandbox(EnsureSessionSandboxRequest {
                     thread_key,
                     harness_type: &session.harness_type,
@@ -2277,6 +2273,28 @@ impl SessionRuntime {
             span.record("sandbox_id", sandbox_id.as_str());
             execution_trace_span.record("centaur.sandbox_id", sandbox_id.as_str());
             execution_trace_span.record("sandbox_id", sandbox_id.as_str());
+
+            let mut input_lines = input_lines;
+            if newly_provisioned
+                && let Err(error) = transcript::hydrate(&self.store, &execution, &mut input_lines).await
+            {
+                warn!(
+                    %thread_key,
+                    execution_id = %execution.execution_id,
+                    %error,
+                    "could not load replacement sandbox conversation"
+                );
+            }
+            let input_lines = match requester_principal_id {
+                Some(_) => match self
+                    .linked_requester_context(thread_key, requester_metadata.as_ref())
+                    .await
+                {
+                    Some(note) => input_lines_with_user_note(input_lines, &note),
+                    None => input_lines,
+                },
+                None => input_lines,
+            };
 
             let pipe = match self
                 .ensure_session_pipe(thread_key, &sandbox_id)
@@ -3350,7 +3368,7 @@ impl SessionRuntime {
     async fn ensure_session_sandbox(
         &self,
         request: EnsureSessionSandboxRequest<'_>,
-    ) -> Result<String, SessionRuntimeError> {
+    ) -> Result<EnsuredSessionSandbox, SessionRuntimeError> {
         let EnsureSessionSandboxRequest {
             thread_key,
             harness_type,
@@ -3468,7 +3486,7 @@ impl SessionRuntime {
                                 sandbox_ready_duration_ms = duration_millis_u64(ready_duration),
                                 "reusing existing session sandbox"
                             );
-                            return Ok(sandbox_id.to_owned());
+                            return Ok(EnsuredSessionSandbox { id: sandbox_id.to_owned(), newly_provisioned: false });
                         }
                         ExistingSandboxAction::ResumeOrReplace => {
                             self.sandbox_pipes.remove(sandbox_id);
@@ -3536,7 +3554,7 @@ impl SessionRuntime {
                                         sandbox_ready_duration_ms = duration_millis_u64(ready_duration),
                                         "resumed existing session sandbox"
                                     );
-                                    return Ok(sandbox_id.to_owned());
+                                    return Ok(EnsuredSessionSandbox { id: sandbox_id.to_owned(), newly_provisioned: false });
                                 }
                                 Err(SessionRuntimeError::Sandbox(error)) => {
                                     warn!(
@@ -3680,7 +3698,7 @@ impl SessionRuntime {
                             workload_key,
                             "claimed warm session sandbox"
                         );
-                        return Ok(sandbox_id);
+                        return Ok(EnsuredSessionSandbox { id: sandbox_id, newly_provisioned: true });
                     }
                     Ok(None) => record_sandbox_warm_pool_claim("miss"),
                     // The failed warm sandbox is marked failed and left to
@@ -3752,7 +3770,7 @@ impl SessionRuntime {
                 sandbox_startup_duration_seconds = startup_duration.as_secs_f64(),
                 "created new session sandbox"
             );
-            Ok(handle.id.into_string())
+            Ok(EnsuredSessionSandbox { id: handle.id.into_string(), newly_provisioned: true })
         }
         .instrument(span.clone())
         .await;
@@ -7323,10 +7341,10 @@ enum ExistingSandboxAction {
 fn existing_sandbox_action(status: &SandboxStatus) -> ExistingSandboxAction {
     match status {
         SandboxStatus::Running => ExistingSandboxAction::Reuse,
-        SandboxStatus::Created | SandboxStatus::Suspended => ExistingSandboxAction::ResumeOrReplace,
-        SandboxStatus::Stopped | SandboxStatus::Gone | SandboxStatus::Unknown(_) => {
-            ExistingSandboxAction::Replace
+        SandboxStatus::Created | SandboxStatus::Suspended | SandboxStatus::Stopped => {
+            ExistingSandboxAction::ResumeOrReplace
         }
+        SandboxStatus::Gone | SandboxStatus::Unknown(_) => ExistingSandboxAction::Replace,
     }
 }
 
@@ -10201,7 +10219,7 @@ mod tests {
         );
         assert_eq!(
             existing_sandbox_action(&SandboxStatus::Stopped),
-            ExistingSandboxAction::Replace
+            ExistingSandboxAction::ResumeOrReplace
         );
         assert_eq!(
             existing_sandbox_action(&SandboxStatus::Gone),
@@ -12568,7 +12586,154 @@ mod adoption_tests {
                 })
                 .await
                 .expect("ensure sandbox")
+                .id
         }
+    }
+
+    #[tokio::test]
+    async fn only_replacement_sandboxes_receive_durable_transcript_on_stdin() {
+        use tokio::io::AsyncBufReadExt;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        for (status, fail_resume, warm, expected_source) in [
+            (None, false, false, "cold_create"),
+            (Some(SandboxStatus::Running), false, false, "reused"),
+            (Some(SandboxStatus::Stopped), false, false, "resumed"),
+            (Some(SandboxStatus::Stopped), true, false, "cold_create"),
+            (Some(SandboxStatus::Gone), false, true, "warm_pool"),
+        ] {
+            let case = WarmPoolCase::new(&store, &[SessionRepoCacheAccess::All]).await;
+            let thread_key = &case.thread_key;
+            let has_history = status.is_some();
+            if let Some(status) = status {
+                store.complete_execution(&case.execution_id).await.unwrap();
+                store
+                    .update_sandbox_assignment(thread_key, "sbx-old", &default_capabilities())
+                    .await
+                    .unwrap();
+                case.backend.set_observed_status("sbx-old", status);
+                store
+                    .append_messages(
+                        thread_key,
+                        &[SessionMessageInput {
+                            client_message_id: Some("previous".to_owned()),
+                            role: MessageRole::User,
+                            parts: vec![json!({"type":"text","text":"Previous question."})],
+                            metadata: json!({}),
+                        }],
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .append_event(
+                        thread_key,
+                        Some(&case.execution_id),
+                        "session.execution_completed",
+                        json!({"result_text":"Previous answer."}),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("delete from session_executions where execution_id = $1")
+                    .bind(&case.execution_id)
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+                store
+                    .append_messages(
+                        thread_key,
+                        &[SessionMessageInput {
+                            client_message_id: Some("imported".to_owned()),
+                            role: MessageRole::User,
+                            parts: vec![json!({"type":"text","text":"Imported thread context."})],
+                            metadata: json!({}),
+                        }],
+                    )
+                    .await
+                    .unwrap();
+            }
+            if fail_resume {
+                case.backend.fail_resume();
+            }
+            if warm {
+                case.insert_ready(&SessionRepoCacheAccess::All).await;
+            }
+            let user_part = json!({"type":"text","text":"Current question."});
+            store
+                .append_messages(
+                    thread_key,
+                    &[SessionMessageInput {
+                        client_message_id: Some("current".to_owned()),
+                        role: MessageRole::User,
+                        parts: vec![user_part.clone()],
+                        metadata: json!({"keep": "original"}),
+                    }],
+                )
+                .await
+                .unwrap();
+            let original_messages = store.list_messages(thread_key).await.unwrap();
+            let (io, stdout, stdin) = mock_io();
+            case.backend.push_io(io).await;
+            let mut stdin = tokio::io::BufReader::new(stdin).lines();
+            let attachment =
+                json!({"type":"attachment.chunk","attachmentId":"file-1","dataBase64":"aGk="});
+            let image = json!({"type":"image","url":"https://example.test/image.png"});
+            let execution = case.runtime.execute_session(thread_key, ExecuteSessionInput {
+                idempotency_key: Some("current".to_owned()),
+                metadata: None,
+                input_lines: vec![
+                    attachment.to_string(),
+                    json!({"type":"user", "model":"pinned", "message":{"content":[image.clone(), user_part.clone()]}}).to_string(),
+                ],
+                idle_timeout_ms: None,
+                max_duration_ms: None,
+            }).await.unwrap();
+            let line: Value =
+                serde_json::from_str(&stdin.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(line["type"], attachment["type"]);
+            assert_eq!(line["dataBase64"], attachment["dataBase64"]);
+
+            let line: Value =
+                serde_json::from_str(&stdin.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(line["model"], "pinned");
+            assert_eq!(
+                line["trace_metadata"]["execution_id"],
+                execution.execution_id
+            );
+            let parts = line["message"]["content"].as_array().unwrap();
+            if has_history && matches!(expected_source, "cold_create" | "warm_pool") {
+                let note = parts[0]["text"].as_str().unwrap();
+                assert!(note.contains("unpushed git branches"));
+                assert!(note.contains("[User] Previous question.\n[Assistant] Previous answer."));
+                assert!(!note.contains("Current question."));
+                assert_eq!(&parts[1..], &[image, user_part]);
+            } else {
+                assert_eq!(parts.as_slice(), &[image, user_part], "{expected_source}");
+            }
+            assert_eq!(
+                store.list_messages(thread_key).await.unwrap(),
+                original_messages
+            );
+            let sandbox_ready = events(&store, thread_key)
+                .await
+                .into_iter()
+                .find(|event| event.event_type == "session.sandbox_ready")
+                .unwrap();
+            assert_eq!(
+                sandbox_ready.payload["sandbox_ready_source"],
+                expected_source
+            );
+            let session = store.get_session(thread_key).await.unwrap();
+            if matches!(expected_source, "reused" | "resumed") {
+                assert_eq!(session.sandbox_id.as_deref(), Some("sbx-old"));
+                assert!(case.backend.created_specs().is_empty());
+            }
+            drop(stdout);
+        }
+        reset_test_store(&store).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12939,7 +13104,8 @@ mod adoption_tests {
             .await
             .expect("reuse existing sandbox");
 
-        assert_eq!(sandbox_id, "sbx-existing");
+        assert_eq!(sandbox_id.id, "sbx-existing");
+        assert!(!sandbox_id.newly_provisioned);
         assert_eq!(
             backend.proxy_ensures(),
             vec![(
@@ -14770,7 +14936,7 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn resume_failure_replaces_sandbox_and_preserves_harness_thread_id() {
+    async fn stopped_sandbox_resume_failure_replaces_and_preserves_harness_thread_id() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -14802,7 +14968,7 @@ mod adoption_tests {
             .execution
             .execution_id;
 
-        let backend = Arc::new(MockBackend::new(SandboxStatus::Suspended, Vec::new()));
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Stopped, Vec::new()));
         backend.fail_resume();
         let runtime = runtime_with(&store, backend);
         let sandbox_id = runtime
@@ -14821,7 +14987,8 @@ mod adoption_tests {
             .await
             .expect("resume failure should fall through to replacement");
 
-        assert_eq!(sandbox_id, "mock-sbx");
+        assert_eq!(sandbox_id.id, "mock-sbx");
+        assert!(sandbox_id.newly_provisioned);
         let session = store.get_session(&thread_key).await.unwrap();
         assert_eq!(session.sandbox_id, Some("mock-sbx".to_owned()));
         assert_eq!(
