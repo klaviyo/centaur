@@ -15,7 +15,9 @@ mod slack_proxy;
 mod stream_access;
 mod swarm_wakes;
 mod tool_discovery;
+mod watch_wake;
 pub use swarm_wakes::spawn_swarm_wakes;
+pub use watch_wake::WatchWakeConfig;
 pub mod types;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};

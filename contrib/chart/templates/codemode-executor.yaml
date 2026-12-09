@@ -83,6 +83,10 @@ spec:
             - name: CHART_RENDERER_URL
               value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port | quote }}
 {{- end }}
+{{- if and .Values.watch.enabled .Values.watch.url }}
+            - name: CENTAUR_WATCH_URL
+              value: {{ .Values.watch.url | quote }}
+{{- end }}
             - name: HOME
               value: /tmp
             # Verifies the turn token on every request. The executor holds no

@@ -196,6 +196,29 @@ spec:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sCENTAUR_JWT_SIGNING_SECRET" .Values.secretManager.envPrefix }}
+{{- if .Values.watch.enabled }}
+{{- $watchSecretName := .Values.watch.existingSecretName | default (include "centaur.secretEnvName" .) }}
+{{- $watchJwtKey := printf "%s%s" .Values.secretManager.envPrefix .Values.watch.jwtSigningSecretKey }}
+{{- $watchWakeKey := printf "%s%s" .Values.secretManager.envPrefix .Values.watch.wakeSigningSecretKey }}
+{{- if .Values.watch.existingSecretName }}
+{{- $watchJwtKey = .Values.watch.jwtSigningSecretKey }}
+{{- $watchWakeKey = .Values.watch.wakeSigningSecretKey }}
+{{- end }}
+{{- if .Values.watch.url }}
+            - name: CENTAUR_WATCH_URL
+              value: {{ .Values.watch.url | quote }}
+{{- end }}
+            - name: CENTAUR_WATCH_JWT_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $watchSecretName }}
+                  key: {{ $watchJwtKey }}
+            - name: CENTAUR_WATCH_WAKE_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $watchSecretName }}
+                  key: {{ $watchWakeKey }}
+{{- end }}
 {{- range $ingress := list
   (dict "enabled" .Values.slackbotv2.enabled "key" "SLACKBOT_API_KEY")
   (dict "enabled" .Values.discordbot.enabled "key" "DISCORDBOT_API_KEY")
@@ -678,6 +701,10 @@ spec:
 {{- if and .Values.chartRenderer.enabled (not (hasKey .Values.sandbox.extraEnv "CHART_RENDERER_URL")) }}
 {{- /* The chart Code Mode connector calls this renderer service through the proxy. */}}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CHART_RENDERER_URL" "value" (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port)) }}
+{{- end }}
+{{- if and .Values.watch.enabled .Values.watch.url (not (hasKey .Values.sandbox.extraEnv "CENTAUR_WATCH_URL")) }}
+{{- /* The watch tool and Code Mode connector call this service through the proxy. */}}
+{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CENTAUR_WATCH_URL" "value" .Values.watch.url) }}
 {{- end }}
 {{- if .Values.codex.customProviders }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CODEX_CUSTOM_PROVIDERS" "value" (.Values.codex.customProviders | toJson)) }}

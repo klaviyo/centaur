@@ -2,9 +2,9 @@ mod activity_summary;
 mod args;
 
 use centaur_api_server::{
-    ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
-    warm_slack_public_channel_cache,
+    ApiAuthConfig, AppState, WatchWakeConfig, build_router_with_app_state,
+    partition_slack_external_team_ids, spawn_scheduled_task_scheduler,
+    spawn_slack_channel_catalog_refresh, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{PromptSkill, SessionRuntime, SystemPromptSource};
 use centaur_session_sqlx::PgSessionStore;
@@ -44,6 +44,10 @@ async fn main() -> Result<(), ServerError> {
     );
 
     let mut app_state = AppState::unready(api_auth).with_hands_enabled(args.hands_enabled());
+    if let Some(config) = WatchWakeConfig::from_env().map_err(ServerError::UnsupportedConfig)? {
+        info!("centaur-watch wake endpoint enabled");
+        app_state = app_state.with_watch_wake(config);
+    }
     if let Some(pool) = args.console_db() {
         app_state = app_state.with_console_db(pool);
     }

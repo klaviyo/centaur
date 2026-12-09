@@ -1504,6 +1504,45 @@ impl SessionRuntime {
             .message_ids)
     }
 
+    /// Appends messages durably without forwarding them as steers to an active
+    /// execution. Used by queued wake receivers that never mid-turn steer.
+    pub async fn record_messages_without_steering(
+        &self,
+        thread_key: &ThreadKey,
+        messages: &[SessionMessageInput],
+    ) -> Result<Vec<String>, SessionRuntimeError> {
+        if messages.is_empty() {
+            return Err(SessionRuntimeError::BadRequest(
+                "messages must not be empty".to_owned(),
+            ));
+        }
+        let message_ids = self.store.append_messages(thread_key, messages).await?;
+        let _ = self.store.touch_session_sandbox_activity(thread_key).await;
+        self.spawn_session_title_generation(thread_key);
+        Ok(message_ids)
+    }
+
+    /// Returns the active execution or brain turn id for `thread_key`, if any.
+    pub async fn active_execution_id(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+    ) -> Result<Option<String>, SessionRuntimeError> {
+        if let Some(brain) = self.nanocode_brain(session) {
+            return Ok(brain.thread_status(thread_key).await?.running);
+        }
+        Ok(self
+            .store
+            .active_execution_for_thread(thread_key)
+            .await?
+            .map(|execution| execution.execution_id))
+    }
+
+    /// Returns whether `session` executes through the out-of-sandbox brain.
+    pub fn uses_nanocode_brain(&self, session: &Session) -> bool {
+        self.nanocode_brain(session).is_some()
+    }
+
     /// Appends messages and forwards user messages to the thread's active
     /// execution, reporting whether that steer was delivered.
     pub async fn append_messages_with_steering(

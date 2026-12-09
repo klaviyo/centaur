@@ -85,6 +85,9 @@ pub struct AppState {
     /// with the rest of the runtime, so routes can be mounted before it is
     /// ready.
     hands_enabled: bool,
+    /// Inbound `centaur-watch` doorbell wake configuration. `None` leaves
+    /// `POST /api/watch/wake` unmounted (fail-closed).
+    watch_wake: Option<crate::watch_wake::WatchWakeConfig>,
 }
 
 #[derive(Clone)]
@@ -105,7 +108,18 @@ impl AppState {
             console_write_db: None,
             console_session: None,
             hands_enabled: false,
+            watch_wake: None,
         }
+    }
+
+    /// Mount `POST /api/watch/wake` for `centaur-watch` doorbell notifications.
+    pub fn with_watch_wake(mut self, config: crate::watch_wake::WatchWakeConfig) -> Self {
+        self.watch_wake = Some(config);
+        self
+    }
+
+    pub(crate) fn watch_wake(&self) -> Option<&crate::watch_wake::WatchWakeConfig> {
+        self.watch_wake.as_ref()
     }
 
     /// Mount the hand lease routes. They answer once the runtime, with its
@@ -414,6 +428,14 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         app = app
             .route("/api/hands/leases", post(create_hand_lease))
             .route("/api/hands/leases/{lease_id}/touch", post(touch_hand_lease));
+    }
+    if state.watch_wake().is_some() {
+        // Watch wakes authenticate with Standard Webhooks HMAC signatures and
+        // enforce target session principal ownership inside the handler.
+        app = app.route(
+            "/api/watch/wake",
+            post(crate::watch_wake::handle_watch_wake),
+        );
     }
     if state.console_session().is_some() {
         app = app
