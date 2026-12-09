@@ -61,8 +61,8 @@ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 
 pub use brain::{
-    BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill, SystemPromptSource,
-    ThreadStatus, TurnInterrupt, TurnSubmitted,
+    BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill, RoleRunProfile,
+    SystemPromptSource, ThreadStatus, TurnInterrupt, TurnSubmitted,
 };
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
@@ -948,6 +948,31 @@ impl SessionRuntime {
             .model_for(session.persona_id.as_deref()?, &session.harness_type)
     }
 
+    /// What the Console roles of `principal` contribute to a session, when a
+    /// Console source is configured and its roles carry anything. A failed
+    /// lookup runs the session without the role rather than failing it.
+    async fn role_profile(
+        &self,
+        thread_key: &ThreadKey,
+        principal: Option<&str>,
+    ) -> Option<RoleRunProfile> {
+        let source = self.system_prompts.as_ref()?;
+        let principal = principal.map(str::trim).filter(|p| !p.is_empty())?;
+        match source.role_profile(principal).await {
+            Ok(profile) => profile,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_role_profile_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "reading the principal's role profile failed; the session runs without it"
+                );
+                None
+            }
+        }
+    }
+
     fn context(&self) -> RuntimeContext {
         RuntimeContext {
             store: self.store.clone(),
@@ -1306,8 +1331,23 @@ impl SessionRuntime {
             // Use the stored persona before the requested one so later persona
             // flags cannot change or invalidate an existing thread. Its
             // context is resolved once from the post-create session below.
+            if let Some(object) = session_metadata.as_object_mut() {
+                object.remove("role_harness_fallback");
+            }
+            let mut keep_role_harness = false;
             let existing = match self.store.get_session(thread_key).await {
-                Ok(session) => Some((session.persona_id, session.harness_type)),
+                Ok(session) => {
+                    keep_role_harness = principal_foreign_id.is_none()
+                        && on_harness_conflict == HarnessConflictPolicy::Reject
+                        && &session.harness_type != harness_type
+                        && self
+                            .store
+                            .get_session_metadata_text(thread_key, "role_harness_fallback")
+                            .await?
+                            .as_deref()
+                            == Some(harness_type.as_ref());
+                    Some((session.persona_id, session.harness_type))
+                }
                 Err(SessionStoreError::NotFound { .. }) => None,
                 Err(error) => return Err(error.into()),
             };
@@ -1327,32 +1367,57 @@ impl SessionRuntime {
             if let Some(context) = persona_resolution.context.as_ref() {
                 add_persona_metadata(&mut session_metadata, context);
             }
-            // A persona-pinned harness replaces the requested one, so a switch
-            // request can only move the session onto the pin. A session from
-            // before the pin keeps its harness while requests still match it.
             let requested_harness = harness_type;
-            let pinned_harness = persona_resolution
+            let persona_harness = persona_resolution
                 .persona_id
                 .as_deref()
                 .zip(self.personas.as_deref())
                 .and_then(|(persona_id, personas)| personas.harness_for(persona_id));
-            let harness_type = match pinned_harness {
-                Some(_) if existing_harness.as_ref() == Some(requested_harness) => {
+            let role_profile = if existing_harness.is_none() {
+                self.role_profile(thread_key, Some(&registered_principal.id))
+                    .await
+            } else {
+                None
+            };
+            // The fork's explicit-principal callers choose their harness, including
+            // named Slack bots that require nanocode.
+            let role_harness = role_profile
+                .as_ref()
+                .filter(|_| principal_foreign_id.is_none())
+                .and_then(|profile| profile.harness.as_deref())
+                .and_then(|harness| harness.parse::<HarnessType>().ok())
+                .filter(|harness| self.admit_harness(harness).is_ok());
+            if let Some(profile) = role_profile.as_ref() {
+                add_role_metadata(&mut session_metadata, profile);
+            }
+            if role_harness.is_some() {
+                session_metadata["role_harness_fallback"] = json!(requested_harness.as_ref());
+            }
+            let harness_type = match (role_harness.as_ref(), persona_harness) {
+                (Some(harness), _) => harness,
+                (None, _) if keep_role_harness => {
+                    existing_harness.as_ref().unwrap_or(requested_harness)
+                }
+                (None, Some(_)) if existing_harness.as_ref() == Some(requested_harness) => {
                     requested_harness
                 }
-                Some(pinned) => pinned,
-                None => requested_harness,
+                (None, Some(pinned)) => pinned,
+                (None, None) => requested_harness,
             };
-            // A persona-pinned harness can also select nanocode.
             self.admit_harness(harness_type)?;
             if harness_type != requested_harness {
+                let event = if role_harness.is_some() || keep_role_harness {
+                    "session_harness_selected_by_role"
+                } else {
+                    "session_harness_pinned_by_persona"
+                };
                 info!(
                     component = COMPONENT_SESSION_RUNTIME,
-                    event = "session_harness_pinned_by_persona",
+                    event,
                     thread_key = %thread_key,
                     requested_harness_type = %requested_harness,
                     harness_type = %harness_type,
-                    "persona-pinned harness replaced the requested harness"
+                    "session role or persona selected a different harness"
                 );
             }
             match self
@@ -2056,6 +2121,21 @@ impl SessionRuntime {
                 Some(model) => input_lines_with_persona_model(input_lines, model),
                 None => input_lines,
             };
+            // The role is read on every turn, so a change to it reaches the
+            // next turn of a running thread. Its instructions go in once, on
+            // the turn that starts the harness thread.
+            let role_profile = self
+                .role_profile(thread_key, session.iron_control_principal.as_deref())
+                .await;
+            let input_lines = match role_profile.as_ref() {
+                Some(profile) => input_lines_with_role(
+                    input_lines,
+                    profile,
+                    session.harness_thread_id.is_none(),
+                ),
+                None => input_lines,
+            };
+            let role_model = role_profile.as_ref().and_then(RoleRunProfile::model);
 
             let claim = if let Some(execution_id) = persisted_execution_id {
                 span.record("centaur.execution_id", execution_id);
@@ -2072,6 +2152,7 @@ impl SessionRuntime {
                             idle_timeout_ms,
                             max_duration_ms,
                             persona_model,
+                            role_model,
                         ),
                         persisted_request.expect("new executions have a persisted request"),
                     )
@@ -2392,9 +2473,14 @@ impl SessionRuntime {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
-        // The persisted request keeps the caller's lines; the driver pins
-        // them to the persona model when it writes them to the sandbox.
+        // The persisted request keeps the caller's lines; the driver applies
+        // any persona pin or role default model when it writes them to the
+        // sandbox.
+        let role_profile = self
+            .role_profile(thread_key, session.iron_control_principal.as_deref())
+            .await;
         let persona_model = self.persona_model(&session);
+        let role_model = role_profile.as_ref().and_then(RoleRunProfile::model);
 
         let request = persisted_execute_request(&input)?;
         let execution = self
@@ -2407,6 +2493,7 @@ impl SessionRuntime {
                     input.idle_timeout_ms,
                     input.max_duration_ms,
                     persona_model,
+                    role_model,
                 ),
                 request,
             )
@@ -2456,19 +2543,29 @@ impl SessionRuntime {
             )));
         }
         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
+        let role_profile = self
+            .role_profile(thread_key, session.iron_control_principal.as_deref())
+            .await;
+        let role_model = role_profile.as_ref().and_then(RoleRunProfile::model);
+        let role_reasoning = role_profile
+            .as_ref()
+            .and_then(RoleRunProfile::reasoning_effort);
         let line = input
             .input_lines
             .into_iter()
             .next()
             .expect("exactly one input line");
-        let lines = match self.persona_model(session) {
-            Some(model) => input_lines_with_persona_model(vec![line], model),
-            None => vec![line],
-        };
+        let line = input_line_with_pins(line, self.persona_model(session), None, true);
+        let line = input_line_with_pins(line, role_model, role_reasoning, false);
+        // Linked role skills already join `[Console skills]` via `prompt_skills`,
+        // so `role_prompt` only adds the role's repository context (if any).
+        let role_prompt = role_profile
+            .as_ref()
+            .and_then(RoleRunProfile::repos_instructions);
         let line = input_line_with_session_context(
             thread_key,
             &SessionTraceContext::for_execution(None, None, Some(&request_id)),
-            &lines[0],
+            &line,
         );
         let input_line = brain_input_line(&line)?;
         let grant = self
@@ -2476,7 +2573,11 @@ impl SessionRuntime {
             .await;
         let hands_token = self.brain_hands_token(thread_key, session, &request_id);
         let system_prompt = self
-            .brain_system_prompt(thread_key, grant.as_ref().map(|(_, grant)| grant))
+            .brain_system_prompt(
+                thread_key,
+                grant.as_ref().map(|(_, grant)| grant),
+                role_prompt.as_deref(),
+            )
             .await?;
         let submitted = brain
             .submit_turn(
@@ -2508,12 +2609,13 @@ impl SessionRuntime {
     /// The custom system prompt for one `nanocode` turn, or `None` when there
     /// is no source and nothing is set. It is, separated by rules: the listed
     /// Console skills (see [`Self::brain_prompt_skills`]), the deployment-wide
-    /// prompt, and for named bot sessions the bot's prompt. Failing to load a
-    /// bot's prompt fails the turn rather than running without its instructions.
+    /// prompt, the instructions of the principal's role, and for named bot
+    /// sessions the bot's prompt. A bot prompt lookup failure fails the turn.
     async fn brain_system_prompt(
         &self,
         thread_key: &ThreadKey,
         grant: Option<&TurnGrant>,
+        role_prompt: Option<&str>,
     ) -> Result<Option<String>, SessionRuntimeError> {
         let Some(source) = self.system_prompts.as_ref() else {
             return Ok(None);
@@ -2548,7 +2650,11 @@ impl SessionRuntime {
             Some(grant) => self.brain_prompt_skills(thread_key, source, grant).await,
             None => None,
         };
-        let parts: Vec<String> = [skills, deployment_prompt, bot_prompt]
+        let role_prompt = role_prompt
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let parts: Vec<String> = [skills, deployment_prompt, role_prompt, bot_prompt]
             .into_iter()
             .flatten()
             .collect();
@@ -7220,6 +7326,49 @@ fn remove_spec_env(spec: &mut SandboxSpec, name: &str) {
     spec.env.retain(|env| env.name != name);
 }
 
+/// Records which role's run settings a session started with.
+fn add_role_metadata(metadata: &mut Value, profile: &RoleRunProfile) {
+    if let (Value::Object(object), Some(role_id)) = (metadata, profile.role_id.as_deref()) {
+        object.insert(
+            "role".to_owned(),
+            json!({ "id": role_id, "name": profile.role_name }),
+        );
+    }
+}
+
+/// Applies a role's run settings to a sandbox turn's input lines. The role's
+/// model and reasoning effort act as defaults when the user turn does not
+/// specify a model (explicit `--model` overrides win). On the session's first
+/// turn the role's instructions lead the first user message: the sandbox's
+/// system prompt is composed before the session is known, so a turn note is
+/// how session-specific instructions reach the agent.
+fn input_lines_with_role(
+    input_lines: Vec<String>,
+    profile: &RoleRunProfile,
+    first_turn: bool,
+) -> Vec<String> {
+    let model = profile.model();
+    let reasoning = profile.reasoning_effort();
+    let mut instructions = first_turn.then(|| profile.instructions()).flatten();
+    input_lines
+        .into_iter()
+        .map(|line| {
+            let line = input_line_with_pins(line, model, reasoning, false);
+            let Some(note) = instructions.as_ref() else {
+                return line;
+            };
+            let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
+                return line;
+            };
+            if !prepend_user_note(&mut map, note.clone()) {
+                return line;
+            }
+            instructions = None;
+            Value::Object(map).to_string()
+        })
+        .collect()
+}
+
 fn add_persona_metadata(metadata: &mut Value, context: &PersonaContext) {
     if let Value::Object(object) = metadata {
         object.insert("persona".to_owned(), json!(context));
@@ -7779,26 +7928,54 @@ fn finish_execution_trace_span(span: &Span, status: &str) {
 fn input_lines_with_persona_model(input_lines: Vec<String>, model: &str) -> Vec<String> {
     input_lines
         .into_iter()
-        .map(|line| {
-            let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
-                return line;
-            };
-            if map.get("type").and_then(Value::as_str) != Some("user") {
-                return line;
-            }
-            let replaces_model = map
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|requested| !requested.is_empty() && requested != model);
-            if replaces_model {
-                map.remove("reasoning");
-            }
-            map.insert("model".to_owned(), json!(model));
-            map.remove("provider");
-            Value::Object(map).to_string()
-        })
+        .map(|line| input_line_with_pins(line, Some(model), None, true))
         .collect()
+}
+
+/// Pins a user turn's model and/or thinking level (reasoning effort).
+fn input_line_with_pins(
+    line: String,
+    model: Option<&str>,
+    thinking: Option<&str>,
+    override_existing: bool,
+) -> String {
+    if model.is_none() && thinking.is_none() {
+        return line;
+    }
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
+        return line;
+    };
+    if map.get("type").and_then(Value::as_str) != Some("user") {
+        return line;
+    }
+    let caller_model = map
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    let caller_reasoning = map
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .is_some();
+
+    if let Some(model) = model
+        && (override_existing || caller_model.is_none())
+    {
+        if caller_model.as_deref().is_some_and(|m| m != model) {
+            map.remove("reasoning");
+        }
+        map.insert("model".to_owned(), json!(model));
+        map.remove("provider");
+    }
+    if let Some(thinking) = thinking
+        && (override_existing || (!caller_reasoning && caller_model.is_none()))
+    {
+        map.insert("reasoning".to_owned(), json!(thinking));
+    }
+    Value::Object(map).to_string()
 }
 
 fn input_lines_with_session_context(
@@ -7916,15 +8093,16 @@ fn input_lines_with_user_note(lines: Vec<String>, note: &str) -> Vec<String> {
 /// surface). Notes are added only to `user`
 /// turns whose content is an array of message parts; every other shape is left
 /// untouched.
-fn prepend_user_note(map: &mut serde_json::Map<String, Value>, note: String) {
+fn prepend_user_note(map: &mut serde_json::Map<String, Value>, note: String) -> bool {
     if map.get("type").and_then(Value::as_str) != Some("user") {
-        return;
+        return false;
     }
     let Some(Value::Array(content)) = map.get_mut("message").and_then(|m| m.get_mut("content"))
     else {
-        return;
+        return false;
     };
     content.insert(0, json!({ "type": "text", "text": note }));
+    true
 }
 
 fn merge_session_context(
@@ -8277,13 +8455,17 @@ fn is_transient_steering_startup_error(error: &SessionRuntimeError) -> bool {
 
 fn harness_thread_id_from_output_line(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
-    let event_type = value.get("type").and_then(Value::as_str);
-    if event_type != Some("thread.started") {
+    let thread_id = if value.get("type").and_then(Value::as_str) == Some("thread.started") {
+        value.get("thread_id").or_else(|| value.get("threadId"))
+    } else if value.get("method").and_then(Value::as_str) == Some("thread/started") {
+        value
+            .get("params")
+            .and_then(|params| params.get("thread"))
+            .and_then(|thread| thread.get("id"))
+    } else {
         return None;
-    }
-    value
-        .get("thread_id")
-        .or_else(|| value.get("threadId"))
+    };
+    thread_id
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|thread_id| !thread_id.is_empty())
@@ -8468,12 +8650,23 @@ fn execution_metadata(
     idle_timeout_ms: Option<u64>,
     max_duration_ms: Option<u64>,
     persona_model: Option<&str>,
+    default_model: Option<&str>,
 ) -> Value {
     let mut metadata = default_metadata(metadata);
     if let Value::Object(object) = &mut metadata {
         // A persona-pinned model overrides whatever model the caller recorded.
+        // A role's default model fills in only when the caller did not specify one.
         if let Some(model) = persona_model {
             object.insert("model".to_owned(), json!(model));
+        } else if let Some(model) = default_model {
+            let has_caller_model = object
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|m| !m.is_empty());
+            if !has_caller_model {
+                object.insert("model".to_owned(), json!(model));
+            }
         }
         if let Some(value) = idle_timeout_ms {
             object.insert("idle_timeout_ms".to_owned(), json!(value));
@@ -10006,11 +10199,22 @@ mod tests {
             Some(2_000),
             Some(5_000),
             None,
+            Some("role-default"),
         );
 
         assert_eq!(metadata["source"], "test");
+        assert_eq!(metadata["model"], "role-default");
         assert_eq!(metadata["idle_timeout_ms"], 2_000);
         assert_eq!(metadata["max_duration_ms"], 5_000);
+
+        let explicit = execution_metadata(
+            Some(json!({"model": "caller-explicit"})),
+            None,
+            None,
+            None,
+            Some("role-default"),
+        );
+        assert_eq!(explicit["model"], "caller-explicit");
     }
 
     #[test]
@@ -10536,6 +10740,130 @@ mod tests {
             vec!["harness-server", "claude-code"],
             "a warm pool boots its own harness, not the workload default"
         );
+    }
+
+    fn role_profile_fixture() -> RoleRunProfile {
+        RoleRunProfile {
+            role_id: Some("role_1".to_owned()),
+            role_name: Some("Payments on-call".to_owned()),
+            harness: Some("codex".to_owned()),
+            model: Some("role-model".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+            repos: vec!["acme/payments".to_owned()],
+            skills: vec![
+                PromptSkill {
+                    name: "runbook".to_owned(),
+                    description: "How to triage a payment alert.".to_owned(),
+                },
+                PromptSkill {
+                    name: "refunds".to_owned(),
+                    description: "How refunds are issued.".to_owned(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn role_instructions_list_repos_and_skills_on_demand() {
+        let instructions = role_profile_fixture().instructions().unwrap();
+        assert!(instructions.starts_with("[Role: Payments on-call]"));
+        assert!(instructions.contains("acme/payments"));
+        assert!(instructions.contains("[Console skills]"));
+        assert!(instructions.contains("tools.centaur_skills.read"));
+        assert!(instructions.contains("- runbook: How to triage a payment alert."));
+        assert!(instructions.contains("- refunds: How refunds are issued."));
+
+        let repos_only = role_profile_fixture().repos_instructions().unwrap();
+        assert!(repos_only.contains("acme/payments"));
+        assert!(!repos_only.contains("runbook"));
+
+        let settings_only = RoleRunProfile {
+            model: Some("role-model".to_owned()),
+            ..RoleRunProfile::default()
+        };
+        assert_eq!(settings_only.instructions(), None);
+        assert_eq!(settings_only.repos_instructions(), None);
+    }
+
+    #[test]
+    fn harness_thread_id_recognizes_json_rpc_and_legacy_thread_started() {
+        assert_eq!(
+            harness_thread_id_from_output_line(
+                r#"{"method":"thread/started","params":{"thread":{"id":"thr_rpc_1"}}}"#
+            ),
+            Some("thr_rpc_1".to_owned())
+        );
+        assert_eq!(
+            harness_thread_id_from_output_line(
+                r#"{"type":"thread.started","thread_id":"thr_legacy_1"}"#
+            ),
+            Some("thr_legacy_1".to_owned())
+        );
+        assert_eq!(
+            harness_thread_id_from_output_line(r#"{"method":"turn/started","params":{}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn role_defaults_user_turns_without_overriding_explicit_model_and_instructs_only_the_first() {
+        let unpinned = r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}"#;
+        let explicit = r#"{"type":"user","model":"asked","provider":"p","message":{"content":[{"type":"text","text":"hi"}]}}"#;
+        let lines = |first_turn| {
+            input_lines_with_role(
+                vec![
+                    r#"{"type":"control"}"#.to_owned(),
+                    unpinned.to_owned(),
+                    explicit.to_owned(),
+                ],
+                &role_profile_fixture(),
+                first_turn,
+            )
+            .into_iter()
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .collect::<Vec<_>>()
+        };
+        let texts = |value: &Value| {
+            value["message"]["content"]
+                .as_array()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| part["text"].as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+
+        let first = lines(true);
+        assert_eq!(first[0], json!({ "type": "control" }));
+        assert_eq!(first[1]["model"], json!("role-model"));
+        assert_eq!(first[1]["reasoning"], json!("high"));
+        assert_eq!(first[1].get("provider"), None);
+        assert_eq!(first[2]["model"], json!("asked"));
+        assert_eq!(first[2]["provider"], json!("p"));
+        assert_eq!(first[2].get("reasoning"), None);
+        assert_eq!(texts(&first[1]).len(), 2);
+        assert!(texts(&first[1])[0].starts_with("[Role: Payments on-call]"));
+        assert_eq!(texts(&first[2]), ["hi"]);
+
+        let later = lines(false);
+        assert_eq!(later[1]["model"], json!("role-model"));
+        assert_eq!(later[2]["model"], json!("asked"));
+        assert_eq!(texts(&later[1]), ["hi"]);
+    }
+
+    #[test]
+    fn role_metadata_names_the_role_a_session_started_with() {
+        let mut metadata = json!({});
+        add_role_metadata(&mut metadata, &role_profile_fixture());
+        assert_eq!(
+            metadata,
+            json!({ "role": { "id": "role_1", "name": "Payments on-call" } })
+        );
+        let mut untouched = json!({});
+        add_role_metadata(&mut untouched, &RoleRunProfile::default());
+        assert_eq!(untouched, json!({}));
     }
 
     #[test]
@@ -11739,6 +12067,49 @@ mod adoption_tests {
 
             assert_eq!(outcome.session.harness_type, HarnessType::ClaudeCode);
             assert_eq!(outcome.session.persona_id.as_deref(), Some("pinned"));
+            assert!(!outcome.harness_switched);
+        }
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn role_harness_keeps_ingress_retries_on_the_created_session() {
+        struct RolePrompt;
+        #[async_trait::async_trait]
+        impl SystemPromptSource for RolePrompt {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+
+            async fn role_profile(&self, _id: &str) -> Result<Option<RoleRunProfile>, String> {
+                Ok(Some(RoleRunProfile {
+                    harness: Some("claudecode".to_owned()),
+                    ..RoleRunProfile::default()
+                }))
+            }
+        }
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key = ThreadKey::parse("test:role-harness-fallback").unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime =
+            runtime_with(&store, backend).with_system_prompt_source(Some(Arc::new(RolePrompt)));
+
+        for _ in 0..2 {
+            let outcome = runtime
+                .create_or_get_admitted_session(
+                    &thread_key,
+                    &HarnessType::Codex,
+                    None,
+                    None,
+                    HarnessConflictPolicy::Reject,
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.session.harness_type, HarnessType::ClaudeCode);
             assert!(!outcome.harness_switched);
         }
         reset_test_store(&store).await;

@@ -6,6 +6,7 @@
 //! share one database and run in parallel.
 
 use centaur_console_db::areas::secrets::SecretKind;
+use centaur_console_db::areas::{admin, principals};
 use centaur_console_db::invalidate::{self, Scope};
 use centaur_console_db::model::{self, ApiKey, ConsoleModel, StaticSecret};
 use centaur_console_db::write;
@@ -254,6 +255,66 @@ async fn invalidate_bumps_the_versions_rails_would() {
         .unwrap();
     assert_eq!(fixture.version(direct).await, 6);
     assert_eq!(fixture.version(in_role).await, 6);
+
+    let bystander = fixture.principal("bystander").await;
+    let existing_defaults: Vec<i64> = admin::roles(&fixture.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.assign_by_default)
+        .map(|row| row.id)
+        .collect();
+    let mut defaults = existing_defaults.clone();
+    defaults.push(role);
+    admin::replace_default_roles(&fixture.pool, &defaults)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(bystander).await, 1);
+    admin::replace_default_roles(&fixture.pool, &defaults)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(bystander).await, 1);
+
+    let write = serde_json::from_value(serde_json::json!({"channel_id": "C0123456789"})).unwrap();
+    principals::upsert_slack_channel_permission(
+        &fixture.pool,
+        principals::Grantee::Role(role),
+        &write,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.version(bystander).await, 2);
+    for (scope, expected) in [
+        (Scope::Role(role), 3),
+        (
+            Scope::Secret {
+                kind: SecretKind::Static,
+                id: secret,
+            },
+            4,
+        ),
+        (Scope::BrokerCredential(credential), 5),
+    ] {
+        invalidate::invalidate(&mut conn, scope).await.unwrap();
+        assert_eq!(fixture.version(bystander).await, expected);
+    }
+
+    admin::replace_default_roles(&fixture.pool, &existing_defaults)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(bystander).await, 6);
+    invalidate::invalidate(&mut conn, Scope::Role(role))
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(bystander).await, 6);
+
+    admin::replace_default_roles(&fixture.pool, &defaults)
+        .await
+        .unwrap();
+    principals::delete_role_with_actor(&fixture.pool, role, Some(fixture.admin))
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(bystander).await, 8);
 }
 
 #[tokio::test]

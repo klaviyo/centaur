@@ -55,7 +55,7 @@ pub async fn slack_channels(pool: &PgPool, principal_id: i64) -> Result<SlackCha
     let rows = sqlx::query(
         "SELECT channel_id, bool_or(upload_enabled) AS upload, bool_or(download_enabled) AS download, bool_or(history_enabled) AS history \
          FROM slack_channel_permissions \
-         WHERE principal_id = $1 OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1) \
+         WHERE principal_id = $1 OR role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = $1) \
          GROUP BY channel_id ORDER BY channel_id",
     )
     .bind(principal_id)

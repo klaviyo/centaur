@@ -40,6 +40,8 @@ pub enum Scope<'a> {
     Principal(i64),
     /// A set of principals changed; ids are deduplicated, each bumped once.
     Principals(&'a [i64]),
+    /// The set of default roles changed for every principal.
+    AllPrincipals,
     /// A role changed, so every principal that holds it changed.
     Role(i64),
     /// A grant was saved or destroyed: every principal it reaches, directly or
@@ -63,6 +65,7 @@ pub async fn invalidate(connection: &mut PgConnection, scope: Scope<'_>) -> Resu
     match scope {
         Scope::Principal(id) => bump_principals(connection, &[id]).await,
         Scope::Principals(ids) => bump_principals(connection, ids).await,
+        Scope::AllPrincipals => Ok(bump_all_principals(connection).await?),
         Scope::Role(role_id) => bump_grantee(connection, None, Some(role_id)).await,
         Scope::Grantee {
             principal_id,
@@ -71,6 +74,13 @@ pub async fn invalidate(connection: &mut PgConnection, scope: Scope<'_>) -> Resu
         Scope::Secret { kind, id } => bump_secret(connection, kind, id).await,
         Scope::BrokerCredential(id) => bump_broker_credential(connection, id).await,
     }
+}
+
+pub(crate) async fn bump_all_principals(connection: &mut PgConnection) -> sqlx::Result<()> {
+    sqlx::query("UPDATE principals SET sync_config_cache_version = sync_config_cache_version + 1")
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 /// Bumps each listed principal once.
@@ -92,7 +102,7 @@ async fn bump_principals(connection: &mut PgConnection, ids: &[i64]) -> Result<(
 }
 
 /// The distinct principal ids reachable through a grantee's grants.
-async fn grantee_principals(
+pub(crate) async fn grantee_principals(
     connection: &mut PgConnection,
     principal_id: Option<i64>,
     role_id: Option<i64>,
@@ -104,7 +114,7 @@ async fn grantee_principals(
         return Ok(Vec::new());
     };
     Ok(
-        sqlx::query_scalar("SELECT principal_id FROM principal_roles WHERE role_id = $1")
+        sqlx::query_scalar("SELECT principal_id FROM effective_principal_roles WHERE role_id = $1")
             .bind(role_id)
             .fetch_all(connection)
             .await?,
@@ -134,7 +144,7 @@ async fn bump_secret(
          WHERE id IN ( \
            SELECT principal_id FROM grants WHERE {} = $1 AND principal_id IS NOT NULL \
            UNION \
-           SELECT pr.principal_id FROM principal_roles pr \
+           SELECT pr.principal_id FROM effective_principal_roles pr \
            WHERE pr.role_id IN (SELECT role_id FROM grants WHERE {} = $1 AND role_id IS NOT NULL) \
          )",
         kind.grant_column(),
@@ -167,8 +177,8 @@ async fn bump_broker_credential(connection: &mut PgConnection, credential_id: i6
          ) \
          UPDATE principals SET sync_config_cache_version = sync_config_cache_version + 1 \
          WHERE id IN (SELECT principal_id FROM owner_grants) \
-            OR id IN (SELECT principal_roles.principal_id FROM principal_roles \
-                      JOIN owner_grants ON owner_grants.role_id = principal_roles.role_id)",
+            OR id IN (SELECT effective_principal_roles.principal_id FROM effective_principal_roles \
+                      JOIN owner_grants ON owner_grants.role_id = effective_principal_roles.role_id)",
     )
     .bind(credential_id)
     .execute(connection)

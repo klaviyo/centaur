@@ -1,5 +1,5 @@
-//! Console's singleton system settings and the roles assigned by default to new
-//! principals. The default-role replacement runs in the
+//! Console's singleton system settings and the default roles inherited
+//! dynamically by every principal. The default-role replacement runs in the
 //! same transaction as the settings write.
 
 use sqlx::PgPool;
@@ -7,6 +7,7 @@ use sqlx::postgres::PgConnection;
 use time::PrimitiveDateTime;
 
 use crate::areas::principals::{PrincipalError, Result as WriteResult};
+use crate::invalidate::{self, Scope};
 use crate::model::{ConsoleModel, SystemSetting as SystemSettingModel};
 use crate::write;
 use crate::{FieldErrors, Result};
@@ -175,7 +176,7 @@ pub async fn existing_role_ids(pool: &PgPool, role_ids: &[i64]) -> Result<Vec<i6
     )
 }
 
-/// Make exactly `role_ids` the roles new principals receive.
+/// Make exactly `role_ids` the default roles every principal inherits.
 pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> WriteResult<()> {
     let mut transaction = pool.begin().await?;
     replace_roles_in(&mut transaction, role_ids).await?;
@@ -184,16 +185,18 @@ pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> WriteResu
 }
 
 /// Both statements set a set of rows rather than one id, which the shared
-/// update helper does not address.
+/// update helper does not address. Default roles resolve dynamically across
+/// grants, permissions, and role profiles without materializing rows in
+/// `principal_roles`. Changing the set invalidates every principal's sync cache.
 async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> WriteResult<()> {
-    sqlx::query(
+    let disabled = sqlx::query(
         "UPDATE roles SET assign_by_default = false, updated_at = now() \
          WHERE assign_by_default AND NOT (id = ANY($1))",
     )
     .bind(role_ids)
     .execute(&mut *connection)
     .await?;
-    sqlx::query(
+    let enabled = sqlx::query(
         "UPDATE roles SET assign_by_default = true, updated_at = now() \
          WHERE id = ANY($1) AND NOT assign_by_default",
     )
@@ -216,5 +219,8 @@ async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> Wr
             error.into()
         }
     })?;
+    if disabled.rows_affected() + enabled.rows_affected() > 0 {
+        invalidate::invalidate(connection, Scope::AllPrincipals).await?;
+    }
     Ok(())
 }

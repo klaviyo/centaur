@@ -9,6 +9,7 @@
 use sqlx::PgPool;
 
 use crate::SetupError as Error;
+use crate::invalidate::bump_all_principals;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -118,6 +119,7 @@ async fn ensure_default_infra_role(
     .execute(&mut **tx)
     .await?;
     if updated.rows_affected() > 0 {
+        bump_all_principals(tx).await?;
         return Ok(());
     }
     sqlx::query(

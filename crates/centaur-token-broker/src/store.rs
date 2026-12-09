@@ -277,8 +277,8 @@ async fn invalidate_proxy_configs(
          ) \
          UPDATE principals SET sync_config_cache_version = sync_config_cache_version + 1 \
          WHERE id IN (SELECT principal_id FROM owner_grants) \
-            OR id IN (SELECT principal_roles.principal_id FROM principal_roles \
-                      JOIN owner_grants ON owner_grants.role_id = principal_roles.role_id)",
+            OR id IN (SELECT pr.principal_id FROM effective_principal_roles pr \
+                      JOIN owner_grants ON owner_grants.role_id = pr.role_id)",
     )
     .bind(id)
     .execute(connection)

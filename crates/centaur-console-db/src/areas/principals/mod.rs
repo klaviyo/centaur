@@ -18,29 +18,31 @@ mod write;
 pub use crate::areas::secrets::Grantee;
 pub use grant::{
     EffectiveGrantPayload, GrantPayload, GrantableSummary, GrantableSummaryPayload,
-    console_grant_payload, console_show_grant, create_grant, destroy_grant, effective_grants,
-    grant_payload, list_grants, show_grant,
+    console_grant_payload, console_grant_payload_in, console_show_grant, create_grant,
+    destroy_grant, effective_grants, grant_payload, list_grants, show_grant,
 };
+pub(crate) use read::permissions_payload;
 pub use read::{
     ConsolePrincipalPayload, PrincipalPayload, PrincipalView, RolePayload, RoleView,
     SlackChannelOption, SlackChannelOptionPayload, console_principal_payload,
     find_principal_by_foreign_id, find_principal_by_oid, find_role_by_foreign_id, find_role_by_oid,
     load_principal_view, load_role_view, permission_channel_ids, principal_payload,
-    principal_roles, role_payload, show_console_role, slack_catalog_configured,
-    slack_catalog_error, slack_channel_option, slack_channels,
+    principal_roles, role_payload, slack_catalog_configured, slack_catalog_error,
+    slack_channel_option, slack_channels,
 };
 pub(crate) use request::present;
 pub use request::{
-    AssignRole, ConsoleRoleWrite, GrantWrite, PermissionSetWrite, PermissionWrite, PrincipalWrite,
-    RoleWrite,
+    AssignRole, GrantWrite, PermissionSetWrite, PermissionWrite, PrincipalWrite, RoleWrite,
 };
 pub use write::{
-    assign_role, create_console_role, create_principal, create_role, delete_principal, delete_role,
-    destroy_slack_channel_permission, principal_roles_payload, remove_role,
-    replace_slack_channel_permissions, update_console_role, upsert_principal, upsert_role,
+    assign_role, create_principal, create_role, delete_principal, delete_role,
+    delete_role_with_actor, destroy_slack_channel_permission, principal_roles_payload, remove_role,
+    replace_slack_channel_permissions, upsert_principal, upsert_role,
     upsert_slack_channel_permission,
 };
-pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx};
+pub(crate) use write::{
+    create_principal_in_tx, delete_principal_in_tx, replace_permissions_in_tx, validate_role_fields,
+};
 
 use std::collections::BTreeMap;
 
@@ -287,24 +289,6 @@ pub(crate) fn role_summary(row: &RoleRow) -> RoleSummaryPayload {
         foreign_id: row.foreign_id.clone(),
         name: row.name.clone(),
     }
-}
-
-/// The distinct principal ids reachable through a grantee's grants.
-pub(crate) async fn grantee_principals(
-    conn: &mut sqlx::PgConnection,
-    principal_id: Option<i64>,
-    role_id: Option<i64>,
-) -> sqlx::Result<Vec<i64>> {
-    if let Some(id) = principal_id {
-        return Ok(vec![id]);
-    }
-    let Some(role_id) = role_id else {
-        return Ok(Vec::new());
-    };
-    sqlx::query_scalar("SELECT principal_id FROM principal_roles WHERE role_id = $1")
-        .bind(role_id)
-        .fetch_all(conn)
-        .await
 }
 
 /// The singleton row a principal write needs, without creating it.

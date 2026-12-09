@@ -156,12 +156,19 @@ pub fn grant_payload(row: &GrantRow) -> Result<GrantPayload> {
 
 /// The console grant payload: the base payload plus `grantable`.
 pub async fn console_grant_payload(pool: &PgPool, row: &GrantRow) -> Result<GrantPayload> {
+    let mut conn = pool.acquire().await?;
+    console_grant_payload_in(&mut conn, row).await
+}
+
+pub async fn console_grant_payload_in(
+    conn: &mut sqlx::PgConnection,
+    row: &GrantRow,
+) -> Result<GrantPayload> {
     let mut payload = grant_payload(row)?;
     let (kind, secret_id) = row
         .grantable()
         .ok_or_else(|| PrincipalError::Internal("grant has no grantable".to_owned()))?;
-    let mut conn = pool.acquire().await?;
-    if let Some(summary) = grantable_summary(&mut conn, kind, secret_id).await? {
+    if let Some(summary) = grantable_summary(conn, kind, secret_id).await? {
         payload.grantable = Some(summary.payload());
     }
     Ok(payload)
@@ -306,16 +313,18 @@ pub async fn create_grant(
         &[column, secret_column, "priority", "created_by_id"],
         GRANT_COLUMNS,
     );
+    let mut tx = pool.begin().await?;
     let insert: std::result::Result<GrantRow, sqlx::Error> = sqlx::query_as(&sql)
         .bind(id)
         .bind(summary.id)
         .bind(priority)
         .bind(created_by)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await;
     let row = match insert {
         Ok(row) => row,
         Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            tx.rollback().await?;
             let row: GrantRow = sqlx::query_as(&format!(
                 "SELECT {GRANT_COLUMNS} FROM grants WHERE {column} = $1 AND {secret_column} = $2"
             ))
@@ -327,31 +336,34 @@ pub async fn create_grant(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut conn = pool.acquire().await?;
     invalidate::invalidate(
-        &mut conn,
+        &mut tx,
         Scope::Grantee {
             principal_id: row.principal_id,
             role_id: row.role_id,
         },
     )
     .await?;
+    tx.commit().await?;
     Ok((row, true))
 }
 
 /// The grant rows of one grantee, in insertion order.
-pub async fn list_grants(pool: &PgPool, grantee: Grantee) -> Result<Vec<GrantRow>> {
+pub async fn list_grants<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    grantee: Grantee,
+) -> Result<Vec<GrantRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {GRANT_COLUMNS} FROM grants WHERE {} = $1 ORDER BY created_at ASC, id ASC",
         grantee.column()
     ))
     .bind(grantee.id())
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?)
 }
 
 fn effective_condition() -> &'static str {
-    "g.principal_id = $1 OR g.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1)"
+    "g.principal_id = $1 OR g.role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = $1)"
 }
 
 /// One count per kind, in [`SecretKind::ALL`] order.

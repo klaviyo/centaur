@@ -341,6 +341,21 @@ impl PgSessionStore {
         Ok(title)
     }
 
+    pub async fn get_session_metadata_text(
+        &self,
+        thread_key: &ThreadKey,
+        key: &str,
+    ) -> Result<Option<String>, SessionStoreError> {
+        Ok(
+            sqlx::query_scalar("select metadata ->> $2 from sessions where thread_key = $1")
+                .bind(thread_key.as_str())
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten(),
+        )
+    }
+
     pub async fn append_messages(
         &self,
         thread_key: &ThreadKey,

@@ -186,13 +186,13 @@ async fn provisions_the_rails_row_and_assignments() {
         json!({ "managed-by": "centaur", "centaur.sandbox_repo_cache": "all" }),
         "the sandbox repo-cache label plus managed-by"
     );
-    // The principal insert itself leaves the version at 0; the `user-mcp`
-    // PrincipalRole insert bumps it once, and the default-role insert does not.
+    // Only the explicit user-mcp assignment bumps the version. Default roles
+    // resolve dynamically without materializing principal_roles rows.
     assert_eq!(version, 1);
     let roles = fixture.role_ids(principal.id).await;
     assert!(
-        roles.contains(&default_role),
-        "after_create :assign_default_roles, got {roles:?}"
+        !roles.contains(&default_role),
+        "default roles resolve dynamically without materializing principal_roles, got {roles:?}"
     );
     assert!(
         roles.contains(&"user-mcp".to_owned()),

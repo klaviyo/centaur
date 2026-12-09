@@ -389,8 +389,13 @@ impl SessionRuntime {
             max_duration_ms: None,
         };
         let peer_metadata = metadata["peer"].clone();
-        let execution_metadata =
-            execution_metadata(Some(metadata), None, None, self.persona_model(&session));
+        let execution_metadata = execution_metadata(
+            Some(metadata),
+            None,
+            None,
+            self.persona_model(&session),
+            None,
+        );
         Ok(PeerSpawnPreparation::Ready(Box::new(PreparedPeerSpawn {
             principal: input.principal.to_owned(),
             parent_thread_key: input.parent_thread_key.clone(),
