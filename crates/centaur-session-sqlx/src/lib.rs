@@ -56,6 +56,16 @@ pub struct ClaimExecutionResult {
     pub claimed: bool,
 }
 
+/// A recent transcript entry. Completion events supply replies that ingress
+/// clients did not write to `session_messages`.
+#[derive(Debug, FromRow)]
+pub struct RecoveryMessage {
+    pub message_id: Option<String>,
+    pub client_message_id: Option<String>,
+    pub role: String,
+    pub parts: Value,
+}
+
 /// An active execution whose stdout-owner lease was released by
 /// [`PgSessionStore::release_stdout_owned_executions`].
 #[derive(Clone, Debug)]
@@ -448,6 +458,59 @@ impl PgSessionStore {
         .await?;
 
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// Newest first, as of when the current execution was queued. Ingress can
+    /// import thread history before the first execution ever starts.
+    pub async fn list_recovery_messages(
+        &self,
+        execution: &SessionExecution,
+        limit: i64,
+    ) -> Result<Vec<RecoveryMessage>, SessionStoreError> {
+        Ok(sqlx::query_as::<_, RecoveryMessage>(
+            r#"
+            with recent_messages as (
+                select message_id, client_message_id, role, parts, created_at, message_id as sort_id
+                from session_messages
+                where thread_key = $1 and created_at <= $2 and role in ('user', 'assistant')
+                    and exists (
+                        select 1 from session_executions where thread_key = $1 and created_at < $2
+                    )
+                order by created_at desc, message_id desc
+                limit $3
+            ), recent_executions as (
+                select execution_id
+                from session_executions
+                where thread_key = $1 and created_at < $2 and status = 'completed'
+                order by created_at desc, execution_id desc
+                limit $3
+            ), transcript as (
+                select * from recent_messages
+                union all
+                select null, null, 'assistant',
+                    jsonb_build_array(jsonb_build_object('type', 'text', 'text', e.payload->>'result_text')),
+                    e.created_at, r.execution_id
+                from recent_executions r
+                join session_events e using (execution_id)
+                where e.event_type = 'session.execution_completed' and e.created_at <= $2
+                    and e.payload->>'result_text' is not null
+            )
+            select message_id, client_message_id, role,
+                (select coalesce(jsonb_agg(part order by position), '[]'::jsonb)
+                 from jsonb_array_elements(case jsonb_typeof(parts)
+                     when 'array' then parts else jsonb_build_array(parts)
+                 end) with ordinality as p(part, position)
+                 where jsonb_typeof(part) = 'string' or part->>'type' = 'text') as parts
+            from transcript
+            order by created_at desc, sort_id desc
+            limit $3
+            "#,
+        )
+        .bind(execution.thread_key.as_str())
+        .bind(execution.created_at)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn create_execution(

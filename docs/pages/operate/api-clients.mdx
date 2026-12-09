@@ -84,6 +84,10 @@ or within 30 seconds of the client being disabled, its secret rotated, or its
 `sessions:read` scope removed. Request a new token and resume from the last
 event id.
 
+To suspend an idle sandbox and preserve its state, send
+`POST /api/session/{key}/pause` with `sessions:write`. The next turn resumes
+the sandbox.
+
 When a session will not be used again, for example at the end of an eval,
 release its sandbox instead of waiting for the idle timeout:
 

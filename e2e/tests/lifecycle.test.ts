@@ -39,6 +39,26 @@ test('a thread is answered after its sandbox pod is killed', async () => {
   expect(after.reply).toBe(second.text)
 }, 3 * turnTimeoutMs)
 
+test('a replacement sandbox receives the durable conversation', async () => {
+  const first = model.says('The prior answer survives.')
+  const second = model.says('Answered after replacement.')
+  const thread = await slack.mention('--codex Remember the prior question.', first)
+  const before = await thread.nextTurn()
+  expect(before.request?.userMessage).not.toContain('fresh replacement sandbox')
+
+  const release = await api.ok('DELETE', `/api/session/${encodeURIComponent(thread.key)}/sandbox`)
+  expect(release.released).toBe(true)
+  await thread.mention('Follow up after replacement.', second)
+  const after = await thread.nextTurn()
+
+  expect(after.reply).toBe(second.text)
+  expect(after.sandbox.id).not.toBe(before.sandbox.id)
+  expect(after.request?.userMessage).toContain('fresh replacement sandbox')
+  expect(after.request?.userMessage).toContain('Remember the prior question.')
+  expect(after.request?.userMessage).toContain(first.text)
+  expect(after.request?.userText).toContain('Follow up after replacement.')
+}, 3 * turnTimeoutMs)
+
 test('a thread carries on in the same sandbox after an api-rs restart', async () => {
   const first = model.says('First answer.')
   const second = model.says('Second answer.')

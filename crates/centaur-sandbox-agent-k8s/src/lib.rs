@@ -402,23 +402,10 @@ impl AgentSandboxBackend {
             .await
             .map_err(|err| map_kube_error("patch sandbox resources", err))?;
 
-        // `resume` also repairs Created sandboxes, whose old Pod can already
-        // exist. Recreate that Pod after updating the durable template so the
-        // running container cannot retain the previous resources.
-        self.recreate_existing_pod(id, sandbox_suspended(sandbox))
-            .await
+        Ok(())
     }
 
-    async fn recreate_existing_pod(&self, id: &SandboxId, suspended: bool) -> SandboxResult<()> {
-        let Some(pod) = self.get_pod(id).await? else {
-            return Ok(());
-        };
-        // Keep resume idempotent for an already-running sandbox. Suspended
-        // sandboxes and Created (terminating, Pending, or unready) Pods must
-        // finish replacement from the updated template.
-        if !suspended && pod.metadata.deletion_timestamp.is_none() && pod_ready(&pod) {
-            return Ok(());
-        }
+    async fn recreate_pod(&self, id: &SandboxId, pod: Pod) -> SandboxResult<()> {
         let uid = pod
             .metadata
             .uid
@@ -442,6 +429,23 @@ impl AgentSandboxBackend {
             }
         }
         self.wait_until_pod_instance_changes(id, &uid).await
+    }
+
+    async fn state_pvc_uid(&self, id: &SandboxId) -> SandboxResult<String> {
+        let name = state_pvc_name(id);
+        let pvc = self
+            .persistent_volume_claims()
+            .get(&name)
+            .await
+            .map_err(|err| map_kube_error("get sandbox state pvc", err))?;
+        if pvc.metadata.deletion_timestamp.is_some() {
+            return Err(SandboxError::NotReady(format!(
+                "sandbox state pvc {name} is being deleted"
+            )));
+        }
+        pvc.metadata
+            .uid
+            .ok_or_else(|| SandboxError::backend(format!("sandbox state pvc {name} has no uid")))
     }
 
     async fn delete_state_pvc(&self, id: &SandboxId) -> SandboxResult<()> {
@@ -882,9 +886,31 @@ impl SandboxBackend for AgentSandboxBackend {
     }
 
     async fn resume(&self, id: &SandboxId) -> SandboxResult<()> {
-        // Resume only has the sandbox id, not the spec, so rebind the proxy to
-        // the principal recorded at create rather than re-resolving from spec.
-        let resolved_iron_proxy = self.resolve_iron_proxy_for_resume(id).await?;
+        let sandbox = self
+            .get_sandbox(id)
+            .await?
+            .filter(|sandbox| sandbox.metadata.deletion_timestamp.is_none())
+            .ok_or_else(|| SandboxError::NotFound(id.as_str().to_owned()))?;
+        // The controller can provision an empty claim when one is missing.
+        // Verify that the original claim survives before reporting a resume.
+        let state_uid = if sandbox
+            .spec
+            .volume_claim_templates
+            .as_ref()
+            .is_some_and(|claims| {
+                claims.iter().any(|claim| {
+                    claim
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.name.as_deref())
+                        == Some("state")
+                })
+            }) {
+            Some(self.state_pvc_uid(id).await?)
+        } else {
+            None
+        };
+        let resolved_iron_proxy = self.resolve_iron_proxy_for_resume(id, &sandbox).await?;
         if let Err(err) = self
             .create_iron_proxy_resources(id, resolved_iron_proxy.as_ref())
             .await
@@ -894,39 +920,47 @@ impl SandboxBackend for AgentSandboxBackend {
         }
         // The proxy resources were recreated, so re-bind them to the sandbox
         // for cascade deletion.
-        let sandbox = self.get_sandbox(id).await?;
-        match &sandbox {
-            Some(sandbox) => {
-                if let Err(error) = self.adopt_iron_proxy_resources(id, sandbox).await {
-                    tracing::warn!(
-                        sandbox_id = id.as_str(),
-                        %error,
-                        "failed to set ownerReferences on resumed iron-proxy resources"
-                    );
-                }
-            }
-            None => tracing::warn!(
+        if let Err(error) = self.adopt_iron_proxy_resources(id, &sandbox).await {
+            tracing::warn!(
                 sandbox_id = id.as_str(),
-                "sandbox CR missing during resume; recreated iron-proxy resources are unowned"
-            ),
+                %error,
+                "failed to set ownerReferences on resumed iron-proxy resources"
+            );
         }
-        // A pod that was deleted out from under a `Suspended`/`Created`
-        // sandbox (janitor, node pressure, manual reap) comes back through
-        // this same resume path. Reassert the capability labels recorded on
-        // the Sandbox onto its pod template, so the recreated agent pod keeps
-        // the observability label.
-        let capability_labels = sandbox
-            .as_ref()
-            .map(sandbox_capability_labels)
-            .unwrap_or_default();
-        // Do not scale up with stale fleet policy. The container-name test
-        // makes the replacement atomic against a reordered pod template.
-        if let Some(sandbox) = &sandbox {
-            self.apply_configured_resources(id, sandbox).await?;
+
+        self.apply_configured_resources(id, &sandbox).await?;
+        let pod = self.get_pod(id).await?;
+        let stopped = sandbox_status_from_pod(false, pod.as_ref()) == SandboxStatus::Stopped;
+        if stopped && state_uid.is_none() {
+            return Err(SandboxError::NotReady(format!(
+                "sandbox {} has no state pvc to recover",
+                id.as_str()
+            )));
         }
+        let capability_labels = sandbox_capability_labels(&sandbox);
         self.patch_sandbox_merge(id, sandbox_resume_patch(&capability_labels))
             .await?;
-        self.wait_until_running(id).await
+        if let Some(pod) = pod
+            && (stopped
+                || (self.config.default_resources.is_some()
+                    && (sandbox_suspended(&sandbox)
+                        || pod.metadata.deletion_timestamp.is_some()
+                        || !pod_ready(&pod))))
+        {
+            // A terminal pod keeps its name until it is deleted. The controller
+            // recreates it from the Sandbox template and mounts the same claim.
+            self.recreate_pod(id, pod).await?;
+        }
+        self.wait_until_running(id).await?;
+        if let Some(uid) = state_uid
+            && self.state_pvc_uid(id).await? != uid
+        {
+            return Err(SandboxError::NotReady(format!(
+                "sandbox {} state pvc was replaced during resume",
+                id.as_str()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -2447,6 +2481,102 @@ mod tests {
             sandbox_status_from_pod(false, Some(&failed_pod)),
             SandboxStatus::Stopped
         );
+    }
+
+    #[tokio::test]
+    async fn resume_replaces_terminal_pods_on_the_same_state_claim() {
+        for phase in ["Failed", "Succeeded"] {
+            let backend = resume_fixture(phase, true, Some("state-uid"));
+            let id = SandboxId::new("asbx-test");
+            backend.resume(&id).await.expect("recover terminal pod");
+            assert_eq!(backend.status(&id).await.unwrap(), SandboxStatus::Running);
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_fails_when_the_sandbox_or_state_claim_is_missing() {
+        for (sandbox_exists, claim_uid) in [(false, Some("state-uid")), (true, None)] {
+            let backend = resume_fixture("Failed", sandbox_exists, claim_uid);
+            assert!(matches!(
+                backend.resume(&SandboxId::new("asbx-test")).await,
+                Err(SandboxError::NotFound(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_a_state_claim_replaced_during_recovery() {
+        let backend = resume_fixture("Failed", true, Some("replacement-uid"));
+        let error = backend
+            .resume(&SandboxId::new("asbx-test"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SandboxError::NotReady(detail) if detail.contains("was replaced")));
+    }
+
+    fn resume_fixture(
+        phase: &'static str,
+        sandbox_exists: bool,
+        claim_uid_after_recovery: Option<&'static str>,
+    ) -> AgentSandboxBackend {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::{
+            Json, Router,
+            body::to_bytes,
+            extract::Request,
+            http::{Method, StatusCode},
+        };
+
+        let id = SandboxId::new("asbx-test");
+        let config = AgentSandboxConfig::new("centaur", test_iron_control_settings())
+            .state_volume(StateVolumeConfig::new("/home/agent/state", "10Gi"));
+        let sandbox = serde_json::to_value(
+            build_agent_sandbox(&id, &SandboxSpec::new("agent:test"), &config).unwrap(),
+        )
+        .unwrap();
+        let replaced = Arc::new(AtomicBool::new(false));
+        let app = Router::new().fallback(move |request: Request| {
+            let sandbox = sandbox.clone();
+            let replaced = Arc::clone(&replaced);
+            async move {
+                let resource = request.uri().path().split('/').rev().nth(1).unwrap();
+                let did_replace = replaced.load(Ordering::SeqCst);
+                let response = match (request.method(), resource) {
+                    (&Method::GET | &Method::PATCH, "sandboxes") if sandbox_exists => sandbox,
+                    (&Method::GET, "persistentvolumeclaims") if claim_uid_after_recovery.is_some() => json!({
+                        "apiVersion": "v1",
+                        "kind": "PersistentVolumeClaim",
+                        "metadata": {
+                            "name": "state-asbx-test",
+                            "uid": if did_replace { claim_uid_after_recovery.unwrap() } else { "state-uid" },
+                        }
+                    }),
+                    (&Method::GET, "pods") => {
+                        let (phase, uid) = if did_replace { ("Running", "new-pod") } else { (phase, "old-pod") };
+                        let mut pod = pod_json("asbx-test", phase, did_replace, None);
+                        pod["metadata"]["uid"] = json!(uid);
+                        pod
+                    }
+                    (&Method::DELETE, "pods") => {
+                        let body = to_bytes(request.into_body(), 4096).await.unwrap();
+                        let delete: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(delete["preconditions"]["uid"], "old-pod");
+                        assert!(!replaced.swap(true, Ordering::SeqCst));
+                        json!({"apiVersion": "v1", "kind": "Status", "status": "Success"})
+                    }
+                    (&Method::GET, "sandboxes" | "persistentvolumeclaims") => {
+                        return (StatusCode::NOT_FOUND, Json(json!({
+                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "reason": "NotFound", "message": "resource missing", "code": 404
+                        })));
+                    }
+                    _ => panic!("unexpected Kubernetes request: {} {}", request.method(), request.uri()),
+                };
+                (StatusCode::OK, Json(response))
+            }
+        });
+        AgentSandboxBackend::new(Client::new(app, "centaur"), config)
     }
 
     #[test]
