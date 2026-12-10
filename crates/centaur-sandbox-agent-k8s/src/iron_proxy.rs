@@ -327,22 +327,19 @@ impl AgentSandboxBackend {
         })
     }
 
-    /// Resolve the proxy for a resume, where only the sandbox id is known.
-    /// Rebinds to the principal stamped on the sandbox at create (read back off
-    /// its annotation, so it survives pause and api-rs restarts). Returns `None`
-    /// when the sandbox has no proxy or carries no principal annotation.
+    /// Rebind the proxy to the session principal recorded when the Sandbox was
+    /// created. Deliberately omits any previous turn's requester principal so
+    /// recreated pods and init containers never boot under stale user grants;
+    /// `ensure_session_sandbox` reasserts the current turn's requester once
+    /// resume completes.
     pub(crate) async fn resolve_iron_proxy_for_resume(
         &self,
         id: &SandboxId,
+        sandbox: &crate::crd::Sandbox,
     ) -> SandboxResult<Option<ResolvedIronProxy>> {
         if self.config.iron_proxy.is_none() {
             return Ok(None);
         }
-        let sandbox = self
-            .sandboxes()
-            .get(id.as_str())
-            .await
-            .map_err(|err| map_kube_error("get sandbox for resume", err))?;
         let annotations = sandbox.metadata.annotations.as_ref();
         let principal_id = annotations
             .and_then(|annotations| annotations.get(crate::IRON_CONTROL_PRINCIPAL_ANNOTATION))
@@ -350,19 +347,13 @@ impl AgentSandboxBackend {
         let Some(principal_id) = principal_id else {
             return Ok(None);
         };
-        // Carry the last turn's requester across the pause so the recreated
-        // proxy row does not silently drop it before the post-resume ensure
-        // call re-asserts the current turn's binding.
-        let requester_principal_id = annotations
-            .and_then(|annotations| annotations.get(crate::IRON_CONTROL_REQUESTER_ANNOTATION))
-            .cloned();
-        let pg = self.resolved_pg_for_recreation(Some(&sandbox));
+        let pg = self.resolved_pg_for_recreation(Some(sandbox));
         let replace_placeholders = self.effective_replace_placeholders(&principal_id).await?;
-        let observability_enabled = sandbox_observability_enabled(&sandbox);
+        let observability_enabled = sandbox_observability_enabled(sandbox);
         Ok(Some(self.resolved_iron_proxy_for_principal(
             id,
             principal_id,
-            requester_principal_id,
+            None,
             BTreeMap::new(),
             ResolvedIronProxyRuntime {
                 pg,

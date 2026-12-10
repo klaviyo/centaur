@@ -56,6 +56,30 @@ pub struct ClaimExecutionResult {
     pub claimed: bool,
 }
 
+/// Durable conversation continuity and crash-loop recovery state tracked on
+/// the `sessions` row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionRecoveryState {
+    pub continuity_sandbox_id: Option<String>,
+    pub continuity_instance_id: Option<String>,
+    pub continuity_epoch_at: OffsetDateTime,
+    pub continuity_has_history: bool,
+    pub sandbox_recovery_failures: i32,
+}
+
+/// A recent transcript entry for durable conversation recovery. Canonical
+/// assistant replies live in `session_messages` (keyed by execution id), while
+/// legacy pre-migration completion events fill in only when no canonical row
+/// exists for that execution.
+#[derive(Debug, FromRow)]
+pub struct RecoveryMessage {
+    pub message_id: Option<String>,
+    pub client_message_id: Option<String>,
+    pub role: String,
+    pub parts: Value,
+    pub metadata: Value,
+}
+
 /// An active execution whose stdout-owner lease was released by
 /// [`PgSessionStore::release_stdout_owned_executions`].
 #[derive(Clone, Debug)]
@@ -440,7 +464,7 @@ impl PgSessionStore {
             select message_id, client_message_id, thread_key, role, parts, metadata, created_at
             from session_messages
             where thread_key = $1
-            order by created_at, message_id
+            order by created_at, seq, message_id
             "#,
         )
         .bind(thread_key.as_str())
@@ -448,6 +472,228 @@ impl PgSessionStore {
         .await?;
 
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    pub async fn get_session_recovery_state(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<SessionRecoveryState, SessionStoreError> {
+        #[derive(FromRow)]
+        struct RecoveryStateRow {
+            continuity_sandbox_id: Option<String>,
+            continuity_instance_id: Option<String>,
+            continuity_epoch_at: OffsetDateTime,
+            continuity_has_history: bool,
+            sandbox_recovery_failures: i32,
+        }
+
+        let row = sqlx::query_as::<_, RecoveryStateRow>(
+            r#"
+            select
+                continuity_sandbox_id,
+                continuity_instance_id,
+                continuity_epoch_at,
+                continuity_has_history,
+                sandbox_recovery_failures
+            from sessions
+            where thread_key = $1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| SessionStoreError::NotFound {
+            thread_key: thread_key.as_str().to_owned(),
+        })?;
+
+        Ok(SessionRecoveryState {
+            continuity_sandbox_id: row.continuity_sandbox_id,
+            continuity_instance_id: row.continuity_instance_id,
+            continuity_epoch_at: row.continuity_epoch_at,
+            continuity_has_history: row.continuity_has_history,
+            sandbox_recovery_failures: row.sandbox_recovery_failures,
+        })
+    }
+
+    /// Record that the live sandbox pod instance has established conversation
+    /// continuity (either by accepting turn 1, natively resuming on a verified
+    /// state claim, or receiving a recovered transcript).
+    pub async fn record_session_continuity(
+        &self,
+        thread_key: &ThreadKey,
+        sandbox_id: &str,
+        instance_id: Option<&str>,
+    ) -> Result<(), SessionStoreError> {
+        sqlx::query(
+            r#"
+            update sessions
+            set continuity_sandbox_id = $2,
+                continuity_instance_id = $3,
+                continuity_has_history = true,
+                updated_at = now()
+            where thread_key = $1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(sandbox_id)
+        .bind(instance_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Increment the consecutive crash/recovery failure counter for `sandbox_id`
+    /// and return the updated count (or `0` if the session moved to another
+    /// sandbox).
+    pub async fn increment_sandbox_recovery_failures(
+        &self,
+        thread_key: &ThreadKey,
+        sandbox_id: &str,
+    ) -> Result<i32, SessionStoreError> {
+        let count = sqlx::query_scalar::<_, i32>(
+            r#"
+            update sessions
+            set sandbox_recovery_failures = sandbox_recovery_failures + 1,
+                updated_at = now()
+            where thread_key = $1 and sandbox_id = $2
+            returning sandbox_recovery_failures
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(sandbox_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(count.unwrap_or(0))
+    }
+
+    /// Reset the consecutive crash/recovery failure counter once an execution
+    /// succeeds on `sandbox_id`.
+    pub async fn reset_sandbox_recovery_failures(
+        &self,
+        thread_key: &ThreadKey,
+        sandbox_id: &str,
+    ) -> Result<(), SessionStoreError> {
+        sqlx::query(
+            r#"
+            update sessions
+            set sandbox_recovery_failures = 0,
+                updated_at = now()
+            where thread_key = $1
+              and sandbox_id = $2
+              and sandbox_recovery_failures <> 0
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(sandbox_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Recent conversation entries (newest first) within the current harness
+    /// continuity epoch, up to when `execution` was queued. Uses monotonic
+    /// sequence keys (`session_messages.seq`, `session_events.event_id`) and
+    /// strips inline base64 payloads while keeping part metadata for
+    /// placeholders.
+    pub async fn list_recovery_messages(
+        &self,
+        execution: &SessionExecution,
+        epoch_at: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<RecoveryMessage>, SessionStoreError> {
+        Ok(sqlx::query_as::<_, RecoveryMessage>(
+            r#"
+            with recent_messages as (
+                select
+                    message_id,
+                    client_message_id,
+                    role,
+                    parts,
+                    metadata,
+                    created_at,
+                    seq as order_key,
+                    0 as source_rank
+                from session_messages
+                where thread_key = $1
+                  and created_at >= $2
+                  and created_at <= $3
+                  and role in ('user', 'assistant')
+                order by created_at desc, seq desc
+                limit $4
+            ),
+            recent_legacy_completions as (
+                select
+                    null::text as message_id,
+                    ('execution:' || r.execution_id || ':assistant') as client_message_id,
+                    'assistant'::text as role,
+                    jsonb_build_array(
+                        jsonb_build_object('type', 'text', 'text', e.payload->>'result_text')
+                    ) as parts,
+                    jsonb_build_object('execution_id', r.execution_id) as metadata,
+                    e.created_at,
+                    e.event_id as order_key,
+                    1 as source_rank
+                from (
+                    select execution_id
+                    from session_executions
+                    where thread_key = $1
+                      and created_at >= $2
+                      and created_at < $3
+                      and status = 'completed'
+                    order by created_at desc, execution_id desc
+                    limit $4
+                ) r
+                join session_events e on e.execution_id = r.execution_id
+                where e.event_type = 'session.execution_completed'
+                  and e.created_at >= $2
+                  and e.created_at <= $3
+                  and e.payload->>'result_text' is not null
+                  and not exists (
+                      select 1
+                      from session_messages m
+                      where m.thread_key = $1
+                        and m.client_message_id = 'execution:' || r.execution_id || ':assistant'
+                  )
+            ),
+            transcript as (
+                select * from recent_messages
+                union all
+                select * from recent_legacy_completions
+            )
+            select
+                message_id,
+                client_message_id,
+                role,
+                (
+                    select coalesce(
+                        jsonb_agg(
+                            case
+                                when jsonb_typeof(part) = 'object' then part - 'dataBase64'
+                                else part
+                            end
+                            order by position
+                        ),
+                        '[]'::jsonb
+                    )
+                    from jsonb_array_elements(
+                        case jsonb_typeof(parts)
+                            when 'array' then parts
+                            else jsonb_build_array(parts)
+                        end
+                    ) with ordinality as p(part, position)
+                ) as parts,
+                metadata
+            from transcript
+            order by created_at desc, source_rank desc, order_key desc
+            limit $4
+            "#,
+        )
+        .bind(execution.thread_key.as_str())
+        .bind(epoch_at)
+        .bind(execution.created_at)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn create_execution(
@@ -1619,6 +1865,22 @@ impl PgSessionStore {
                     when $2::text is null then null
                     else now()
                 end,
+                harness_thread_id = case
+                    when sandbox_id is distinct from $2 then null
+                    else harness_thread_id
+                end,
+                sandbox_recovery_failures = case
+                    when sandbox_id is distinct from $2 then 0
+                    else sandbox_recovery_failures
+                end,
+                continuity_sandbox_id = case
+                    when sandbox_id is distinct from $2 then null
+                    else continuity_sandbox_id
+                end,
+                continuity_instance_id = case
+                    when sandbox_id is distinct from $2 then null
+                    else continuity_instance_id
+                end,
                 updated_at = now()
             where thread_key = $1
             returning thread_key, title, sandbox_id, sandbox_repo_cache_enabled, sandbox_repo_cache_access, sandbox_observability_enabled, harness_type, harness_thread_id, persona_id, status, iron_control_principal, proxy_labels, sandbox_last_active_at, created_at, updated_at
@@ -1654,8 +1916,20 @@ impl PgSessionStore {
                     else harness_type
                 end,
                 harness_thread_id = case
-                    when harness_type = 'nanocodex' then null
+                    when harness_type = 'nanocodex' or sandbox_id is distinct from $2 then null
                     else harness_thread_id
+                end,
+                sandbox_recovery_failures = case
+                    when sandbox_id is distinct from $2 then 0
+                    else sandbox_recovery_failures
+                end,
+                continuity_sandbox_id = case
+                    when sandbox_id is distinct from $2 then null
+                    else continuity_sandbox_id
+                end,
+                continuity_instance_id = case
+                    when sandbox_id is distinct from $2 then null
+                    else continuity_instance_id
                 end,
                 updated_at = now()
             where thread_key = $1
@@ -1687,6 +1961,10 @@ impl PgSessionStore {
                 sandbox_repo_cache_access = null,
                 sandbox_observability_enabled = null,
                 sandbox_last_active_at = null,
+                harness_thread_id = null,
+                sandbox_recovery_failures = 0,
+                continuity_sandbox_id = null,
+                continuity_instance_id = null,
                 updated_at = now()
             where thread_key = $1 and sandbox_id = $2
             "#,
@@ -1763,6 +2041,10 @@ impl PgSessionStore {
                 sandbox_repo_cache_access = null,
                 sandbox_observability_enabled = null,
                 sandbox_last_active_at = null,
+                harness_thread_id = null,
+                sandbox_recovery_failures = 0,
+                continuity_sandbox_id = null,
+                continuity_instance_id = null,
                 updated_at = now()
             where thread_key = $1
             "#,
@@ -1803,6 +2085,11 @@ impl PgSessionStore {
                 sandbox_repo_cache_access = null,
                 sandbox_observability_enabled = null,
                 sandbox_last_active_at = null,
+                continuity_sandbox_id = null,
+                continuity_instance_id = null,
+                continuity_epoch_at = clock_timestamp(),
+                continuity_has_history = false,
+                sandbox_recovery_failures = 0,
                 status = $3,
                 updated_at = now()
             where thread_key = $1

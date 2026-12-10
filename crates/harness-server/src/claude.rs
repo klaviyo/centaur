@@ -435,6 +435,19 @@ impl HarnessServer for ClaudeCodeHarness {
         }
         if let Some(session_id) = &state.harness_session_id {
             command.args(["--resume", session_id]);
+        } else if let Some(resume_id) = state
+            .resume_thread_id
+            .as_deref()
+            .filter(|id| claude_session_file_exists(id))
+        {
+            command.args(["--resume", resume_id]);
+        } else if let Some(thread_key) = state.thread_key.as_deref() {
+            let session_id = session_id_for_thread_key(thread_key);
+            if claude_session_file_exists(&session_id) {
+                command.args(["--resume", &session_id]);
+            } else {
+                command.args(["--session-id", &session_id]);
+            }
         } else {
             command.args(["--session-id", &state.id]);
         }
@@ -544,6 +557,59 @@ impl HarnessServer for ClaudeCodeHarness {
     }
 }
 
+/// Deterministic RFC 4122 UUID derived from the Centaur thread key, matching
+/// Pi and OMP's thread-keyed session persistence on `$STATE_DIR/claude`.
+pub(crate) fn session_id_for_thread_key(thread_key: &str) -> String {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("centaur:claude:{thread_key}").as_bytes(),
+    )
+    .to_string()
+}
+
+fn claude_state_dir() -> Option<PathBuf> {
+    if let Some(dir) =
+        env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.to_string_lossy().trim().is_empty())
+    {
+        return Some(PathBuf::from(dir));
+    }
+    env::var_os("HOME")
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+        .map(|home| PathBuf::from(home).join(".claude"))
+}
+
+/// Whether Claude Code has a non-empty persisted transcript for `session_id`
+/// under `$CLAUDE_CONFIG_DIR/projects` (or `$HOME/.claude/projects`, which
+/// `entrypoint.sh` symlinks to `$STATE_DIR/claude`).
+fn claude_session_file_exists(session_id: &str) -> bool {
+    let Some(state_dir) = claude_state_dir() else {
+        return false;
+    };
+    claude_session_file_exists_in(&state_dir, session_id)
+}
+
+fn claude_session_file_exists_in(state_dir: &Path, session_id: &str) -> bool {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
+        return false;
+    }
+    let projects_dir = state_dir.join("projects");
+    let Ok(entries) = fs::read_dir(projects_dir) else {
+        return false;
+    };
+    let filename = format!("{session_id}.jsonl");
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(&filename);
+        if fs::metadata(&candidate).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Writes the `OTEL_*` exports for Claude Code's Bash shells and returns the
 /// file to point `CLAUDE_ENV_FILE` at. Like the turn trace file, only
 /// API-created sandboxes write to `$HOME`, and an operator-set
@@ -614,7 +680,10 @@ fn write_private_atomically(path: &Path, contents: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, fs, path::PathBuf};
+
     use serde_json::{Value, json};
+    use uuid::Uuid;
 
     use crate::protocol::UserInput;
     use crate::{
@@ -623,7 +692,8 @@ mod tests {
     };
 
     use super::{
-        ClaudeCodeHarness, ClaudeEventNormalizer, otel_env_file_contents, write_private_atomically,
+        ClaudeCodeHarness, ClaudeEventNormalizer, claude_session_file_exists_in,
+        otel_env_file_contents, session_id_for_thread_key, write_private_atomically,
     };
 
     fn normalize(normalizer: &mut ClaudeEventNormalizer, event: Value) -> Vec<NormalizedEvent> {
@@ -1314,5 +1384,104 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             "authorization=Bearer it's"
         );
+    }
+
+    #[test]
+    fn deterministic_claude_session_id_is_valid_uuid_and_stable() {
+        let first = session_id_for_thread_key("slack:C123:123.456");
+        let second = session_id_for_thread_key("slack:C123:123.456");
+        let other = session_id_for_thread_key("slack:C123:999.999");
+        assert_eq!(first, second);
+        assert_ne!(first, other);
+        assert!(Uuid::parse_str(&first).is_ok());
+    }
+
+    #[test]
+    fn claude_session_file_detection_finds_nonempty_transcript_and_ignores_invalid_ids() {
+        let dir = std::env::temp_dir().join(format!("claude-state-{}", Uuid::new_v4().simple()));
+        let project = dir.join("projects").join("-home-agent-state-workspace");
+        fs::create_dir_all(&project).unwrap();
+        let id = session_id_for_thread_key("slack:C123:123.456");
+        let file = project.join(format!("{id}.jsonl"));
+
+        assert!(!claude_session_file_exists_in(&dir, &id));
+        fs::write(&file, b"").unwrap();
+        assert!(
+            !claude_session_file_exists_in(&dir, &id),
+            "empty session file should not trigger --resume"
+        );
+        fs::write(&file, b"{\"type\":\"user\"}\n").unwrap();
+        assert!(claude_session_file_exists_in(&dir, &id));
+        assert!(!claude_session_file_exists_in(&dir, "../escape"));
+        assert!(!claude_session_file_exists_in(&dir, ""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_for_turn_uses_deterministic_session_id_or_resumes_persisted_file() {
+        let dir = std::env::temp_dir().join(format!("claude-cmd-{}", Uuid::new_v4().simple()));
+        let project = dir.join("projects").join("-workspace");
+        fs::create_dir_all(&project).unwrap();
+        let thread_key = "slack:C123:777.888";
+        let expected_id = session_id_for_thread_key(thread_key);
+
+        let args_of = |command: std::process::Command| -> Vec<String> {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let mut state = ClaudeCodeHarness.thread_state(
+            &crate::protocol::ThreadStartParams::default(),
+            PathBuf::from("/workspace"),
+        );
+        state.thread_key = Some(thread_key.to_owned());
+
+        // Without a transcript file on disk, uses deterministic --session-id.
+        let prev = env::var_os("CLAUDE_CONFIG_DIR");
+        // SAFETY: unit tests in this module do not read CLAUDE_CONFIG_DIR concurrently.
+        unsafe { env::set_var("CLAUDE_CONFIG_DIR", &dir) };
+        let args = args_of(ClaudeCodeHarness.command_for_turn(&state));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--session-id", expected_id.as_str()]),
+            "expected deterministic --session-id, got {args:?}"
+        );
+
+        // Once the transcript file exists on $STATE_DIR/claude, uses --resume.
+        fs::write(
+            project.join(format!("{expected_id}.jsonl")),
+            b"{\"type\":\"assistant\"}\n",
+        )
+        .unwrap();
+        let args = args_of(ClaudeCodeHarness.command_for_turn(&state));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--resume", expected_id.as_str()]),
+            "expected --resume for persisted transcript, got {args:?}"
+        );
+
+        // Explicit persisted resume_thread_id takes precedence when its file exists.
+        let legacy_id = Uuid::new_v4().to_string();
+        fs::write(
+            project.join(format!("{legacy_id}.jsonl")),
+            b"{\"type\":\"assistant\"}\n",
+        )
+        .unwrap();
+        state.resume_thread_id = Some(legacy_id.clone());
+        let args = args_of(ClaudeCodeHarness.command_for_turn(&state));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--resume", legacy_id.as_str()]),
+            "expected --resume for persisted resume_thread_id, got {args:?}"
+        );
+
+        match prev {
+            Some(value) => unsafe { env::set_var("CLAUDE_CONFIG_DIR", value) },
+            None => unsafe { env::remove_var("CLAUDE_CONFIG_DIR") },
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

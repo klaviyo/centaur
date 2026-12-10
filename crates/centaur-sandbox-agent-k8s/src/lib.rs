@@ -66,6 +66,10 @@ const IRON_CONTROL_BINDING_PENDING_ANNOTATION: &str = "centaur.ai/iron-control-b
 // RFC 3339 instant stamped when the sandbox is paused for idleness and cleared
 // on resume. This keeps suspended status observable across api-rs restarts.
 const PAUSED_AT_ANNOTATION: &str = "centaur.ai/paused-at";
+// UID of the original state PersistentVolumeClaim established for this Sandbox
+// CR. Checked on resume and pod-instance changes so a controller-recreated
+// empty claim is never mistaken for preserved state.
+const STATE_PVC_UID_ANNOTATION: &str = "centaur.ai/state-pvc-uid";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -313,6 +317,53 @@ impl AgentSandboxBackend {
         }
     }
 
+    async fn unwind_failed_resume(&self, id: &SandboxId, patched_running: bool) {
+        if patched_running {
+            match self
+                .patch_sandbox_merge(id, json!({ "spec": { "operatingMode": "Suspended" } }))
+                .await
+            {
+                Ok(()) | Err(SandboxError::NotFound(_)) => {}
+                Err(error) => tracing::warn!(
+                    sandbox_id = id.as_str(),
+                    %error,
+                    "failed to re-suspend sandbox after resume failure"
+                ),
+            }
+        }
+        self.unwind_iron_proxy_resources(id).await;
+    }
+
+    async fn state_pvc_uid(&self, id: &SandboxId) -> SandboxResult<String> {
+        let name = state_pvc_name(id);
+        let pvc = self
+            .persistent_volume_claims()
+            .get(&name)
+            .await
+            .map_err(|err| map_kube_error("get sandbox state pvc", err))?;
+        if pvc.metadata.deletion_timestamp.is_some() {
+            return Err(SandboxError::StateLost(format!(
+                "sandbox state pvc {name} is being deleted"
+            )));
+        }
+        pvc.metadata
+            .uid
+            .ok_or_else(|| SandboxError::backend(format!("sandbox state pvc {name} has no uid")))
+    }
+
+    async fn record_state_pvc_uid(&self, id: &SandboxId) -> SandboxResult<()> {
+        let uid = self.state_pvc_uid(id).await?;
+        self.patch_sandbox_merge(
+            id,
+            json!({
+                "metadata": {
+                    "annotations": { STATE_PVC_UID_ANNOTATION: uid },
+                },
+            }),
+        )
+        .await
+    }
+
     async fn get_pod(&self, id: &SandboxId) -> SandboxResult<Option<Pod>> {
         match self.pods().get(id.as_str()).await {
             Ok(pod) => Ok(Some(pod)),
@@ -369,7 +420,8 @@ impl AgentSandboxBackend {
             .with_created_at(sandbox_creation_time(sandbox))
             .with_suspended_since(sandbox_paused_at(sandbox))
             .with_reason(pod.as_ref().and_then(pod_termination_reason))
-            .with_instance_id(pod.as_ref().and_then(|pod| pod.metadata.uid.clone())))
+            .with_instance_id(pod.as_ref().and_then(|pod| pod.metadata.uid.clone()))
+            .with_persistent_state(sandbox_has_state_volume_claim(sandbox)))
     }
 
     async fn patch_sandbox_merge(&self, id: &SandboxId, patch: Value) -> SandboxResult<()> {
@@ -698,6 +750,12 @@ impl SandboxBackend for AgentSandboxBackend {
             let _ = self.stop(&id).await;
             return Err(err);
         }
+        if self.config.state_volume.is_some()
+            && let Err(err) = self.record_state_pvc_uid(&id).await
+        {
+            let _ = self.stop(&id).await;
+            return Err(err);
+        }
         Ok(SandboxHandle::new(id, BACKEND_NAME))
     }
 
@@ -869,8 +927,23 @@ impl SandboxBackend for AgentSandboxBackend {
     }
 
     async fn pause(&self, id: &SandboxId) -> SandboxResult<()> {
-        self.patch_sandbox_merge(id, sandbox_pause_patch(jiff::Timestamp::now()))
-            .await?;
+        // Backfill the original state PVC UID for sandboxes created before
+        // this annotation was stamped at create time, while the pod and PVC
+        // are still live.
+        let state_pvc_uid = match self.get_sandbox(id).await? {
+            Some(sandbox)
+                if sandbox_has_state_volume_claim(&sandbox)
+                    && sandbox_state_pvc_uid(&sandbox).is_none() =>
+            {
+                self.state_pvc_uid(id).await.ok()
+            }
+            _ => None,
+        };
+        self.patch_sandbox_merge(
+            id,
+            sandbox_pause_patch(jiff::Timestamp::now(), state_pvc_uid.as_deref()),
+        )
+        .await?;
         // A paused sandbox has no agent pod, so its egress proxy is idle;
         // keeping it running holds a node pod slot per suspended sandbox for
         // the whole retention window (at ~500 pods per kubelet that starves
@@ -881,10 +954,61 @@ impl SandboxBackend for AgentSandboxBackend {
         self.delete_iron_proxy_resources(id).await
     }
 
+    async fn verify_persistent_state(&self, id: &SandboxId) -> SandboxResult<bool> {
+        let Some(sandbox) = self
+            .get_sandbox(id)
+            .await?
+            .filter(|sandbox| sandbox.metadata.deletion_timestamp.is_none())
+        else {
+            return Ok(false);
+        };
+        if !sandbox_has_state_volume_claim(&sandbox) {
+            return Ok(false);
+        }
+        let recorded_uid = sandbox_state_pvc_uid(&sandbox);
+        match self.state_pvc_uid(id).await {
+            Ok(current_uid) => Ok(recorded_uid.is_none_or(|expected| expected == current_uid)),
+            Err(err) if err.is_state_lost() => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn resume(&self, id: &SandboxId) -> SandboxResult<()> {
-        // Resume only has the sandbox id, not the spec, so rebind the proxy to
-        // the principal recorded at create rather than re-resolving from spec.
-        let resolved_iron_proxy = self.resolve_iron_proxy_for_resume(id).await?;
+        let sandbox = self
+            .get_sandbox(id)
+            .await?
+            .filter(|sandbox| sandbox.metadata.deletion_timestamp.is_none())
+            .ok_or_else(|| SandboxError::NotFound(id.as_str().to_owned()))?;
+        let pod = self.get_pod(id).await?;
+        let has_state_pvc = sandbox_has_state_volume_claim(&sandbox);
+        let stopped = sandbox_status_from_pod(false, pod.as_ref()) == SandboxStatus::Stopped;
+        if stopped && !has_state_pvc {
+            return Err(SandboxError::StateLost(format!(
+                "sandbox {} stopped with no state pvc to recover",
+                id.as_str()
+            )));
+        }
+        // Check PVC recoverability *before* creating iron-proxy resources so a
+        // confirmed state loss never leaks proxy objects or registrations.
+        let expected_state_uid = if has_state_pvc {
+            let recorded_uid = sandbox_state_pvc_uid(&sandbox);
+            let current_uid = self.state_pvc_uid(id).await?;
+            if let Some(expected) = recorded_uid
+                && expected != current_uid
+            {
+                return Err(SandboxError::StateLost(format!(
+                    "sandbox {} state pvc uid changed before resume (expected {expected}, got {current_uid})",
+                    id.as_str()
+                )));
+            }
+            Some(recorded_uid.map(str::to_owned).unwrap_or(current_uid))
+        } else {
+            None
+        };
+
+        // Rebind the proxy to the session principal only (never a stale
+        // requester annotation left behind by a crashed turn).
+        let resolved_iron_proxy = self.resolve_iron_proxy_for_resume(id, &sandbox).await?;
         if let Err(err) = self
             .create_iron_proxy_resources(id, resolved_iron_proxy.as_ref())
             .await
@@ -892,48 +1016,100 @@ impl SandboxBackend for AgentSandboxBackend {
             self.unwind_iron_proxy_resources(id).await;
             return Err(err);
         }
-        // The proxy resources were recreated, so re-bind them to the sandbox
-        // for cascade deletion.
-        let sandbox = self.get_sandbox(id).await?;
-        match &sandbox {
-            Some(sandbox) => {
-                if let Err(error) = self.adopt_iron_proxy_resources(id, sandbox).await {
-                    tracing::warn!(
-                        sandbox_id = id.as_str(),
-                        %error,
-                        "failed to set ownerReferences on resumed iron-proxy resources"
-                    );
-                }
+
+        let mut patched_running = false;
+        let result: SandboxResult<()> = async {
+            // The proxy resources were recreated, so re-bind them to the
+            // sandbox for cascade deletion.
+            if let Err(error) = self.adopt_iron_proxy_resources(id, &sandbox).await {
+                tracing::warn!(
+                    sandbox_id = id.as_str(),
+                    %error,
+                    "failed to set ownerReferences on resumed iron-proxy resources"
+                );
             }
-            None => tracing::warn!(
-                sandbox_id = id.as_str(),
-                "sandbox CR missing during resume; recreated iron-proxy resources are unowned"
-            ),
-        }
-        // A pod that was deleted out from under a `Suspended`/`Created`
-        // sandbox (janitor, node pressure, manual reap) comes back through
-        // this same resume path. Reassert the capability labels recorded on
-        // the Sandbox onto its pod template, so the recreated agent pod keeps
-        // the observability label.
-        let capability_labels = sandbox
-            .as_ref()
-            .map(sandbox_capability_labels)
-            .unwrap_or_default();
-        // Do not scale up with stale fleet policy. The container-name test
-        // makes the replacement atomic against a reordered pod template.
-        if let Some(sandbox) = &sandbox {
-            self.apply_configured_resources(id, sandbox).await?;
-        }
-        self.patch_sandbox_merge(id, sandbox_resume_patch(&capability_labels))
+            if stopped {
+                // Reuse the Suspended lifecycle so the controller removes the
+                // terminal pod cleanly (and detaches any RWO claim) before
+                // scaling back up. This keeps terminal-pod recovery separate
+                // from default_resources drift.
+                self.quiesce_sandbox(id).await?;
+            }
+            // Do not scale up with stale fleet policy. The container-name test
+            // makes the replacement atomic against a reordered pod template.
+            self.apply_configured_resources(id, &sandbox).await?;
+            // A pod that was deleted out from under a `Suspended`/`Created`
+            // sandbox (janitor, node pressure, manual reap) comes back through
+            // this same resume path. Reassert the capability labels recorded
+            // on the Sandbox onto its pod template, clear any stale requester
+            // annotation, and record the verified state PVC UID.
+            let capability_labels = sandbox_capability_labels(&sandbox);
+            self.patch_sandbox_merge(
+                id,
+                sandbox_resume_patch(&capability_labels, expected_state_uid.as_deref()),
+            )
             .await?;
-        self.wait_until_running(id).await
+            patched_running = true;
+            self.wait_until_running(id).await?;
+            if let Some(expected_uid) = expected_state_uid.as_deref()
+                && self.state_pvc_uid(id).await? != expected_uid
+            {
+                return Err(SandboxError::StateLost(format!(
+                    "sandbox {} state pvc was replaced during resume",
+                    id.as_str()
+                )));
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = result {
+            self.unwind_failed_resume(id, patched_running).await;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
-fn sandbox_pause_patch(paused_at: jiff::Timestamp) -> Value {
+fn sandbox_has_state_volume_claim(sandbox: &crd::Sandbox) -> bool {
+    sandbox
+        .spec
+        .volume_claim_templates
+        .as_ref()
+        .is_some_and(|claims| {
+            claims.iter().any(|claim| {
+                claim
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.name.as_deref())
+                    == Some("state")
+            })
+        })
+}
+
+fn sandbox_state_pvc_uid(sandbox: &crd::Sandbox) -> Option<&str> {
+    sandbox
+        .metadata
+        .annotations
+        .as_ref()?
+        .get(STATE_PVC_UID_ANNOTATION)
+        .map(String::as_str)
+        .filter(|uid| !uid.trim().is_empty())
+}
+
+fn sandbox_pause_patch(paused_at: jiff::Timestamp, state_pvc_uid: Option<&str>) -> Value {
+    let mut annotations = Map::new();
+    annotations.insert(
+        PAUSED_AT_ANNOTATION.to_owned(),
+        json!(paused_at.to_string()),
+    );
+    annotations.insert(IRON_CONTROL_REQUESTER_ANNOTATION.to_owned(), Value::Null);
+    if let Some(uid) = state_pvc_uid {
+        annotations.insert(STATE_PVC_UID_ANNOTATION.to_owned(), json!(uid));
+    }
     json!({
         "spec": { "operatingMode": "Suspended" },
-        "metadata": { "annotations": { PAUSED_AT_ANNOTATION: paused_at.to_string() } },
+        "metadata": { "annotations": annotations },
     })
 }
 
@@ -962,15 +1138,24 @@ fn capability_labels_json(capability_labels: &BTreeMap<&'static str, bool>) -> V
     Value::Object(labels)
 }
 
-fn sandbox_resume_patch(capability_labels: &BTreeMap<&'static str, bool>) -> Value {
+fn sandbox_resume_patch(
+    capability_labels: &BTreeMap<&'static str, bool>,
+    state_pvc_uid: Option<&str>,
+) -> Value {
     let labels = capability_labels_json(capability_labels);
+    let mut annotations = Map::new();
+    annotations.insert(PAUSED_AT_ANNOTATION.to_owned(), Value::Null);
+    annotations.insert(IRON_CONTROL_REQUESTER_ANNOTATION.to_owned(), Value::Null);
+    if let Some(uid) = state_pvc_uid {
+        annotations.insert(STATE_PVC_UID_ANNOTATION.to_owned(), json!(uid));
+    }
     json!({
         "spec": {
             "operatingMode": "Running",
             "podTemplate": { "metadata": { "labels": labels } },
         },
         "metadata": {
-            "annotations": { PAUSED_AT_ANNOTATION: null },
+            "annotations": annotations,
             "labels": labels,
         },
     })
@@ -2281,7 +2466,7 @@ mod tests {
         let labels = sandbox_capability_labels(&sandbox);
         assert_eq!(labels.get(OBSERVABILITY_ENABLED_LABEL), Some(&true));
 
-        let patch = sandbox_resume_patch(&labels);
+        let patch = sandbox_resume_patch(&labels, None);
         assert_eq!(
             patch["metadata"]["labels"][OBSERVABILITY_ENABLED_LABEL],
             json!("true")
@@ -2307,7 +2492,7 @@ mod tests {
         // A JSON merge patch null removes the key rather than writing
         // "false", matching how `build_agent_sandbox` omits (not falsifies)
         // the label for a disabled capability.
-        let patch = sandbox_resume_patch(&labels);
+        let patch = sandbox_resume_patch(&labels, None);
         assert!(patch["metadata"]["labels"][OBSERVABILITY_ENABLED_LABEL].is_null());
         assert!(
             patch["spec"]["podTemplate"]["metadata"]["labels"][OBSERVABILITY_ENABLED_LABEL]
@@ -2455,6 +2640,401 @@ mod tests {
             state_pvc_name(&SandboxId::new("asbx-test")),
             "state-asbx-test"
         );
+    }
+
+    #[tokio::test]
+    async fn resume_recovers_terminal_pods_via_suspended_quiesce_and_clears_requester_annotation() {
+        for phase in ["Failed", "Succeeded"] {
+            let fixture = ResumeFixture::new(ResumeFixtureOptions {
+                initial_phase: phase,
+                sandbox_exists: true,
+                has_state_volume: true,
+                recorded_pvc_uid: Some("state-uid"),
+                initial_pvc_uid: Some("state-uid"),
+                post_resume_pvc_uid: Some("state-uid"),
+                stale_requester: Some("prn_stale_user"),
+            });
+            let id = SandboxId::new("asbx-test");
+            fixture
+                .backend
+                .resume(&id)
+                .await
+                .expect("recover terminal pod");
+            assert_eq!(
+                fixture.backend.status(&id).await.unwrap(),
+                SandboxStatus::Running
+            );
+            let patches = fixture.sandbox_patches();
+            assert!(
+                patches
+                    .iter()
+                    .any(|patch| patch["spec"]["operatingMode"] == "Suspended"),
+                "terminal pod recovery should quiesce through Suspended; patches={patches:?}"
+            );
+            let resume_patch = patches
+                .iter()
+                .find(|patch| patch["spec"]["operatingMode"] == "Running")
+                .expect("resume patch");
+            assert!(
+                resume_patch["metadata"]["annotations"][IRON_CONTROL_REQUESTER_ANNOTATION]
+                    .is_null(),
+                "resume patch must clear stale requester annotation: {resume_patch}"
+            );
+            assert_eq!(
+                resume_patch["metadata"]["annotations"][STATE_PVC_UID_ANNOTATION],
+                json!("state-uid")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_missing_sandbox_or_missing_state_claim() {
+        for (sandbox_exists, initial_pvc_uid) in [(false, Some("state-uid")), (true, None)] {
+            let fixture = ResumeFixture::new(ResumeFixtureOptions {
+                initial_phase: "Failed",
+                sandbox_exists,
+                has_state_volume: true,
+                recorded_pvc_uid: Some("state-uid"),
+                initial_pvc_uid,
+                post_resume_pvc_uid: initial_pvc_uid,
+                stale_requester: None,
+            });
+            let error = fixture
+                .backend
+                .resume(&SandboxId::new("asbx-test"))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, SandboxError::NotFound(_)), "{error:?}");
+            assert!(
+                fixture.sandbox_patches().is_empty(),
+                "unrecoverable resume must fail before mutating the sandbox"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_mismatched_recorded_pvc_uid_before_mutating_sandbox() {
+        let fixture = ResumeFixture::new(ResumeFixtureOptions {
+            initial_phase: "Failed",
+            sandbox_exists: true,
+            has_state_volume: true,
+            recorded_pvc_uid: Some("original-pvc-uid"),
+            initial_pvc_uid: Some("recreated-empty-pvc-uid"),
+            post_resume_pvc_uid: Some("recreated-empty-pvc-uid"),
+            stale_requester: None,
+        });
+        let error = fixture
+            .backend
+            .resume(&SandboxId::new("asbx-test"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SandboxError::StateLost(ref detail) if detail.contains("changed before resume")),
+            "expected StateLost, got {error:?}"
+        );
+        assert!(
+            fixture.sandbox_patches().is_empty(),
+            "PVC UID mismatch must fail before mutating sandbox or creating proxy resources"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_stopped_sandbox_without_state_claim() {
+        let fixture = ResumeFixture::new(ResumeFixtureOptions {
+            initial_phase: "Failed",
+            sandbox_exists: true,
+            has_state_volume: false,
+            recorded_pvc_uid: None,
+            initial_pvc_uid: None,
+            post_resume_pvc_uid: None,
+            stale_requester: None,
+        });
+        let error = fixture
+            .backend
+            .resume(&SandboxId::new("asbx-test"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SandboxError::StateLost(ref detail) if detail.contains("no state pvc")),
+            "expected StateLost, got {error:?}"
+        );
+        assert!(fixture.sandbox_patches().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_unwinds_when_state_claim_is_replaced_during_recovery() {
+        let fixture = ResumeFixture::new(ResumeFixtureOptions {
+            initial_phase: "Failed",
+            sandbox_exists: true,
+            has_state_volume: true,
+            recorded_pvc_uid: Some("state-uid"),
+            initial_pvc_uid: Some("state-uid"),
+            post_resume_pvc_uid: Some("replacement-uid"),
+            stale_requester: None,
+        });
+        let error = fixture
+            .backend
+            .resume(&SandboxId::new("asbx-test"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SandboxError::StateLost(ref detail) if detail.contains("was replaced")),
+            "expected StateLost, got {error:?}"
+        );
+        let patches = fixture.sandbox_patches();
+        assert_eq!(
+            patches
+                .last()
+                .and_then(|patch| patch["spec"]["operatingMode"].as_str()),
+            Some("Suspended"),
+            "failed resume after scaling up must unwind back to Suspended; patches={patches:?}"
+        );
+        assert!(
+            fixture.unwound_proxy(),
+            "failed resume must unwind iron-proxy resources"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_persistent_state_detects_pvc_uid_drift() {
+        let ok_fixture = ResumeFixture::new(ResumeFixtureOptions {
+            initial_phase: "Running",
+            sandbox_exists: true,
+            has_state_volume: true,
+            recorded_pvc_uid: Some("state-uid"),
+            initial_pvc_uid: Some("state-uid"),
+            post_resume_pvc_uid: Some("state-uid"),
+            stale_requester: None,
+        });
+        assert!(
+            ok_fixture
+                .backend
+                .verify_persistent_state(&SandboxId::new("asbx-test"))
+                .await
+                .unwrap()
+        );
+
+        let drifted_fixture = ResumeFixture::new(ResumeFixtureOptions {
+            initial_phase: "Running",
+            sandbox_exists: true,
+            has_state_volume: true,
+            recorded_pvc_uid: Some("state-uid"),
+            initial_pvc_uid: Some("different-uid"),
+            post_resume_pvc_uid: Some("different-uid"),
+            stale_requester: None,
+        });
+        assert!(
+            !drifted_fixture
+                .backend
+                .verify_persistent_state(&SandboxId::new("asbx-test"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn resume_patch_clears_stale_requester_and_preserves_state_pvc_uid() {
+        let labels = BTreeMap::from([(OBSERVABILITY_ENABLED_LABEL, true)]);
+        let patch = sandbox_resume_patch(&labels, Some("pvc-uid-1"));
+        assert!(patch["metadata"]["annotations"][PAUSED_AT_ANNOTATION].is_null());
+        assert!(patch["metadata"]["annotations"][IRON_CONTROL_REQUESTER_ANNOTATION].is_null());
+        assert_eq!(
+            patch["metadata"]["annotations"][STATE_PVC_UID_ANNOTATION],
+            json!("pvc-uid-1")
+        );
+    }
+
+    struct ResumeFixtureOptions {
+        initial_phase: &'static str,
+        sandbox_exists: bool,
+        has_state_volume: bool,
+        recorded_pvc_uid: Option<&'static str>,
+        initial_pvc_uid: Option<&'static str>,
+        post_resume_pvc_uid: Option<&'static str>,
+        stale_requester: Option<&'static str>,
+    }
+
+    struct ResumeFixture {
+        backend: AgentSandboxBackend,
+        patches: Arc<std::sync::Mutex<Vec<Value>>>,
+        unwound_proxy: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ResumeFixture {
+        fn new(options: ResumeFixtureOptions) -> Self {
+            use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+            use axum::{
+                Json, Router,
+                body::to_bytes,
+                extract::Request,
+                http::{Method, StatusCode},
+            };
+
+            let id = SandboxId::new("asbx-test");
+            let mut config = AgentSandboxConfig::new("centaur", test_iron_control_settings());
+            if options.has_state_volume {
+                config = config.state_volume(StateVolumeConfig::new("/home/agent/state", "10Gi"));
+            }
+            let mut spec = SandboxSpec::new("agent:test");
+            if let Some(requester) = options.stale_requester {
+                spec.iron_control_principal = Some("prn_session".to_owned());
+                spec.iron_control_requester_principal = Some(requester.to_owned());
+            }
+            let mut sandbox = build_agent_sandbox(&id, &spec, &config).unwrap();
+            if let Some(uid) = options.recorded_pvc_uid {
+                sandbox
+                    .metadata
+                    .annotations
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(STATE_PVC_UID_ANNOTATION.to_owned(), uid.to_owned());
+            }
+            let sandbox = serde_json::to_value(sandbox).unwrap();
+
+            // 0 = initial pod, 1 = quiesced (pod gone), 2 = resumed running pod.
+            let stage = Arc::new(AtomicU8::new(0));
+            let patches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let patches_ref = Arc::clone(&patches);
+            let unwound_proxy = Arc::new(AtomicBool::new(false));
+            let unwound_proxy_ref = Arc::clone(&unwound_proxy);
+            let app = Router::new().fallback(move |request: Request| {
+                let sandbox = sandbox.clone();
+                let stage = Arc::clone(&stage);
+                let patches = Arc::clone(&patches_ref);
+                let unwound_proxy = Arc::clone(&unwound_proxy_ref);
+                async move {
+                    let path = request.uri().path();
+                    let query = request.uri().query().unwrap_or("");
+                    if query.contains("iron-proxy")
+                        || path.contains("/services/")
+                        || path.contains("/networkpolicies/")
+                    {
+                        unwound_proxy.store(true, Ordering::SeqCst);
+                        return if request.method() == Method::GET {
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "apiVersion": "v1", "kind": "PodList", "items": [] })),
+                            )
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Status",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "message": "proxy resource missing",
+                                    "code": 404,
+                                })),
+                            )
+                        };
+                    }
+                    let resource = path.split('/').rev().nth(1).unwrap();
+                    let current_stage = stage.load(Ordering::SeqCst);
+                    let response = match (request.method(), resource) {
+                        (&Method::GET, "sandboxes") if options.sandbox_exists => sandbox,
+                        (&Method::PATCH, "sandboxes") if options.sandbox_exists => {
+                            let body = to_bytes(request.into_body(), 16 * 1024).await.unwrap();
+                            let patch: Value = serde_json::from_slice(&body).unwrap();
+                            if patch["spec"]["operatingMode"] == "Suspended" {
+                                stage.store(1, Ordering::SeqCst);
+                            } else if patch["spec"]["operatingMode"] == "Running" {
+                                stage.store(2, Ordering::SeqCst);
+                            }
+                            patches.lock().unwrap().push(patch);
+                            sandbox
+                        }
+                        (&Method::GET, "persistentvolumeclaims") => {
+                            let uid = if current_stage >= 2 {
+                                options.post_resume_pvc_uid
+                            } else {
+                                options.initial_pvc_uid
+                            };
+                            let Some(uid) = uid else {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({
+                                        "apiVersion": "v1",
+                                        "kind": "Status",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "message": "pvc missing",
+                                        "code": 404,
+                                    })),
+                                );
+                            };
+                            json!({
+                                "apiVersion": "v1",
+                                "kind": "PersistentVolumeClaim",
+                                "metadata": {
+                                    "name": "state-asbx-test",
+                                    "uid": uid,
+                                }
+                            })
+                        }
+                        (&Method::GET, "pods") => match current_stage {
+                            0 => {
+                                let ready = options.initial_phase == "Running";
+                                let mut pod =
+                                    pod_json("asbx-test", options.initial_phase, ready, None);
+                                pod["metadata"]["uid"] = json!("old-pod");
+                                pod
+                            }
+                            1 => {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    Json(json!({
+                                        "apiVersion": "v1",
+                                        "kind": "Status",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "message": "pod gone while suspended",
+                                        "code": 404,
+                                    })),
+                                );
+                            }
+                            _ => {
+                                let mut pod = pod_json("asbx-test", "Running", true, None);
+                                pod["metadata"]["uid"] = json!("new-pod");
+                                pod
+                            }
+                        },
+                        (&Method::GET, "sandboxes") => {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Status",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "message": "sandbox missing",
+                                    "code": 404,
+                                })),
+                            );
+                        }
+                        _ => panic!(
+                            "unexpected Kubernetes request: {} {}",
+                            request.method(),
+                            request.uri()
+                        ),
+                    };
+                    (StatusCode::OK, Json(response))
+                }
+            });
+            Self {
+                backend: AgentSandboxBackend::new(Client::new(app, "centaur"), config),
+                patches,
+                unwound_proxy,
+            }
+        }
+
+        fn sandbox_patches(&self) -> Vec<Value> {
+            self.patches.lock().unwrap().clone()
+        }
+
+        fn unwound_proxy(&self) -> bool {
+            self.unwound_proxy.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     fn pod_with_phase_and_ready(phase: &str, ready: bool) -> Pod {

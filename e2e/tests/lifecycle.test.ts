@@ -7,6 +7,15 @@ import { api, cluster, eventually, model, releaseSandboxesAfterAll, slack, turnT
 
 releaseSandboxesAfterAll()
 
+function expectConversationContinuity(
+  turn: { request?: { assistantTurns: string[]; userMessage: string } },
+  priorAnswer: string
+): void {
+  const hasNativeHistory = turn.request?.assistantTurns.includes(priorAnswer) ?? false
+  const hasRecoveredTranscript = turn.request?.userMessage.includes(priorAnswer) ?? false
+  expect(hasNativeHistory || hasRecoveredTranscript).toBe(true)
+}
+
 test('a paused thread resumes in the same sandbox on its next turn', async () => {
   const first = model.says('First answer.')
   const second = model.says('Second answer.')
@@ -25,6 +34,7 @@ test('a paused thread resumes in the same sandbox on its next turn', async () =>
   const after = await thread.nextTurn()
   expect(after.reply).toBe(second.text)
   expect(after.sandbox).toEqual({ ...before.sandbox, source: 'resumed' })
+  expectConversationContinuity(after, first.text)
 }, 3 * turnTimeoutMs)
 
 test('a thread is answered after its sandbox pod is killed', async () => {
@@ -37,6 +47,27 @@ test('a thread is answered after its sandbox pod is killed', async () => {
   await thread.mention('Follow up.', second)
   const after = await thread.nextTurn()
   expect(after.reply).toBe(second.text)
+  expectConversationContinuity(after, first.text)
+}, 3 * turnTimeoutMs)
+
+test('a replacement sandbox receives the durable conversation', async () => {
+  const first = model.says('The prior answer survives.')
+  const second = model.says('Answered after replacement.')
+  const thread = await slack.mention('--codex Remember the prior question.', first)
+  const before = await thread.nextTurn()
+  expect(before.request?.userMessage).not.toContain('fresh replacement sandbox')
+
+  const release = await api.ok('DELETE', `/api/session/${encodeURIComponent(thread.key)}/sandbox`)
+  expect(release.released).toBe(true)
+  await thread.mention('Follow up after replacement.', second)
+  const after = await thread.nextTurn()
+
+  expect(after.reply).toBe(second.text)
+  expect(after.sandbox.id).not.toBe(before.sandbox.id)
+  expect(after.request?.userMessage).toContain('fresh replacement sandbox')
+  expect(after.request?.userMessage).toContain('Remember the prior question.')
+  expect(after.request?.userMessage).toContain(first.text)
+  expect(after.request?.userText).toContain('Follow up after replacement.')
 }, 3 * turnTimeoutMs)
 
 test('a thread carries on in the same sandbox after an api-rs restart', async () => {

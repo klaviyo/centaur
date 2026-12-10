@@ -153,6 +153,7 @@ pub(crate) fn run_blocks_app_server<H: HarnessServer>(harness: &H) -> Result<()>
                 // per turn by harnesses that support it.
                 provider: _,
                 reasoning,
+                resume_thread_id,
                 trace_context,
             }) => {
                 crate::session_prompt::run_session_prompt_hooks(
@@ -164,6 +165,9 @@ pub(crate) fn run_blocks_app_server<H: HarnessServer>(harness: &H) -> Result<()>
                 }
                 if trace_context.thread_key.is_some() {
                     state.thread_key.clone_from(&trace_context.thread_key);
+                }
+                if state.harness_session_id.is_none() && resume_thread_id.is_some() {
+                    state.resume_thread_id = resume_thread_id;
                 }
                 state.reasoning_effort = reasoning
                     .as_deref()
@@ -338,6 +342,7 @@ pub(crate) enum BlocksCommand {
         model: Option<String>,
         provider: Option<String>,
         reasoning: Option<String>,
+        resume_thread_id: Option<String>,
         trace_context: TraceContext,
     },
     Interrupt,
@@ -384,6 +389,8 @@ struct BlocksLine {
     provider: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
+    #[serde(default)]
+    resume_thread_id: Option<String>,
     #[serde(default)]
     thread_key: Option<String>,
     #[serde(default)]
@@ -535,6 +542,7 @@ pub(crate) fn parse_blocks_line_with_state(
                     .reasoning
                     .map(|reasoning| reasoning.trim().to_owned())
                     .filter(|reasoning| !reasoning.is_empty()),
+                resume_thread_id: clean_string(parsed.resume_thread_id.as_deref()),
                 trace_context,
             })
         }
@@ -1084,6 +1092,7 @@ fn resumed_thread_state<H: HarnessServer>(
         service_tier: params.service_tier.clone().flatten(),
         reasoning_effort: None,
         harness_session_id: Some(params.thread_id.clone()),
+        resume_thread_id: None,
         thread_key: None,
         completed_turns: Vec::new(),
         process: None,

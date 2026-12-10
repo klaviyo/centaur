@@ -112,6 +112,14 @@ pub trait SandboxBackend: Send + Sync {
     /// Resume a previously suspended sandbox and wait until it can serve I/O.
     async fn resume(&self, id: &SandboxId) -> SandboxResult<()>;
 
+    /// Verify that a sandbox's persistent state volume still matches the
+    /// original claim established when the sandbox was created. Returns `true`
+    /// when state is intact (or the backend does not track persistent claims),
+    /// and `false` when the claim is missing, terminating, or was replaced.
+    async fn verify_persistent_state(&self, _id: &SandboxId) -> SandboxResult<bool> {
+        Ok(true)
+    }
+
     /// Delete iron-proxy resources that outlived their sandbox.
     ///
     /// A failed create, resume, or unwind can leave the proxy's pod, service,
