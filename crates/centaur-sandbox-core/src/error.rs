@@ -22,6 +22,13 @@ pub enum SandboxError {
     #[error("sandbox is not ready: {0}")]
     NotReady(String),
 
+    /// Persistent runtime state required to preserve sandbox continuity was
+    /// lost or replaced (e.g. a missing/recreated state PVC or a crashed pod
+    /// with no persistent state volume). Callers should abandon and replace
+    /// the sandbox rather than retrying resume.
+    #[error("sandbox persistent state lost: {0}")]
+    StateLost(String),
+
     #[error("sandbox I/O failed: {context}")]
     Io {
         context: String,
@@ -41,6 +48,14 @@ pub enum SandboxError {
 }
 
 impl SandboxError {
+    /// Whether this error confirms the sandbox or its persistent state can no
+    /// longer be recovered in place (as opposed to a transient timeout or API
+    /// error where preserving the Sandbox CR and state claim may allow a later
+    /// retry to succeed).
+    pub fn is_state_lost(&self) -> bool {
+        matches!(self, Self::NotFound(_) | Self::StateLost(_))
+    }
+
     /// I/O failure with only a descriptive context.
     pub fn io(context: impl Into<String>) -> Self {
         Self::Io {

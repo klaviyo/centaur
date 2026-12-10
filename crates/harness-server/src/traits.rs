@@ -29,6 +29,9 @@ pub struct ThreadState {
     /// `None` runs the harness's configured default.
     pub reasoning_effort: Option<String>,
     pub harness_session_id: Option<String>,
+    /// Persisted harness session/thread id supplied by api-rs on the first turn
+    /// after a pod restart so harnesses can resume their state on `$STATE_DIR`.
+    pub resume_thread_id: Option<String>,
     /// Centaur thread key from the blocks input, when known.
     pub thread_key: Option<String>,
     pub completed_turns: Vec<Turn>,
@@ -154,6 +157,7 @@ pub trait HarnessServer {
             service_tier: params.service_tier.clone().flatten(),
             reasoning_effort: None,
             harness_session_id: None,
+            resume_thread_id: None,
             thread_key: None,
             completed_turns: Vec::new(),
             process: None,

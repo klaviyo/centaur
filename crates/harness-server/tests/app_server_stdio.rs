@@ -494,6 +494,109 @@ fn fake_codex_blocks_mode_resumes_thread_on_the_configured_model() {
 }
 
 #[test]
+fn fake_codex_blocks_mode_resumes_from_input_resume_thread_id_and_falls_back_when_missing() {
+    let fake_codex = temp_path("fake-input-resume-codex.sh");
+    let fake_codex_log = temp_path("fake-input-resume-codex-requests.jsonl");
+    let script = fake_codex_app_server_script(&fake_codex_log);
+    write_executable(&fake_codex, script);
+
+    // 1. Happy path: `resume_thread_id` on the first blocks user line sends `thread/resume`.
+    let mut bridge = BridgeProcess::spawn_harness_blocks(
+        Harness::Codex,
+        None,
+        Some((
+            "CODEX_BIN",
+            fake_codex.to_str().expect("utf-8 fake codex path"),
+        )),
+    );
+    let turn = bridge.run_blocks_user_line(
+        json!({
+            "type": "user",
+            "thread_key": "slack:C123:123.456",
+            "resume_thread_id": "thread-1",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "continue after pod restart"}],
+            },
+        }),
+        Duration::from_secs(10),
+    );
+    bridge.finish_successfully();
+    assert_completed_turn(&turn);
+    assert_codex_v2_turn(&turn);
+
+    let requests: Vec<Value> = std::fs::read_to_string(&fake_codex_log)
+        .expect("read fake codex log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("request JSON"))
+        .collect();
+    let resume = requests
+        .iter()
+        .find(|value| value.get("method").and_then(Value::as_str) == Some("thread/resume"))
+        .expect("expected thread/resume from blocks resume_thread_id");
+    assert_eq!(
+        resume.pointer("/params/threadId").and_then(Value::as_str),
+        Some("thread-1")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|value| value.get("method").and_then(Value::as_str) == Some("thread/start")),
+        "successful resume must not also call thread/start"
+    );
+
+    // 2. Fallback path: if `thread/resume` fails (e.g. missing on disk), fall back to `thread/start`.
+    let failing_codex = temp_path("fake-failing-resume-codex.sh");
+    let failing_script = fake_codex_app_server_script(&fake_codex_log).replace(
+        "    *'\"method\":\"thread/resume\"'*|*'\"method\":\"thread/fork\"'*)\n      id=$(request_id \"$line\")\n      printf '{\"id\":%s,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\\n' \"$id\"\n",
+        "    *'\"method\":\"thread/resume\"'*|*'\"method\":\"thread/fork\"'*)\n      id=$(request_id \"$line\")\n      printf '{\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"thread not found on disk\"}}\\n' \"$id\"\n",
+    );
+    write_executable(&failing_codex, failing_script);
+    let _ = std::fs::write(&fake_codex_log, "");
+    let mut bridge = BridgeProcess::spawn_harness_blocks(
+        Harness::Codex,
+        None,
+        Some((
+            "CODEX_BIN",
+            failing_codex.to_str().expect("utf-8 fake codex path"),
+        )),
+    );
+    let turn = bridge.run_blocks_user_line(
+        json!({
+            "type": "user",
+            "thread_key": "slack:C123:123.456",
+            "resume_thread_id": "missing-thread",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "fallback when thread missing"}],
+            },
+        }),
+        Duration::from_secs(10),
+    );
+    bridge.finish_successfully();
+    assert_completed_turn(&turn);
+    assert_codex_v2_turn(&turn);
+
+    let requests: Vec<Value> = std::fs::read_to_string(&fake_codex_log)
+        .expect("read fake codex log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("request JSON"))
+        .collect();
+    let methods: Vec<&str> = requests
+        .iter()
+        .filter_map(|value| value.get("method").and_then(Value::as_str))
+        .collect();
+    assert!(
+        methods.contains(&"thread/resume") && methods.contains(&"thread/start"),
+        "expected thread/resume followed by thread/start fallback, got {methods:?}"
+    );
+
+    let _ = std::fs::remove_file(fake_codex);
+    let _ = std::fs::remove_file(failing_codex);
+    let _ = std::fs::remove_file(fake_codex_log);
+}
+
+#[test]
 fn fake_codex_blocks_mode_uses_bedrock_provider_when_selected() {
     let fake_codex = temp_path("fake-bedrock-codex.sh");
     let fake_codex_log = temp_path("fake-bedrock-codex-requests.jsonl");

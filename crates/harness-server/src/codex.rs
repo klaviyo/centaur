@@ -223,6 +223,7 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                 model,
                 provider,
                 reasoning,
+                resume_thread_id,
                 trace_context,
             }) => {
                 crate::session_prompt::run_session_prompt_hooks(Some(&trace_context), "codex");
@@ -328,6 +329,7 @@ pub(crate) fn run_codex_blocks_server(config: CodexHarnessServer) -> Result<()> 
                         client_user_message_id,
                         (model, model_provider),
                         reasoning,
+                        resume_thread_id,
                         &active_turn_rx,
                         traceparent.as_deref(),
                         &mut telemetry,
@@ -430,24 +432,69 @@ fn run_codex_user_turn<W: Write>(
     client_user_message_id: Option<String>,
     model_and_provider: (Option<String>, String),
     reasoning: Option<String>,
+    resume_thread_id: Option<String>,
     active_turn_rx: &Receiver<CodexActiveTurnRequest>,
     traceparent: Option<&str>,
     telemetry: &mut TurnTelemetry,
 ) -> Result<()> {
     let (model, model_provider) = model_and_provider;
     if thread_id.is_none() {
-        let thread = start_or_resume_thread(
-            codex,
-            stdout,
-            request_id,
-            model.as_deref(),
-            &model_provider,
-            OpenThread::New,
-            traceparent,
-        )?;
+        let initial_resume = resume_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                env::var("CODEX_CONTINUE_THREAD_ID")
+                    .ok()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+            });
+        let thread = if let Some(resume_id) = initial_resume.as_deref() {
+            match start_or_resume_thread(
+                codex,
+                stdout,
+                request_id,
+                model.as_deref(),
+                &model_provider,
+                OpenThread::Resume(resume_id),
+                traceparent,
+            ) {
+                Ok(thread) => thread,
+                Err(HarnessServerError::Protocol(error)) => {
+                    // When the state volume was absent or the previous turn
+                    // never persisted the thread on disk, fall back cleanly to
+                    // starting a fresh thread rather than wedging the turn.
+                    eprintln!(
+                        "codex thread/resume for `{resume_id}` failed ({error}); \
+                         falling back to thread/start"
+                    );
+                    start_or_resume_thread(
+                        codex,
+                        stdout,
+                        request_id,
+                        model.as_deref(),
+                        &model_provider,
+                        OpenThread::New,
+                        traceparent,
+                    )?
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            start_or_resume_thread(
+                codex,
+                stdout,
+                request_id,
+                model.as_deref(),
+                &model_provider,
+                OpenThread::New,
+                traceparent,
+            )?
+        };
         *thread_id = Some(thread.id);
         *thread_model = thread.model;
-        *thread_provider = Some(model_provider.clone());
+        *thread_provider = thread.provider.or(Some(model_provider.clone()));
     }
     if let Some(model) = model.as_deref() {
         *thread_model = Some(model.to_owned());
@@ -541,7 +588,7 @@ struct StartedCodexThread {
 /// How to open the Codex thread a turn runs on.
 #[derive(Clone, Copy)]
 enum OpenThread<'a> {
-    /// Start a thread, or resume `CODEX_CONTINUE_THREAD_ID` when set.
+    /// Start a fresh Codex thread.
     New,
     /// Resume a thread on its saved provider.
     Resume(&'a str),
@@ -559,13 +606,6 @@ fn start_or_resume_thread<W: Write>(
     traceparent: Option<&str>,
 ) -> Result<StartedCodexThread> {
     let cwd = env::current_dir()?.display().to_string();
-    let initial_resume = env::var("CODEX_CONTINUE_THREAD_ID").unwrap_or_default();
-    let open = match open {
-        OpenThread::New if !initial_resume.trim().is_empty() => {
-            OpenThread::Resume(initial_resume.trim())
-        }
-        open => open,
-    };
     let (method, mut params) = match open {
         OpenThread::New => (
             "thread/start",

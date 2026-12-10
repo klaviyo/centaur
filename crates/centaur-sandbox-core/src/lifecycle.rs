@@ -100,6 +100,10 @@ pub struct ObservedSandbox {
     /// Identity of the current backing runtime instance, if the backend exposes one.
     #[serde(default)]
     pub instance_id: Option<String>,
+    /// Whether this sandbox is backed by a persistent state volume that
+    /// survives pod pause/crash restarts.
+    #[serde(default)]
+    pub persistent_state: bool,
     /// When the backend created the sandbox, if the backend records it.
     pub created_at: Option<SystemTime>,
     /// When the sandbox was suspended, if it is currently suspended and the
@@ -120,6 +124,7 @@ impl ObservedSandbox {
             labels: BTreeMap::new(),
             reason: None,
             instance_id: None,
+            persistent_state: false,
             created_at: None,
             suspended_since: None,
         }
@@ -147,6 +152,11 @@ impl ObservedSandbox {
 
     pub fn with_instance_id(mut self, instance_id: Option<String>) -> Self {
         self.instance_id = instance_id;
+        self
+    }
+
+    pub fn with_persistent_state(mut self, persistent_state: bool) -> Self {
+        self.persistent_state = persistent_state;
         self
     }
 }

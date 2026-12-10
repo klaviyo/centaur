@@ -180,6 +180,10 @@ impl SandboxManager {
         Ok(())
     }
 
+    pub async fn verify_persistent_state(&self, id: &SandboxId) -> SandboxResult<bool> {
+        self.backend.verify_persistent_state(id).await
+    }
+
     pub async fn stop(&self, id: &SandboxId) -> SandboxResult<()> {
         let backend = self.backend.name();
         async {

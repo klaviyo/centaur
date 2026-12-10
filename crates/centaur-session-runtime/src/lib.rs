@@ -6,6 +6,7 @@ mod fake_brain;
 mod peers;
 mod retention;
 mod title_generator;
+mod transcript;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -39,7 +40,8 @@ use centaur_session_core::{
     SessionMessageInput, ThreadKey,
 };
 use centaur_session_sqlx::{
-    PgSessionStore, ProxyBindingLock, SessionEventListener, SessionStoreError, default_metadata,
+    PgSessionStore, ProxyBindingLock, SessionEventListener, SessionRecoveryState,
+    SessionStoreError, default_metadata,
 };
 use centaur_telemetry::{
     record_sandbox_warm_pool_claim, record_session_execution_finished,
@@ -778,6 +780,26 @@ struct EnsureSessionSandboxRequest<'a> {
     proxy_labels: &'a BTreeMap<String, String>,
     desired_capabilities: &'a SessionSandboxCapabilities,
     execution_id: &'a str,
+}
+
+use transcript::{HydrationOutcome, TranscriptRecoveryReason};
+
+/// Maximum consecutive sandbox crash/recovery failures allowed on the same
+/// sandbox/PVC before the circuit breaker abandons it for a fresh replacement
+/// sandbox.
+const MAX_CONSECUTIVE_SANDBOX_RECOVERY_FAILURES: i32 = 2;
+
+struct EnsuredSessionSandbox {
+    id: String,
+    source: &'static str,
+    preserved_state: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ContinuityAction {
+    None,
+    NativeResume { resume_thread_id: Option<String> },
+    TranscriptFallback { reason: TranscriptRecoveryReason },
 }
 
 struct PersonaResolution {
@@ -2228,16 +2250,6 @@ impl SessionRuntime {
                     return Err(error);
                 }
             };
-            let input_lines = match requester_principal_id {
-                Some(_) => match self
-                    .linked_requester_context(thread_key, requester_metadata.as_ref())
-                    .await
-                {
-                    Some(note) => input_lines_with_user_note(input_lines, &note),
-                    None => input_lines,
-                },
-                None => input_lines,
-            };
             let desired_capabilities = match self
                 .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
                 .await
@@ -2250,7 +2262,17 @@ impl SessionRuntime {
                 }
             };
 
-            let sandbox_id = match self
+            let recovery_state = match self.store.get_session_recovery_state(thread_key).await {
+                Ok(state) => state,
+                Err(error) => {
+                    let error = SessionRuntimeError::Store(error);
+                    self.record_execution_failure(thread_key, &execution.execution_id, &error)
+                        .await;
+                    return Err(error);
+                }
+            };
+
+            let ensured = match self
                 .ensure_session_sandbox(EnsureSessionSandboxRequest {
                     thread_key,
                     harness_type: &session.harness_type,
@@ -2266,13 +2288,14 @@ impl SessionRuntime {
                 .instrument(execution_trace_span.clone())
                 .await
             {
-                Ok(sandbox_id) => sandbox_id,
+                Ok(ensured) => ensured,
                 Err(error) => {
                     self.record_execution_failure(thread_key, &execution.execution_id, &error)
                         .await;
                     return Err(error);
                 }
             };
+            let sandbox_id = ensured.id.clone();
             span.record("centaur.sandbox_id", sandbox_id.as_str());
             span.record("sandbox_id", sandbox_id.as_str());
             execution_trace_span.record("centaur.sandbox_id", sandbox_id.as_str());
@@ -2285,10 +2308,93 @@ impl SessionRuntime {
             {
                 Ok(pipe) => pipe,
                 Err(error) => {
+                    let _ = self
+                        .store
+                        .increment_sandbox_recovery_failures(thread_key, &sandbox_id)
+                        .await;
                     self.record_execution_failure(thread_key, &execution.execution_id, &error)
                         .await;
                     return Err(error);
                 }
+            };
+
+            // Reload session after ensure_session_sandbox so we see any
+            // cleared `harness_thread_id` (e.g. after replacement or PVC drift).
+            let current_session = self
+                .store
+                .get_session(thread_key)
+                .await
+                .unwrap_or_else(|_| session.clone());
+            let continuity_action = continuity_action_for(
+                &current_session,
+                &recovery_state,
+                &ensured,
+                pipe.instance_id.as_deref(),
+            );
+            let mut input_lines = input_lines;
+            let mut recovered_transcript: Option<(TranscriptRecoveryReason, HydrationOutcome)> =
+                None;
+            let mut hydration_failed = false;
+            match continuity_action {
+                ContinuityAction::None => {}
+                ContinuityAction::NativeResume { resume_thread_id } => {
+                    if let Some(resume_id) = resume_thread_id.as_deref() {
+                        input_lines = input_lines_with_resume_thread_id(input_lines, resume_id);
+                    }
+                }
+                ContinuityAction::TranscriptFallback { reason } => {
+                    match transcript::hydrate(
+                        &self.store,
+                        &execution,
+                        recovery_state.continuity_epoch_at,
+                        reason,
+                        &mut input_lines,
+                    )
+                    .await
+                    {
+                        Ok(Some(outcome)) => {
+                            recovered_transcript = Some((reason, outcome));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            hydration_failed = true;
+                            warn!(
+                                %thread_key,
+                                execution_id = %execution.execution_id,
+                                sandbox_id = %sandbox_id,
+                                reason = reason.as_str(),
+                                %error,
+                                "could not load durable conversation for transcript recovery; leaving recovery pending"
+                            );
+                            let _ = self
+                                .store
+                                .append_event(
+                                    thread_key,
+                                    Some(&execution.execution_id),
+                                    "session.transcript_recovery_failed",
+                                    json!({
+                                        "execution_id": execution.execution_id,
+                                        "thread_key": thread_key.as_str(),
+                                        "sandbox_id": sandbox_id,
+                                        "instance_id": pipe.instance_id,
+                                        "reason": reason.as_str(),
+                                        "error": error.to_string(),
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            let input_lines = match requester_principal_id {
+                Some(_) => match self
+                    .linked_requester_context(thread_key, requester_metadata.as_ref())
+                    .await
+                {
+                    Some(note) => input_lines_with_user_note(input_lines, &note),
+                    None => input_lines,
+                },
+                None => input_lines,
             };
 
             let trace = SessionTraceContext::for_execution(
@@ -2311,9 +2417,58 @@ impl SessionRuntime {
             .instrument(execution_trace_span.clone())
             .await
             {
+                let _ = self
+                    .store
+                    .increment_sandbox_recovery_failures(thread_key, &sandbox_id)
+                    .await;
                 self.record_execution_failure(thread_key, &execution.execution_id, &error)
                     .await;
                 return Err(error);
+            }
+            if let Some((reason, outcome)) = recovered_transcript
+                && let Err(error) = self
+                    .store
+                    .append_event(
+                        thread_key,
+                        Some(&execution.execution_id),
+                        "session.transcript_recovered",
+                        json!({
+                            "execution_id": execution.execution_id,
+                            "thread_key": thread_key.as_str(),
+                            "sandbox_id": sandbox_id,
+                            "instance_id": pipe.instance_id,
+                            "reason": reason.as_str(),
+                            "message_count": outcome.message_count,
+                            "preamble_chars": outcome.preamble_chars,
+                        }),
+                    )
+                    .await
+            {
+                warn!(
+                    %thread_key,
+                    execution_id = %execution.execution_id,
+                    sandbox_id = %sandbox_id,
+                    %error,
+                    "failed to record session.transcript_recovered event"
+                );
+            }
+            if !hydration_failed
+                && let Err(error) = self
+                    .store
+                    .record_session_continuity(
+                        thread_key,
+                        &sandbox_id,
+                        pipe.instance_id.as_deref(),
+                    )
+                    .await
+            {
+                warn!(
+                    %thread_key,
+                    execution_id = %execution.execution_id,
+                    sandbox_id = %sandbox_id,
+                    %error,
+                    "failed to persist session continuity marker"
+                );
             }
             drop(dispatching);
 
@@ -3347,10 +3502,40 @@ impl SessionRuntime {
         Ok(Some(bytes))
     }
 
+    async fn stop_abandoned_sandbox(
+        &self,
+        thread_key: &ThreadKey,
+        execution_id: &str,
+        sandbox_id: &str,
+        reason: &str,
+    ) {
+        self.sandbox_pipes.remove(sandbox_id);
+        match self
+            .sandbox_runtime
+            .manager
+            .stop(&SandboxId::new(sandbox_id))
+            .await
+        {
+            Ok(()) | Err(SandboxError::NotFound(_)) => {}
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "sandbox_abandon_stop_failed",
+                    thread_key = %thread_key,
+                    execution_id,
+                    sandbox_id,
+                    reason,
+                    %error,
+                    "failed to stop abandoned sandbox before replacement; cleanup will reap it"
+                );
+            }
+        }
+    }
+
     async fn ensure_session_sandbox(
         &self,
         request: EnsureSessionSandboxRequest<'_>,
-    ) -> Result<String, SessionRuntimeError> {
+    ) -> Result<EnsuredSessionSandbox, SessionRuntimeError> {
         let EnsureSessionSandboxRequest {
             thread_key,
             harness_type,
@@ -3423,16 +3608,89 @@ impl SessionRuntime {
                         "replacing existing sandbox whose capabilities do not match"
                     );
                 } else {
-                // Held from the status check through resume and rebind: resume
-                // recreates the proxy from the requester annotation, so a
+                // Held from the observe check through resume and rebind: a
                 // turn-end unbind must not interleave with either step.
                 let _binding = match iron_control_principal {
                     Some(_) => lock_proxy_binding_for_unbind(&self.store, thread_key).await?,
                     None => None,
                 };
-                match self.sandbox_runtime.manager.status(&id).await {
-                    Ok(status) => match existing_sandbox_action(&status) {
+                let recovery_state = self.store.get_session_recovery_state(thread_key).await?;
+                match self.sandbox_runtime.manager.observe(&id).await {
+                    Ok(observed)
+                        if observed.status != SandboxStatus::Running
+                            && recovery_state.sandbox_recovery_failures
+                                >= MAX_CONSECUTIVE_SANDBOX_RECOVERY_FAILURES =>
+                    {
+                        warn!(
+                            component = COMPONENT_SESSION_RUNTIME,
+                            event = "sandbox_recovery_circuit_open",
+                            thread_key = %thread_key,
+                            execution_id,
+                            sandbox_id,
+                            status = ?observed.status,
+                            reason = observed.reason.as_deref().unwrap_or(""),
+                            consecutive_failures = recovery_state.sandbox_recovery_failures,
+                            "sandbox recovery circuit breaker tripped; abandoning sandbox for replacement"
+                        );
+                        self.store
+                            .append_event(
+                                thread_key,
+                                Some(execution_id),
+                                "session.sandbox_recovery_circuit_open",
+                                json!({
+                                    "execution_id": execution_id,
+                                    "thread_key": thread_key.as_str(),
+                                    "sandbox_id": sandbox_id,
+                                    "status": format!("{:?}", observed.status),
+                                    "reason": observed.reason,
+                                    "consecutive_failures": recovery_state.sandbox_recovery_failures,
+                                }),
+                            )
+                            .await?;
+                        self.stop_abandoned_sandbox(
+                            thread_key,
+                            execution_id,
+                            sandbox_id,
+                            "recovery_circuit_open",
+                        )
+                        .await;
+                    }
+                    Ok(observed) => match existing_sandbox_action(&observed.status) {
                         ExistingSandboxAction::Reuse => {
+                            // If Kubernetes recreated the pod out-of-band (e.g.
+                            // manual pod deletion or eviction), drop any pipe
+                            // bound to the old pod UID and verify the state PVC
+                            // UID was not replaced underneath.
+                            let cached_pipe_stale = self.sandbox_pipes.get(sandbox_id).is_some_and(
+                                |pipe| {
+                                    pipe.instance_id.is_some()
+                                        && observed.instance_id.is_some()
+                                        && pipe.instance_id != observed.instance_id
+                                },
+                            );
+                            if cached_pipe_stale {
+                                self.sandbox_pipes.remove(sandbox_id);
+                            }
+                            let instance_changed = recovery_state
+                                .continuity_sandbox_id
+                                .as_deref()
+                                == Some(sandbox_id)
+                                && recovery_state.continuity_instance_id.is_some()
+                                && observed.instance_id.is_some()
+                                && observed.instance_id != recovery_state.continuity_instance_id;
+                            let preserved_state = if observed.persistent_state && instance_changed {
+                                let intact = self
+                                    .sandbox_runtime
+                                    .manager
+                                    .verify_persistent_state(&id)
+                                    .await?;
+                                if !intact {
+                                    self.store.update_harness_thread_id(thread_key, None).await?;
+                                }
+                                intact
+                            } else {
+                                observed.persistent_state
+                            };
                             if let Some(principal_id) = iron_control_principal {
                                 self.sandbox_runtime
                                     .manager
@@ -3468,7 +3726,11 @@ impl SessionRuntime {
                                 sandbox_ready_duration_ms = duration_millis_u64(ready_duration),
                                 "reusing existing session sandbox"
                             );
-                            return Ok(sandbox_id.to_owned());
+                            return Ok(EnsuredSessionSandbox {
+                                id: sandbox_id.to_owned(),
+                                source: "reused",
+                                preserved_state,
+                            });
                         }
                         ExistingSandboxAction::ResumeOrReplace => {
                             self.sandbox_pipes.remove(sandbox_id);
@@ -3512,6 +3774,7 @@ impl SessionRuntime {
                                                 "execution_id": execution_id,
                                                 "thread_key": thread_key.as_str(),
                                                 "sandbox_id": sandbox_id,
+                                                "persistent_state": observed.persistent_state,
                                             }),
                                         )
                                         .await?;
@@ -3536,17 +3799,24 @@ impl SessionRuntime {
                                         sandbox_ready_duration_ms = duration_millis_u64(ready_duration),
                                         "resumed existing session sandbox"
                                     );
-                                    return Ok(sandbox_id.to_owned());
+                                    return Ok(EnsuredSessionSandbox {
+                                        id: sandbox_id.to_owned(),
+                                        source: "resumed",
+                                        preserved_state: observed.persistent_state,
+                                    });
                                 }
                                 Err(SessionRuntimeError::Sandbox(error)) => {
+                                    let state_lost = error.is_state_lost();
                                     warn!(
                                         component = COMPONENT_SESSION_RUNTIME,
                                         event = "sandbox_ensure_resume_failed",
                                         %thread_key,
                                         %execution_id,
                                         %sandbox_id,
+                                        state_lost,
+                                        persistent_state = observed.persistent_state,
                                         %error,
-                                        "replacing sandbox after resume failed"
+                                        "sandbox resume failed"
                                     );
                                     self.store
                                         .append_event(
@@ -3557,10 +3827,59 @@ impl SessionRuntime {
                                                 "execution_id": execution_id,
                                                 "thread_key": thread_key.as_str(),
                                                 "sandbox_id": sandbox_id,
+                                                "state_lost": state_lost,
                                                 "error": error.to_string(),
                                             }),
                                         )
                                         .await?;
+                                    // Confirmed state loss (missing CR/PVC or
+                                    // PVC UID drift) or a sandbox with no state
+                                    // PVC can be replaced immediately. A
+                                    // transient resume error on a PVC-backed
+                                    // sandbox (such as a slow RWO detach) keeps
+                                    // the PVC intact until the recovery circuit
+                                    // breaker trips.
+                                    let replace_now = if state_lost || !observed.persistent_state {
+                                        true
+                                    } else {
+                                        let failures = self
+                                            .store
+                                            .increment_sandbox_recovery_failures(
+                                                thread_key, sandbox_id,
+                                            )
+                                            .await?;
+                                        if failures >= MAX_CONSECUTIVE_SANDBOX_RECOVERY_FAILURES {
+                                            self.store
+                                                .append_event(
+                                                    thread_key,
+                                                    Some(execution_id),
+                                                    "session.sandbox_recovery_circuit_open",
+                                                    json!({
+                                                        "execution_id": execution_id,
+                                                        "thread_key": thread_key.as_str(),
+                                                        "sandbox_id": sandbox_id,
+                                                        "status": format!("{:?}", observed.status),
+                                                        "consecutive_failures": failures,
+                                                    }),
+                                                )
+                                                .await?;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if !replace_now {
+                                        return Err(SessionRuntimeError::Sandbox(error));
+                                    }
+                                    if !matches!(error, SandboxError::NotFound(_)) {
+                                        self.stop_abandoned_sandbox(
+                                            thread_key,
+                                            execution_id,
+                                            sandbox_id,
+                                            "resume_failed",
+                                        )
+                                        .await;
+                                    }
                                 }
                                 Err(error) => return Err(error),
                             }
@@ -3572,9 +3891,18 @@ impl SessionRuntime {
                                 thread_key = %thread_key,
                                 execution_id,
                                 sandbox_id,
-                                status = ?status,
+                                status = ?observed.status,
                                 "existing sandbox is not reusable"
                             );
+                            if observed.status != SandboxStatus::Gone {
+                                self.stop_abandoned_sandbox(
+                                    thread_key,
+                                    execution_id,
+                                    sandbox_id,
+                                    "not_reusable",
+                                )
+                                .await;
+                            }
                         }
                     },
                     Err(SandboxError::NotFound(_)) => {
@@ -3680,7 +4008,11 @@ impl SessionRuntime {
                             workload_key,
                             "claimed warm session sandbox"
                         );
-                        return Ok(sandbox_id);
+                        return Ok(EnsuredSessionSandbox {
+                            id: sandbox_id,
+                            source: "warm_pool",
+                            preserved_state: false,
+                        });
                     }
                     Ok(None) => record_sandbox_warm_pool_claim("miss"),
                     // The failed warm sandbox is marked failed and left to
@@ -3752,7 +4084,11 @@ impl SessionRuntime {
                 sandbox_startup_duration_seconds = startup_duration.as_secs_f64(),
                 "created new session sandbox"
             );
-            Ok(handle.id.into_string())
+            Ok(EnsuredSessionSandbox {
+                id: handle.id.into_string(),
+                source: "cold_create",
+                preserved_state: false,
+            })
         }
         .instrument(span.clone())
         .await;
@@ -5630,6 +5966,21 @@ async fn fail_detached_execution(
     execution_id: &str,
     detail: &str,
 ) {
+    if let Err(error) = ctx
+        .store
+        .increment_sandbox_recovery_failures(thread_key, sandbox_id)
+        .await
+    {
+        warn!(
+            component = COMPONENT_SESSION_RUNTIME,
+            event = "session_sandbox_recovery_failure_increment_failed",
+            thread_key = %thread_key,
+            execution_id,
+            sandbox_id,
+            %error,
+            "failed to increment sandbox recovery failure count"
+        );
+    }
     let error = format!("sandbox stdout closed before terminal output; {detail}");
     if let Err(record_error) = record_terminal_output(
         ctx,
@@ -6456,6 +6807,22 @@ async fn record_terminal_output(
                 return Ok(());
             };
             spawn_turn_requester_release(ctx.clone(), thread_key.clone());
+            if let Err(error) = ctx
+                .store
+                .reset_sandbox_recovery_failures(thread_key, sandbox_id)
+                .await
+            {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_sandbox_recovery_failure_reset_failed",
+                    thread_key = %thread_key,
+                    execution_id,
+                    sandbox_id,
+                    %error,
+                    "failed to reset sandbox recovery failure count"
+                );
+            }
+            let result_text = result_text.map(|text| redact_sensitive_text(&text));
             let mut payload = json!({
                 "execution_id": execution_id,
                 "thread_key": thread_key.as_str(),
@@ -6465,6 +6832,32 @@ async fn record_terminal_output(
                 (result_text.as_deref(), payload.as_object_mut())
             {
                 object.insert("result_text".to_owned(), json!(result_text));
+                if let Err(error) = ctx
+                    .store
+                    .append_messages(
+                        thread_key,
+                        &[SessionMessageInput {
+                            client_message_id: Some(format!("execution:{execution_id}:assistant")),
+                            role: MessageRole::Assistant,
+                            parts: vec![json!({"type": "text", "text": result_text})],
+                            metadata: json!({
+                                "execution_id": execution_id,
+                                "source": "session_runtime",
+                            }),
+                        }],
+                    )
+                    .await
+                {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_assistant_message_persist_failed",
+                        thread_key = %thread_key,
+                        execution_id,
+                        sandbox_id,
+                        %error,
+                        "failed to persist canonical assistant reply for durable transcript recovery"
+                    );
+                }
             }
             ctx.store
                 .append_event(
@@ -7260,6 +7653,7 @@ fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::Sandbox(SandboxError::NotFound(_)) => "sandbox_not_found",
         SessionRuntimeError::Sandbox(SandboxError::Unsupported { .. }) => "sandbox_unsupported",
         SessionRuntimeError::Sandbox(SandboxError::NotReady(_)) => "sandbox_not_ready",
+        SessionRuntimeError::Sandbox(SandboxError::StateLost(_)) => "sandbox_state_lost",
         SessionRuntimeError::Sandbox(SandboxError::Io { .. }) => "sandbox_io",
         SessionRuntimeError::Sandbox(SandboxError::Backend { .. }) => "sandbox_backend",
         SessionRuntimeError::Sandbox(SandboxError::InvalidSpec(_)) => "sandbox_invalid_spec",
@@ -7323,11 +7717,90 @@ enum ExistingSandboxAction {
 fn existing_sandbox_action(status: &SandboxStatus) -> ExistingSandboxAction {
     match status {
         SandboxStatus::Running => ExistingSandboxAction::Reuse,
-        SandboxStatus::Created | SandboxStatus::Suspended => ExistingSandboxAction::ResumeOrReplace,
-        SandboxStatus::Stopped | SandboxStatus::Gone | SandboxStatus::Unknown(_) => {
-            ExistingSandboxAction::Replace
+        SandboxStatus::Created | SandboxStatus::Suspended | SandboxStatus::Stopped => {
+            ExistingSandboxAction::ResumeOrReplace
         }
+        SandboxStatus::Gone | SandboxStatus::Unknown(_) => ExistingSandboxAction::Replace,
     }
+}
+
+fn can_native_resume_on_state_volume(
+    harness_type: &HarnessType,
+    harness_thread_id: Option<&str>,
+) -> bool {
+    if !harness_type.supports_native_state_volume_resume() {
+        return false;
+    }
+    match harness_type {
+        // Codex requires the saved thread id to call `thread/resume`.
+        HarnessType::Codex => harness_thread_id.is_some_and(|id| !id.trim().is_empty()),
+        // Claude Code, Pi, and OMP derive deterministic thread-keyed session
+        // ids on `$STATE_DIR` (and Claude also accepts `resume_thread_id`).
+        HarnessType::ClaudeCode | HarnessType::Pi | HarnessType::Omp => true,
+        HarnessType::Amp | HarnessType::Hermes | HarnessType::Nanocode => false,
+    }
+}
+
+fn continuity_action_for(
+    session: &Session,
+    recovery_state: &SessionRecoveryState,
+    ensured: &EnsuredSessionSandbox,
+    live_instance_id: Option<&str>,
+) -> ContinuityAction {
+    if !recovery_state.continuity_has_history {
+        return ContinuityAction::None;
+    }
+    let same_sandbox = ensured.source != "cold_create"
+        && ensured.source != "warm_pool"
+        && recovery_state.continuity_sandbox_id.as_deref() == Some(ensured.id.as_str());
+    let same_pod_instance = same_sandbox
+        && ensured.source != "resumed"
+        && recovery_state.continuity_instance_id.as_deref() == live_instance_id;
+    if same_pod_instance {
+        return ContinuityAction::None;
+    }
+    if same_sandbox
+        && ensured.preserved_state
+        && can_native_resume_on_state_volume(
+            &session.harness_type,
+            session.harness_thread_id.as_deref(),
+        )
+    {
+        return ContinuityAction::NativeResume {
+            resume_thread_id: session.harness_thread_id.clone(),
+        };
+    }
+    let reason = if same_sandbox {
+        TranscriptRecoveryReason::PodRestartedWithoutNativeResume
+    } else {
+        TranscriptRecoveryReason::SandboxReplaced
+    };
+    ContinuityAction::TranscriptFallback { reason }
+}
+
+fn input_lines_with_resume_thread_id(lines: Vec<String>, resume_thread_id: &str) -> Vec<String> {
+    let mut applied = false;
+    lines
+        .into_iter()
+        .map(|line| {
+            if applied {
+                return line;
+            }
+            let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
+                return line;
+            };
+            let Value::Object(map) = &mut value else {
+                return line;
+            };
+            if map.get("type").and_then(Value::as_str) != Some("user") {
+                return line;
+            }
+            map.entry("resume_thread_id")
+                .or_insert_with(|| Value::String(resume_thread_id.to_owned()));
+            applied = true;
+            serde_json::to_string(&value).unwrap_or(line)
+        })
+        .collect()
 }
 
 fn is_event_stream_attach_race(error: &SessionRuntimeError) -> bool {
@@ -7913,18 +8386,40 @@ fn input_lines_with_user_note(lines: Vec<String>, note: &str) -> Vec<String> {
 ///
 /// The static system prompt is shared by every sandbox, so per-turn notes are
 /// the agent's authoritative signal for where its reply lands (the chat
-/// surface). Notes are added only to `user`
-/// turns whose content is an array of message parts; every other shape is left
-/// untouched.
-fn prepend_user_note(map: &mut serde_json::Map<String, Value>, note: String) {
+/// surface) and for recovered context. Notes are added only to `user` turns
+/// that carry message parts or non-empty text; empty turns are left untouched
+/// rather than synthesizing placeholder text.
+pub(crate) fn prepend_user_note(map: &mut serde_json::Map<String, Value>, note: String) -> bool {
     if map.get("type").and_then(Value::as_str) != Some("user") {
-        return;
+        return false;
     }
-    let Some(Value::Array(content)) = map.get_mut("message").and_then(|m| m.get_mut("content"))
-    else {
-        return;
-    };
-    content.insert(0, json!({ "type": "text", "text": note }));
+    if let Some(content) = map.get_mut("message").and_then(|m| m.get_mut("content")) {
+        return prepend_note_to_content(content, note);
+    }
+    if let Some(content) = map.get_mut("content") {
+        return prepend_note_to_content(content, note);
+    }
+    if let Some(Value::String(text)) = map.get_mut("text")
+        && !text.trim().is_empty()
+    {
+        text.insert_str(0, &format!("{note}\n\n"));
+        return true;
+    }
+    false
+}
+
+fn prepend_note_to_content(content: &mut Value, note: String) -> bool {
+    match content {
+        Value::Array(parts) => {
+            parts.insert(0, json!({ "type": "text", "text": note }));
+            true
+        }
+        Value::String(text) if !text.trim().is_empty() => {
+            text.insert_str(0, &format!("{note}\n\n"));
+            true
+        }
+        _ => false,
+    }
 }
 
 fn merge_session_context(
@@ -8099,7 +8594,7 @@ async fn append_output_line(
     Ok(event)
 }
 
-fn redact_sensitive_text(input: &str) -> String {
+pub(crate) fn redact_sensitive_text(input: &str) -> String {
     let bearer_redacted = redact_bearer_tokens(input);
     let env_redacted = redact_sensitive_env_assignments(&bearer_redacted);
     redact_prefixed_tokens(&env_redacted)
@@ -8277,15 +8772,27 @@ fn is_transient_steering_startup_error(error: &SessionRuntimeError) -> bool {
 
 fn harness_thread_id_from_output_line(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
-    let event_type = value.get("type").and_then(Value::as_str);
-    if event_type != Some("thread.started") {
-        return None;
-    }
-    value
-        .get("thread_id")
-        .or_else(|| value.get("threadId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
+    let id = match value.get("method").and_then(Value::as_str) {
+        Some("thread/started") => value
+            .pointer("/params/thread/id")
+            .or_else(|| value.pointer("/params/threadId"))
+            .or_else(|| value.pointer("/params/thread_id"))
+            .and_then(Value::as_str),
+        Some("turn/started") => value
+            .pointer("/params/threadId")
+            .or_else(|| value.pointer("/params/thread_id"))
+            .and_then(Value::as_str),
+        _ => {
+            if value.get("type").and_then(Value::as_str) != Some("thread.started") {
+                return None;
+            }
+            value
+                .get("thread_id")
+                .or_else(|| value.get("threadId"))
+                .and_then(Value::as_str)
+        }
+    };
+    id.map(str::trim)
         .filter(|thread_id| !thread_id.is_empty())
         .map(ToOwned::to_owned)
 }
@@ -10201,7 +10708,7 @@ mod tests {
         );
         assert_eq!(
             existing_sandbox_action(&SandboxStatus::Stopped),
-            ExistingSandboxAction::Replace
+            ExistingSandboxAction::ResumeOrReplace
         );
         assert_eq!(
             existing_sandbox_action(&SandboxStatus::Gone),
@@ -10351,6 +10858,18 @@ mod tests {
                 r#"{"type":"thread.started","threadId":"codex-thread-2"}"#
             ),
             Some("codex-thread-2".to_owned())
+        );
+        assert_eq!(
+            harness_thread_id_from_output_line(
+                r#"{"method":"thread/started","params":{"thread":{"id":"codex-v2-thread"}}}"#
+            ),
+            Some("codex-v2-thread".to_owned())
+        );
+        assert_eq!(
+            harness_thread_id_from_output_line(
+                r#"{"method":"turn/started","params":{"threadId":"codex-v2-turn-thread","turn":{"id":"turn-1"}}}"#
+            ),
+            Some("codex-v2-turn-thread".to_owned())
         );
         assert_eq!(
             harness_thread_id_from_output_line(r#"{"type":"turn.started","turn_id":"turn-1"}"#),
@@ -11170,6 +11689,10 @@ mod adoption_tests {
         create_id: String,
         created_specs: std::sync::Mutex<Vec<SandboxSpec>>,
         resume_fails: AtomicBool,
+        resume_error_kind: std::sync::Mutex<Option<&'static str>>,
+        persistent_state: AtomicBool,
+        persistent_state_intact: AtomicBool,
+        open_io_failures: AtomicUsize,
         stop_fails: AtomicBool,
         stopped: std::sync::Mutex<Vec<String>>,
         proxy_ensures: std::sync::Mutex<Vec<ProxyEnsure>>,
@@ -11201,6 +11724,10 @@ mod adoption_tests {
                 create_id: "mock-sbx".to_owned(),
                 created_specs: std::sync::Mutex::new(Vec::new()),
                 resume_fails: AtomicBool::new(false),
+                resume_error_kind: std::sync::Mutex::new(None),
+                persistent_state: AtomicBool::new(false),
+                persistent_state_intact: AtomicBool::new(true),
+                open_io_failures: AtomicUsize::new(0),
                 stop_fails: AtomicBool::new(false),
                 stopped: std::sync::Mutex::new(Vec::new()),
                 proxy_ensures: std::sync::Mutex::new(Vec::new()),
@@ -11279,6 +11806,23 @@ mod adoption_tests {
             self.resume_fails.store(true, Ordering::SeqCst);
         }
 
+        fn fail_resume_with(&self, kind: &'static str) {
+            *self.resume_error_kind.lock().unwrap() = Some(kind);
+            self.resume_fails.store(true, Ordering::SeqCst);
+        }
+
+        fn set_persistent_state(&self, persistent: bool) {
+            self.persistent_state.store(persistent, Ordering::SeqCst);
+        }
+
+        fn set_persistent_state_intact(&self, intact: bool) {
+            self.persistent_state_intact.store(intact, Ordering::SeqCst);
+        }
+
+        fn fail_next_open_io(&self, count: usize) {
+            self.open_io_failures.store(count, Ordering::SeqCst);
+        }
+
         fn fail_stop(&self) {
             self.stop_fails.store(true, Ordering::SeqCst);
         }
@@ -11340,6 +11884,15 @@ mod adoption_tests {
 
         async fn open_io(&self, _id: &SandboxId) -> SandboxResult<SandboxIo> {
             self.open_count.fetch_add(1, Ordering::SeqCst);
+            if self
+                .open_io_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(SandboxError::io("injected open_io failure"));
+            }
             self.ios
                 .lock()
                 .await
@@ -11382,7 +11935,8 @@ mod adoption_tests {
             }
             Ok(ObservedSandbox::new(id.clone(), "mock", status)
                 .with_reason(self.reason.lock().unwrap().clone())
-                .with_instance_id(Some(self.instance_id.lock().unwrap().clone())))
+                .with_instance_id(Some(self.instance_id.lock().unwrap().clone()))
+                .with_persistent_state(self.persistent_state.load(Ordering::SeqCst)))
         }
 
         async fn list_observed(&self) -> SandboxResult<Vec<ObservedSandbox>> {
@@ -11437,11 +11991,26 @@ mod adoption_tests {
             Ok(())
         }
 
-        async fn resume(&self, _id: &SandboxId) -> SandboxResult<()> {
+        async fn verify_persistent_state(&self, _id: &SandboxId) -> SandboxResult<bool> {
+            Ok(self.persistent_state.load(Ordering::SeqCst)
+                && self.persistent_state_intact.load(Ordering::SeqCst))
+        }
+
+        async fn resume(&self, id: &SandboxId) -> SandboxResult<()> {
             if self.resume_fails.load(Ordering::SeqCst) {
-                return Err(SandboxError::NotFound(_id.as_str().to_owned()));
+                return match *self.resume_error_kind.lock().unwrap() {
+                    Some("state_lost") => Err(SandboxError::StateLost(format!(
+                        "sandbox {} state pvc replaced",
+                        id.as_str()
+                    ))),
+                    Some("transient") => Err(SandboxError::NotReady(format!(
+                        "sandbox {} waiting for volume detach",
+                        id.as_str()
+                    ))),
+                    _ => Err(SandboxError::NotFound(id.as_str().to_owned())),
+                };
             }
-            self.set_observed_status(_id.as_str(), SandboxStatus::Running);
+            self.set_observed_status(id.as_str(), SandboxStatus::Running);
             Ok(())
         }
     }
@@ -12568,6 +13137,7 @@ mod adoption_tests {
                 })
                 .await
                 .expect("ensure sandbox")
+                .id
         }
     }
 
@@ -12939,7 +13509,8 @@ mod adoption_tests {
             .await
             .expect("reuse existing sandbox");
 
-        assert_eq!(sandbox_id, "sbx-existing");
+        assert_eq!(sandbox_id.id, "sbx-existing");
+        assert_eq!(sandbox_id.source, "reused");
         assert_eq!(
             backend.proxy_ensures(),
             vec![(
@@ -14770,7 +15341,7 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn resume_failure_replaces_sandbox_and_preserves_harness_thread_id() {
+    async fn resume_failure_replaces_sandbox_and_clears_harness_thread_id() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -14802,10 +15373,10 @@ mod adoption_tests {
             .execution
             .execution_id;
 
-        let backend = Arc::new(MockBackend::new(SandboxStatus::Suspended, Vec::new()));
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Stopped, Vec::new()));
         backend.fail_resume();
         let runtime = runtime_with(&store, backend);
-        let sandbox_id = runtime
+        let sandbox = runtime
             .ensure_session_sandbox(EnsureSessionSandboxRequest {
                 thread_key: &thread_key,
                 harness_type: &HarnessType::Codex,
@@ -14821,17 +15392,784 @@ mod adoption_tests {
             .await
             .expect("resume failure should fall through to replacement");
 
-        assert_eq!(sandbox_id, "mock-sbx");
+        assert_eq!(sandbox.id, "mock-sbx");
+        assert_eq!(sandbox.source, "cold_create");
         let session = store.get_session(&thread_key).await.unwrap();
         assert_eq!(session.sandbox_id, Some("mock-sbx".to_owned()));
         assert_eq!(
-            session.harness_thread_id,
-            Some("harness-thread-1".to_owned())
+            session.harness_thread_id, None,
+            "replacing a sandbox must clear the previous sandbox's harness_thread_id"
         );
         let all = events(&store, &thread_key).await;
         assert!(
             all.iter()
                 .any(|event| event.event_type == "session.sandbox_resume_failed")
+        );
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_resumed_on_persistent_state_passes_resume_thread_id_without_transcript_fallback()
+    {
+        use tokio::io::AsyncBufReadExt;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:native-resume-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        backend.set_persistent_state(true);
+        let runtime = runtime_with(&store, backend.clone());
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap();
+
+        // Turn 1: establishes continuity on mock-sbx / pod-1 and saves harness_thread_id.
+        let (io1, mut stdout1, stdin1) = mock_io_for_instance("pod-1");
+        backend.push_io(io1).await;
+        backend.set_instance_id("pod-1");
+        let mut stdin1 = tokio::io::BufReader::new(stdin1).lines();
+        store
+            .append_messages(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("turn-1".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type": "text", "text": "Remember alpha."})],
+                    metadata: json!({"user_name": "alice"}),
+                }],
+            )
+            .await
+            .unwrap();
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("turn-1".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "Remember alpha."}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let first_line: Value =
+            serde_json::from_str(&stdin1.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(first_line.get("resume_thread_id").is_none());
+        stdout1
+            .write_all(b"{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"codex-thread-42\"}}}\n")
+            .await
+            .unwrap();
+        stdout1
+            .write_all(&completed_output_bytes("Remembered alpha."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        drop(stdout1);
+
+        // Pod crashes -> Stopped, then resumes on the same state PVC with pod-2.
+        backend.set_observed_status("mock-sbx", SandboxStatus::Stopped);
+        backend.set_instance_id("pod-2");
+        let (io2, _stdout2, stdin2) = mock_io_for_instance("pod-2");
+        backend.push_io(io2).await;
+        let mut stdin2 = tokio::io::BufReader::new(stdin2).lines();
+
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("turn-2".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "What was it?"}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let second_line: Value =
+            serde_json::from_str(&stdin2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(second_line["resume_thread_id"], "codex-thread-42");
+        let content = second_line["message"]["content"].as_array().unwrap();
+        assert_eq!(
+            content.len(),
+            1,
+            "native Codex resume must not inject transcript fallback preamble: {content:?}"
+        );
+        assert_eq!(content[0]["text"], "What was it?");
+        assert!(
+            !events(&store, &thread_key)
+                .await
+                .iter()
+                .any(|event| event.event_type == "session.transcript_recovered")
+        );
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_transcript_hydration_survives_open_io_failure_and_redacts_replayed_secrets() {
+        use tokio::io::AsyncBufReadExt;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:pending-hydrate-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend.clone());
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap();
+
+        // Turn 1 emits a secret in result_text; persistence must redact it.
+        let (io1, mut stdout1, _stdin1) = mock_io_for_instance("pod-1");
+        backend.push_io(io1).await;
+        backend.set_instance_id("pod-1");
+        store
+            .append_messages(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("msg-1".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![
+                        json!({"type": "text", "text": "Check the deployment."}),
+                        json!({"type": "attachment", "name": "logs.txt", "mimeType": "text/plain"}),
+                    ],
+                    metadata: json!({"user_name": "alice"}),
+                }],
+            )
+            .await
+            .unwrap();
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("msg-1".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "Check the deployment."}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        stdout1
+            .write_all(&completed_output_bytes(
+                "Used Authorization: Bearer super-secret-token-999 successfully.",
+            ))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        drop(stdout1);
+
+        let completed = events(&store, &thread_key)
+            .await
+            .into_iter()
+            .find(|event| event.event_type == "session.execution_completed")
+            .unwrap();
+        assert!(
+            !completed.payload["result_text"]
+                .as_str()
+                .unwrap()
+                .contains("super-secret-token-999"),
+            "session.execution_completed result_text must be redacted"
+        );
+        assert!(
+            completed.payload["result_text"]
+                .as_str()
+                .unwrap()
+                .contains("Bearer [REDACTED_TOKEN]")
+        );
+
+        // Release sandbox so next turn provisions a replacement.
+        runtime.release_session_sandbox(&thread_key).await.unwrap();
+
+        // Turn 2 fails during open_io -> continuity must stay pending!
+        backend.fail_next_open_io(1);
+        backend.set_instance_id("pod-2");
+        let err = runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("msg-2".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "Retry after open_io fail"}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SessionRuntimeError::Sandbox(_)));
+
+        // Turn 3 succeeds on the replacement sandbox and STILL gets the durable transcript!
+        let (io3, _stdout3, stdin3) = mock_io_for_instance("pod-2");
+        backend.push_io(io3).await;
+        let mut stdin3 = tokio::io::BufReader::new(stdin3).lines();
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("msg-3".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "Follow up after retry"}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let line: Value =
+            serde_json::from_str(&stdin3.next_line().await.unwrap().unwrap()).unwrap();
+        let parts = line["message"]["content"].as_array().unwrap();
+        let note = parts[0]["text"].as_str().unwrap();
+        assert!(note.contains("fresh replacement sandbox"));
+        assert!(note.contains("[User (alice)] Check the deployment."));
+        assert!(note.contains("[attachment: logs.txt (text/plain) omitted]"));
+        assert!(
+            note.contains("[Assistant] Used Authorization: Bearer [REDACTED_TOKEN] successfully.")
+        );
+        assert!(!note.contains("super-secret-token-999"));
+        assert_eq!(parts[1]["text"], "Follow up after retry");
+        assert!(
+            events(&store, &thread_key)
+                .await
+                .iter()
+                .any(|event| event.event_type == "session.transcript_recovered")
+        );
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn harness_switch_resets_continuity_epoch_and_avoids_double_history() {
+        use tokio::io::AsyncBufReadExt;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:harness-switch-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend.clone());
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap();
+
+        let (io1, mut stdout1, _stdin1) = mock_io_for_instance("pod-1");
+        backend.push_io(io1).await;
+        store
+            .append_messages(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("m1".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type": "text", "text": "Old harness question"})],
+                    metadata: json!({}),
+                }],
+            )
+            .await
+            .unwrap();
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("m1".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "Old harness question"}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        stdout1
+            .write_all(&completed_output_bytes("Old harness answer"))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        drop(stdout1);
+
+        // Switch harness to ClaudeCode (Restart policy): ingress supplies its own restart preamble.
+        let outcome = runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::ClaudeCode,
+                None,
+                None,
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.harness_switched);
+
+        let (io2, _stdout2, stdin2) = mock_io_for_instance("pod-2");
+        backend.push_io(io2).await;
+        let mut stdin2 = tokio::io::BufReader::new(stdin2).lines();
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("m2".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "New harness question"}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let line: Value =
+            serde_json::from_str(&stdin2.next_line().await.unwrap().unwrap()).unwrap();
+        let parts = line["message"]["content"].as_array().unwrap();
+        assert_eq!(
+            parts.len(),
+            1,
+            "harness switch must not inject a second recovery preamble: {parts:?}"
+        );
+        assert_eq!(parts[0]["text"], "New harness question");
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crash_loop_circuit_breaker_preserves_pvc_on_first_transient_failure_then_replaces() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:circuit-breaker-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Stopped, Vec::new()));
+        backend.set_persistent_state(true);
+        backend.fail_resume_with("transient");
+        let runtime = runtime_with(&store, backend.clone());
+
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        store
+            .update_sandbox_id(&thread_key, Some("sbx-pvc"))
+            .await
+            .unwrap();
+        store
+            .update_harness_thread_id(&thread_key, Some("codex-thread-1"))
+            .await
+            .unwrap();
+        let exe1 = store
+            .create_execution(&thread_key, None, json!({}))
+            .await
+            .unwrap()
+            .execution
+            .execution_id;
+
+        // First transient resume failure preserves the PVC-backed sandbox.
+        let err = runtime
+            .ensure_session_sandbox(EnsureSessionSandboxRequest {
+                thread_key: &thread_key,
+                harness_type: &HarnessType::Codex,
+                persona_id: None,
+                existing_sandbox_id: Some("sbx-pvc"),
+                existing_sandbox_capabilities: None,
+                iron_control_principal: None,
+                requester_principal: None,
+                proxy_labels: &BTreeMap::new(),
+                desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
+                execution_id: &exe1,
+            })
+            .await
+            .err()
+            .expect("first transient resume failure should preserve PVC");
+        assert!(matches!(
+            err,
+            SessionRuntimeError::Sandbox(SandboxError::NotReady(_))
+        ));
+        assert!(
+            backend.stopped().is_empty(),
+            "first transient failure must not destroy the PVC sandbox"
+        );
+        assert_eq!(
+            store
+                .get_session(&thread_key)
+                .await
+                .unwrap()
+                .sandbox_id
+                .as_deref(),
+            Some("sbx-pvc")
+        );
+
+        // Second consecutive failure trips the circuit breaker, stops sbx-pvc, and replaces it.
+        let replaced = runtime
+            .ensure_session_sandbox(EnsureSessionSandboxRequest {
+                thread_key: &thread_key,
+                harness_type: &HarnessType::Codex,
+                persona_id: None,
+                existing_sandbox_id: Some("sbx-pvc"),
+                existing_sandbox_capabilities: None,
+                iron_control_principal: None,
+                requester_principal: None,
+                proxy_labels: &BTreeMap::new(),
+                desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
+                execution_id: &exe1,
+            })
+            .await
+            .expect("circuit breaker should fall back to replacement sandbox");
+        assert_eq!(replaced.id, "mock-sbx");
+        assert_eq!(replaced.source, "cold_create");
+        assert_eq!(
+            backend.stopped(),
+            vec!["sbx-pvc".to_owned()],
+            "abandoned sandbox CR must be stopped to prevent leaks"
+        );
+        let session = store.get_session(&thread_key).await.unwrap();
+        assert_eq!(session.sandbox_id.as_deref(), Some("mock-sbx"));
+        assert_eq!(session.harness_thread_id, None);
+        assert!(
+            events(&store, &thread_key)
+                .await
+                .iter()
+                .any(|event| event.event_type == "session.sandbox_recovery_circuit_open")
+        );
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn state_lost_resume_failure_stops_abandoned_sandbox_immediately() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:state-lost-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Stopped, Vec::new()));
+        backend.set_persistent_state(true);
+        backend.fail_resume_with("state_lost");
+        let runtime = runtime_with(&store, backend.clone());
+
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        store
+            .update_sandbox_id(&thread_key, Some("sbx-drifted"))
+            .await
+            .unwrap();
+        let exe = store
+            .create_execution(&thread_key, None, json!({}))
+            .await
+            .unwrap()
+            .execution
+            .execution_id;
+
+        let replaced = runtime
+            .ensure_session_sandbox(EnsureSessionSandboxRequest {
+                thread_key: &thread_key,
+                harness_type: &HarnessType::Codex,
+                persona_id: None,
+                existing_sandbox_id: Some("sbx-drifted"),
+                existing_sandbox_capabilities: None,
+                iron_control_principal: None,
+                requester_principal: None,
+                proxy_labels: &BTreeMap::new(),
+                desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
+                execution_id: &exe,
+            })
+            .await
+            .expect("confirmed state loss should replace immediately");
+        assert_eq!(replaced.id, "mock-sbx");
+        assert_eq!(backend.stopped(), vec!["sbx-drifted".to_owned()]);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_native_harness_pod_restart_uses_transcript_fallback_and_turn_one_retry_has_no_spurious_note()
+     {
+        use tokio::io::AsyncBufReadExt;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:amp-restart-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        backend.set_persistent_state(true);
+        let runtime = runtime_with(&store, backend.clone());
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Amp,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap();
+
+        // Turn 1 fails during open_io before any sandbox accepted a turn -> retry must NOT emit replacement note.
+        backend.fail_next_open_io(1);
+        store
+            .append_messages(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("t1".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type": "text", "text": "Initial turn"})],
+                    metadata: json!({}),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .execute_session(
+                    &thread_key,
+                    ExecuteSessionInput {
+                        idempotency_key: Some("t1-fail".to_owned()),
+                        metadata: None,
+                        input_lines: vec![
+                            json!({"type": "user", "message": {"content": [{"type": "text", "text": "Initial turn"}]}})
+                                .to_string(),
+                        ],
+                        idle_timeout_ms: None,
+                        max_duration_ms: None,
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        let (io1, mut stdout1, stdin1) = mock_io_for_instance("pod-1");
+        backend.push_io(io1).await;
+        backend.set_instance_id("pod-1");
+        let mut stdin1 = tokio::io::BufReader::new(stdin1).lines();
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("t1".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "Initial turn"}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let first_line: Value =
+            serde_json::from_str(&stdin1.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            first_line["message"]["content"].as_array().unwrap().len(),
+            1,
+            "failed turn 1 retry must not produce a spurious replacement notice"
+        );
+        stdout1
+            .write_all(&completed_output_bytes("Amp answer 1"))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        drop(stdout1);
+
+        // Pod restarts on same PVC -> Amp does not natively resume, so transcript fallback runs!
+        backend.set_observed_status("mock-sbx", SandboxStatus::Stopped);
+        backend.set_instance_id("pod-2");
+        let (io2, _stdout2, stdin2) = mock_io_for_instance("pod-2");
+        backend.push_io(io2).await;
+        let mut stdin2 = tokio::io::BufReader::new(stdin2).lines();
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("t2".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "Follow up on Amp"}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let second_line: Value =
+            serde_json::from_str(&stdin2.next_line().await.unwrap().unwrap()).unwrap();
+        let parts = second_line["message"]["content"].as_array().unwrap();
+        let note = parts[0]["text"].as_str().unwrap();
+        assert!(note.contains("restarted without preserved native conversation history"));
+        assert!(note.contains("Amp answer 1"));
+        assert_eq!(parts[1]["text"], "Follow up on Amp");
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn out_of_band_pod_recreation_with_pvc_drift_clears_harness_thread_id_and_recovers_transcript()
+     {
+        use tokio::io::AsyncBufReadExt;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:oob-pvc-drift-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        backend.set_persistent_state(true);
+        let runtime = runtime_with(&store, backend.clone());
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap();
+
+        let (io1, mut stdout1, _stdin1) = mock_io_for_instance("pod-1");
+        backend.push_io(io1).await;
+        backend.set_instance_id("pod-1");
+        store
+            .append_messages(
+                &thread_key,
+                &[SessionMessageInput {
+                    client_message_id: Some("oob-1".to_owned()),
+                    role: MessageRole::User,
+                    parts: vec![json!({"type": "text", "text": "Remember beta."})],
+                    metadata: json!({}),
+                }],
+            )
+            .await
+            .unwrap();
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("oob-1".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "Remember beta."}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        stdout1
+            .write_all(
+                b"{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"stale-codex-id\"}}}\n",
+            )
+            .await
+            .unwrap();
+        stdout1
+            .write_all(&completed_output_bytes("Remembered beta."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        drop(stdout1);
+
+        // Pod is recreated out of band (still Running, new pod UID) and its PVC UID drifted.
+        backend.set_instance_id("pod-2");
+        backend.set_persistent_state_intact(false);
+        let (io2, _stdout2, stdin2) = mock_io_for_instance("pod-2");
+        backend.push_io(io2).await;
+        let mut stdin2 = tokio::io::BufReader::new(stdin2).lines();
+
+        runtime
+            .execute_session(
+                &thread_key,
+                ExecuteSessionInput {
+                    idempotency_key: Some("oob-2".to_owned()),
+                    metadata: None,
+                    input_lines: vec![
+                        json!({"type": "user", "message": {"content": [{"type": "text", "text": "What was beta?"}]}})
+                            .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let line: Value =
+            serde_json::from_str(&stdin2.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(
+            line.get("resume_thread_id").is_none(),
+            "drifted PVC must not pass stale resume_thread_id: {line}"
+        );
+        let note = line["message"]["content"][0]["text"].as_str().unwrap();
+        assert!(note.contains("Remembered beta."));
+        assert_eq!(
+            store
+                .get_session(&thread_key)
+                .await
+                .unwrap()
+                .harness_thread_id,
+            None
         );
         reset_test_store(&store).await;
     }

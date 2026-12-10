@@ -389,6 +389,18 @@ pub enum HarnessType {
     Omp,
 }
 
+impl HarnessType {
+    /// Whether this harness stores its native conversation state under the
+    /// sandbox's persistent state volume and resumes it natively after a pod
+    /// restart against the same verified state claim.
+    ///
+    /// Harnesses without persistent state wiring (such as Amp and Hermes)
+    /// require durable transcript fallback whenever their pod restarts.
+    pub const fn supports_native_state_volume_resume(&self) -> bool {
+        matches!(self, Self::Codex | Self::ClaudeCode | Self::Pi | Self::Omp)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, AsRefStr, Display, EnumString)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
