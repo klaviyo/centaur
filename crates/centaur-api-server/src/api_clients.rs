@@ -496,22 +496,27 @@ mod tests {
     }
 
     #[test]
-    fn clients_release_only_sandboxes_of_their_own_sessions() {
+    fn clients_pause_and_release_only_sandboxes_of_their_own_sessions() {
         let client = ApiClientContext {
             id: 1,
             client_id: "acl_abc".to_owned(),
         };
-        let may_release = |key: &str| {
-            crate::routes::api_client_may_touch(
-                &client,
-                "/api/session/{thread_key}/sandbox",
-                Some(ThreadKey::parse(key).unwrap()),
-            )
-        };
+        for route in [
+            "/api/session/{thread_key}/pause",
+            "/api/session/{thread_key}/sandbox",
+        ] {
+            let may_touch = |key: &str| {
+                crate::routes::api_client_may_touch(
+                    &client,
+                    route,
+                    Some(ThreadKey::parse(key).unwrap()),
+                )
+            };
 
-        assert!(may_release("api:acl_abc:eval-1"));
-        assert!(!may_release("api:acl_other:eval-1"));
-        assert!(!may_release("slack:T1:C1:1.2"));
+            assert!(may_touch("api:acl_abc:eval-1"), "{route}");
+            assert!(!may_touch("api:acl_other:eval-1"), "{route}");
+            assert!(!may_touch("slack:T1:C1:1.2"), "{route}");
+        }
     }
 
     #[test]
