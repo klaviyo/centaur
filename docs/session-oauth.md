@@ -14,10 +14,17 @@ api-rs, after an admin has registered the client.
 | Scope | Grants |
 | --- | --- |
 | `sessions:read` | `GET`/`HEAD /api/session/{key}` and `/api/session/{key}/events` |
-| `sessions:write` | also `POST /api/session/{key}` (create or get), `/messages`, `/execute`, `/interrupt`, and `DELETE /api/session/{key}/sandbox` |
+| `sessions:write` | also `POST /api/session/{key}` (create or get), `/messages`, `/execute`, `/interrupt`, `/pause`, and `DELETE /api/session/{key}/sandbox` |
 
-No scope reaches anything else: sandbox drain or pause, workflows, Slack, the
-Console API, or `/mcp`.
+`POST /api/session/{key}/pause` suspends an idle sandbox and tears down its
+egress proxy (`paused: true` indicates suspension was applied; backing pod
+termination completes asynchronously, and workflow-owned sessions return `409`).
+Preserving workspace files and native conversation state across pause requires
+`sandbox.stateVolume.enabled: true` (native resume is supported for Codex,
+Claude Code, Pi, and OMP; without a state volume or for other harnesses such as
+Amp and Hermes, recent durable conversation is recovered via transcript
+fallback). These scopes are limited to the session routes above; no scope
+reaches sandbox drain, workflows, Slack, the Console API, or `/mcp`.
 
 The resource (the access token audience) is
 `CENTAUR_MCP_PUBLIC_URL` with `/mcp` replaced by `/api/session`, for example

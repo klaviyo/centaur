@@ -80,6 +80,17 @@ pub struct RecoveryMessage {
     pub metadata: Value,
 }
 
+/// RAII guard holding a `FOR UPDATE` row lock on `sessions` while an idle
+/// sandbox is being paused. Locking the session row blocks concurrent
+/// `session_executions` inserts (whose foreign-key check acquires `FOR KEY
+/// SHARE`), preventing a pause from racing with a new turn even when no
+/// `iron_control_principal` / proxy-binding lock is present.
+pub struct SessionPauseLock {
+    pub sandbox_id: String,
+    pub execution_id: String,
+    _tx: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
 /// An active execution whose stdout-owner lease was released by
 /// [`PgSessionStore::release_stdout_owned_executions`].
 #[derive(Clone, Debug)]
@@ -2064,6 +2075,102 @@ impl PgSessionStore {
         .await?;
         tx.commit().await?;
         Ok(Some(sandbox_id))
+    }
+
+    /// Lock the session row `FOR UPDATE` and verify it is eligible to pause.
+    ///
+    /// Mirrors [`Self::detach_idle_session_sandbox`]: locks `sessions` so a
+    /// concurrent `create_execution` cannot race with pausing, refuses
+    /// `workflow_owned_thread` sessions when `reject_workflow_owned` is true
+    /// (explicit caller requests), and requires the latest execution to be
+    /// terminal with no active queued/running execution.
+    ///
+    /// Callers must drop the returned [`SessionPauseLock`] before inserting
+    /// into tables with a foreign key to `sessions` (such as `session_events`)
+    /// on another connection.
+    pub async fn lock_idle_session_for_pause(
+        &self,
+        thread_key: &ThreadKey,
+        expected_execution_id: Option<&str>,
+        expected_sandbox_id: Option<&str>,
+        reject_workflow_owned: bool,
+    ) -> Result<Option<SessionPauseLock>, SessionStoreError> {
+        let mut tx = self.pool.begin().await?;
+        let (sandbox_id, workflow_owned) = sqlx::query_as::<_, (Option<String>, bool)>(
+            r#"
+            select sandbox_id, coalesce(metadata->>'workflow_owned_thread' = 'true', false)
+            from sessions
+            where thread_key = $1
+            for update
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| SessionStoreError::NotFound {
+            thread_key: thread_key.as_str().to_owned(),
+        })?;
+        if workflow_owned && reject_workflow_owned {
+            return Err(SessionStoreError::WorkflowOwnedSandbox {
+                thread_key: thread_key.as_str().to_owned(),
+            });
+        }
+        let Some(sandbox_id) = sandbox_id else {
+            return Ok(None);
+        };
+        if expected_sandbox_id.is_some_and(|expected| expected != sandbox_id) {
+            return Ok(None);
+        }
+        let active = sqlx::query_scalar::<_, String>(
+            r#"
+            select execution_id
+            from session_executions
+            where thread_key = $1 and status in ($2, $3)
+            limit 1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(ExecutionStatus::Queued.as_ref())
+        .bind(ExecutionStatus::Running.as_ref())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active.is_some() {
+            return Ok(None);
+        }
+        let latest = sqlx::query_as::<_, (String, String)>(
+            r#"
+            select execution_id, status
+            from session_executions
+            where thread_key = $1
+            order by created_at desc, execution_id desc
+            limit 1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((execution_id, status)) = latest else {
+            return Ok(None);
+        };
+        if expected_execution_id.is_some_and(|expected| expected != execution_id) {
+            return Ok(None);
+        }
+        let status = ExecutionStatus::from_str(&status).map_err(|_| {
+            SessionStoreError::InvalidPersistedValue(format!(
+                "invalid session_executions.status: {status}"
+            ))
+        })?;
+        if !matches!(
+            status,
+            ExecutionStatus::Completed | ExecutionStatus::Failed | ExecutionStatus::Cancelled
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(SessionPauseLock {
+            sandbox_id,
+            execution_id,
+            _tx: tx,
+        }))
     }
 
     /// Move an existing session onto a different harness. Clears the sandbox

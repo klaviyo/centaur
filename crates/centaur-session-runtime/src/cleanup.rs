@@ -133,9 +133,10 @@ impl SessionSandboxCleanupWorker {
             if let Err(error) = record_idle_pause(
                 &self.ctx,
                 &candidate.thread_key,
-                &candidate.execution_id,
-                &candidate.sandbox_id,
+                Some(&candidate.execution_id),
+                Some(&candidate.sandbox_id),
                 Some(candidate.idle_timeout),
+                false,
             )
             .await
             {

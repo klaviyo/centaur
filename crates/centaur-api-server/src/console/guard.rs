@@ -116,15 +116,36 @@ impl FromRequestParts<AppState> for BearerApiKey {
 #[derive(Clone)]
 enum RoutePolicy {
     Any(Capability),
+    Either(Capability, Capability),
     Methods(Arc<BTreeMap<Method, Capability>>),
 }
 
 impl RoutePolicy {
-    fn capability(&self, method: &Method) -> Option<Capability> {
-        match self {
-            Self::Any(capability) => Some(*capability),
-            Self::Methods(capabilities) => capabilities.get(method).copied(),
-        }
+    fn capability(&self, method: &Method) -> Option<RequiredCapability> {
+        let (primary, alternative) = match self {
+            Self::Any(capability) => (*capability, None),
+            Self::Either(primary, alternative) => (*primary, Some(*alternative)),
+            Self::Methods(capabilities) => (*capabilities.get(method)?, None),
+        };
+        Some(RequiredCapability {
+            primary,
+            alternative,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RequiredCapability {
+    primary: Capability,
+    alternative: Option<Capability>,
+}
+
+impl RequiredCapability {
+    fn permits(self, caller: &AuthenticatedCaller) -> bool {
+        caller.has_capability(self.primary)
+            || self
+                .alternative
+                .is_some_and(|capability| caller.has_capability(capability))
     }
 }
 
@@ -157,6 +178,18 @@ impl GuardedRoutes {
         capability: Capability,
     ) -> Self {
         self.with_policy(path, route, RoutePolicy::Any(capability))
+    }
+
+    /// Adds a route accessible with either capability on the same surface.
+    pub(crate) fn either_capability(
+        self,
+        path: &str,
+        route: MethodRouter<AppState>,
+        first: Capability,
+        second: Capability,
+    ) -> Self {
+        assert_eq!(first.surface(), second.surface());
+        self.with_policy(path, route, RoutePolicy::Either(first, second))
     }
 
     /// Adds a route whose methods require different capabilities. Every method
@@ -247,7 +280,7 @@ async fn authorize(State(guard): State<RouteGuard>, request: Request, next: Next
         return ApiError::Forbidden("caller is not authorized for this route".to_owned())
             .into_response();
     };
-    let surface = required.surface();
+    let surface = required.primary.surface();
     let has_authorization = authorization_present(request.headers());
 
     if has_authorization {
@@ -272,7 +305,7 @@ async fn authorize_bearer(
     guard: RouteGuard,
     mut request: Request,
     next: Next,
-    required: Capability,
+    required: RequiredCapability,
     surface: Surface,
 ) -> Response {
     let sandbox_config = guard
@@ -376,7 +409,7 @@ async fn authorize_session_oauth(
     guard: RouteGuard,
     request: Request,
     next: Next,
-    required: Capability,
+    required: RequiredCapability,
     oauth: crate::mcp::SessionOAuth,
 ) -> Response {
     if !crate::mcp::session_oauth_enabled() {
@@ -399,7 +432,7 @@ async fn authorize_session_oauth(
         Err(error) => return error.into_response(),
     }
     let caller = AuthenticatedCaller::for_session_oauth(oauth.clone());
-    if !caller.has_capability(required) {
+    if !required.permits(&caller) {
         record_outcome("user", "forbidden");
         return capability_failure(&caller, required);
     }
@@ -431,7 +464,7 @@ pub(crate) async fn session_oauth_grant_live(
 }
 
 /// The session operations a user token may call. Everything else, including
-/// `pause`, sandbox drain, workflows, and Slack, is refused whatever the
+/// sandbox drain, workflows, and Slack, is refused whatever the
 /// token's scopes.
 pub(crate) fn user_route_allowed(method: &Method, route: &str) -> bool {
     matches!(
@@ -445,6 +478,7 @@ pub(crate) fn user_route_allowed(method: &Method, route: &str) -> bool {
                 | "/api/session/{thread_key}/messages"
                 | "/api/session/{thread_key}/execute"
                 | "/api/session/{thread_key}/interrupt"
+                | "/api/session/{thread_key}/pause"
         ) | (&Method::DELETE, "/api/session/{thread_key}/sandbox")
     )
 }
@@ -500,7 +534,7 @@ async fn authorize_console_cookie(
     guard: RouteGuard,
     mut request: Request,
     next: Next,
-    required: Capability,
+    required: RequiredCapability,
     config: &ConsoleSessionConfig,
     session: ConsoleSession,
 ) -> Response {
@@ -546,7 +580,7 @@ async fn authorize_console_cookie(
     }
 
     // Console's order: pending before Origin, Origin before admin.
-    if user.status == ConsoleUserStatus::Pending && !caller.has_capability(required) {
+    if user.status == ConsoleUserStatus::Pending && !required.permits(&caller) {
         record_outcome("console", "forbidden");
         return authorization_failure(Surface::Console, AuthorizationFailure::AccountPending);
     }
@@ -555,7 +589,7 @@ async fn authorize_console_cookie(
         record_outcome("console", "forbidden");
         return authorization_failure(Surface::Console, AuthorizationFailure::Csrf);
     }
-    if !caller.has_capability(required) {
+    if !required.permits(&caller) {
         record_outcome("console", "forbidden");
         return authorization_failure(Surface::Console, AuthorizationFailure::AdminRequired);
     }
@@ -586,10 +620,10 @@ pub(crate) fn console_capabilities(user: &ConsoleUser) -> Vec<Capability> {
 async fn finish(
     mut request: Request,
     next: Next,
-    required: Capability,
+    required: RequiredCapability,
     caller: AuthenticatedCaller,
 ) -> Response {
-    if !caller.has_capability(required) {
+    if !required.permits(&caller) {
         record_outcome(caller.class().as_str(), "forbidden");
         return capability_failure(&caller, required);
     }
@@ -659,8 +693,8 @@ async fn finish(
     next.run(request).await
 }
 
-fn capability_failure(caller: &AuthenticatedCaller, required: Capability) -> Response {
-    match required.surface() {
+fn capability_failure(caller: &AuthenticatedCaller, required: RequiredCapability) -> Response {
+    match required.primary.surface() {
         Surface::Console => {
             // A caller without any Console capability (an API key that is not
             // an operator credential for this route, or a sandbox token that is
@@ -935,12 +969,12 @@ mod tests {
             (Method::POST, "/api/session/{thread_key}/messages"),
             (Method::POST, "/api/session/{thread_key}/execute"),
             (Method::POST, "/api/session/{thread_key}/interrupt"),
+            (Method::POST, "/api/session/{thread_key}/pause"),
             (Method::DELETE, "/api/session/{thread_key}/sandbox"),
         ] {
             assert!(user_route_allowed(&method, route), "{method} {route}");
         }
         for (method, route) in [
-            (Method::POST, "/api/session/{thread_key}/pause"),
             (Method::DELETE, "/api/session/{thread_key}"),
             (Method::GET, "/api/session/{thread_key}/messages"),
             (Method::POST, "/api/session/{thread_key}/events"),
@@ -1000,6 +1034,15 @@ mod tests {
         assert!(reader.has_capability(Capability::SessionsRead));
         assert!(!reader.has_capability(Capability::SessionsWrite));
         assert!(!reader.has_capability(Capability::SessionsSandboxRelease));
+
+        let pause = RoutePolicy::Either(
+            Capability::SessionsSandboxRelease,
+            Capability::SandboxesDrain,
+        )
+        .capability(&Method::POST)
+        .unwrap();
+        assert!(pause.permits(&caller));
+        assert!(!pause.permits(&reader));
 
         assert!(oauth.owns_thread_key("user:prn_test:thread-1"));
         assert!(!oauth.owns_thread_key("user:prn_test:"));

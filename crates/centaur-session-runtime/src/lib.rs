@@ -1636,29 +1636,21 @@ impl SessionRuntime {
         });
     }
 
-    /// Pauses the session's sandbox now, exactly as its idle timeout would, so
-    /// the next turn resumes it. Returns whether it paused: a session with no
-    /// sandbox, an unfinished execution, or an already-suspended sandbox is
-    /// left alone.
+    /// Pauses the session's sandbox now, as its idle timeout would, so the
+    /// next turn resumes it. Locks the `sessions` row `FOR UPDATE` to prevent
+    /// racing with a concurrent execution and refuses workflow-owned sessions
+    /// (matching [`Self::release_session_sandbox`]).
+    ///
+    /// Returns `true` when the sandbox was transitioned to `Suspended` and its
+    /// egress proxy was torn down; backing pod termination proceeds
+    /// asynchronously in Kubernetes. Returns `false` when the session has no
+    /// sandbox, has an active execution, has never run a turn, or is already
+    /// suspended/stopped.
     pub async fn pause_idle_session(
         &self,
         thread_key: &ThreadKey,
     ) -> Result<bool, SessionRuntimeError> {
-        let session = self.store.get_session(thread_key).await?;
-        let Some(sandbox_id) = session.sandbox_id else {
-            return Ok(false);
-        };
-        let Some(execution) = self.store.latest_execution_for_thread(thread_key).await? else {
-            return Ok(false);
-        };
-        record_idle_pause(
-            &self.context(),
-            thread_key,
-            &execution.execution_id,
-            &sandbox_id,
-            None,
-        )
-        .await
+        record_idle_pause(&self.context(), thread_key, None, None, None, true).await
     }
 
     /// Stop and delete a session's sandbox for a caller that will not use it
@@ -7230,9 +7222,10 @@ fn spawn_idle_pause(
         if let Err(error) = record_idle_pause(
             &ctx,
             &thread_key,
-            &execution_id,
-            &sandbox_id,
+            Some(&execution_id),
+            Some(&sandbox_id),
             Some(idle_timeout),
+            false,
         )
         .await
         {
@@ -7242,31 +7235,38 @@ fn spawn_idle_pause(
 }
 
 /// Pauses an idle session's sandbox and records why: its idle timeout, or an
-/// operator request (`idle_timeout` is `None`). Returns whether it paused; a
-/// sandbox that is no longer the session's, a newer or unfinished execution,
-/// and an already-suspended sandbox are left alone.
+/// operator/caller request (`idle_timeout` is `None`). Holds a `FOR UPDATE`
+/// lock on `sessions` across the status check and `pause()` call so a
+/// concurrent execution cannot interleave, then releases the row lock before
+/// appending durable events. Returns `true` once suspension has been applied
+/// and the proxy torn down (pod termination completes asynchronously).
 async fn record_idle_pause(
     ctx: &RuntimeContext,
     thread_key: &ThreadKey,
-    execution_id: &str,
-    sandbox_id: &str,
+    expected_execution_id: Option<&str>,
+    expected_sandbox_id: Option<&str>,
     idle_timeout: Option<Duration>,
+    reject_workflow_owned: bool,
 ) -> Result<bool, SessionRuntimeError> {
     // Pausing tears down the sandbox's proxy, so it holds the thread's
     // proxy-binding lock as rebinds and unbinds do.
     let _binding = lock_proxy_binding_for_unbind(&ctx.store, thread_key).await?;
-    let latest_execution = ctx.store.latest_execution_for_thread(thread_key).await?;
-    let session = ctx.store.get_session(thread_key).await?;
-    if !should_pause_idle_sandbox(
-        &session,
-        latest_execution.as_ref(),
-        execution_id,
-        sandbox_id,
-    ) {
+    let Some(pause_lock) = ctx
+        .store
+        .lock_idle_session_for_pause(
+            thread_key,
+            expected_execution_id,
+            expected_sandbox_id,
+            reject_workflow_owned,
+        )
+        .await?
+    else {
         return Ok(false);
-    }
+    };
+    let sandbox_id = pause_lock.sandbox_id.clone();
+    let execution_id = pause_lock.execution_id.clone();
 
-    let id = SandboxId::new(sandbox_id);
+    let id = SandboxId::new(sandbox_id.clone());
     match ctx.manager.status(&id).await {
         Ok(SandboxStatus::Suspended | SandboxStatus::Stopped | SandboxStatus::Gone) => {
             return Ok(false);
@@ -7275,11 +7275,12 @@ async fn record_idle_pause(
         Ok(SandboxStatus::Unknown(_)) => return Ok(false),
         Err(SandboxError::NotFound(_)) => return Ok(false),
         Err(error) => {
+            drop(pause_lock);
             record_idle_pause_failure(
                 &ctx.store,
                 thread_key,
-                execution_id,
-                sandbox_id,
+                &execution_id,
+                &sandbox_id,
                 idle_timeout,
                 &error.to_string(),
             )
@@ -7288,15 +7289,19 @@ async fn record_idle_pause(
         }
     }
 
-    ctx.sandbox_pipes.remove(sandbox_id);
-    match ctx.manager.pause(&id).await {
+    ctx.sandbox_pipes.remove(&sandbox_id);
+    let pause_result = ctx.manager.pause(&id).await;
+    // Release the `sessions` FOR UPDATE lock before inserting into
+    // `session_events` (whose foreign key acquires FOR KEY SHARE on `sessions`).
+    drop(pause_lock);
+    match pause_result {
         Ok(()) => {
             ctx.store
                 .append_event(
                     thread_key,
-                    Some(execution_id),
+                    Some(&execution_id),
                     "session.sandbox_paused",
-                    pause_event_payload(thread_key, execution_id, sandbox_id, idle_timeout),
+                    pause_event_payload(thread_key, &execution_id, &sandbox_id, idle_timeout),
                 )
                 .await?;
         }
@@ -7304,8 +7309,8 @@ async fn record_idle_pause(
             record_idle_pause_failure(
                 &ctx.store,
                 thread_key,
-                execution_id,
-                sandbox_id,
+                &execution_id,
+                &sandbox_id,
                 idle_timeout,
                 &error.to_string(),
             )
@@ -7355,6 +7360,7 @@ fn pause_event_payload(
     payload
 }
 
+#[cfg(test)]
 fn should_pause_idle_sandbox(
     session: &Session,
     latest_execution: Option<&SessionExecution>,
@@ -12782,6 +12788,114 @@ mod adoption_tests {
 
         // Already suspended: nothing left to pause.
         assert!(!runtime.pause_idle_session(&thread_key).await.unwrap());
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_idle_session_refuses_workflow_owned_session() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:pause-wf-{}", uuid::Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({"workflow_owned_thread": true}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        store
+            .update_sandbox_id(&thread_key, Some("sbx-wf"))
+            .await
+            .unwrap();
+        let execution = store
+            .create_execution(&thread_key, None, json!({}))
+            .await
+            .unwrap()
+            .execution;
+        store
+            .complete_execution(&execution.execution_id)
+            .await
+            .unwrap();
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend.clone());
+        let error = runtime
+            .pause_idle_session(&thread_key)
+            .await
+            .expect_err("workflow-owned session must refuse pause");
+        assert!(matches!(
+            error,
+            SessionRuntimeError::Store(SessionStoreError::WorkflowOwnedSandbox { .. })
+        ));
+        assert_eq!(backend.status_of("sbx-wf"), None);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_idle_session_serializes_with_concurrent_execute_without_iron_control_principal()
+    {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("user:prn_pause_race:{}", uuid::Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        // Deliberately keep iron_control_principal = None: the sessions FOR UPDATE
+        // lock alone must block concurrent execution inserts while pause runs.
+        store
+            .update_sandbox_id(&thread_key, Some("sbx-race"))
+            .await
+            .unwrap();
+        let first = store
+            .create_execution(&thread_key, None, json!({}))
+            .await
+            .unwrap()
+            .execution;
+        store.complete_execution(&first.execution_id).await.unwrap();
+
+        let pause_lock = store
+            .lock_idle_session_for_pause(&thread_key, None, None, true)
+            .await
+            .unwrap()
+            .expect("idle session should acquire pause lock");
+        assert_eq!(pause_lock.sandbox_id, "sbx-race");
+
+        let insert_store = store.clone();
+        let insert_key = thread_key.clone();
+        let insert_task = tokio::spawn(async move {
+            insert_store
+                .create_execution(&insert_key, None, json!({}))
+                .await
+                .unwrap()
+        });
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            !insert_task.is_finished(),
+            "FOR UPDATE lock on sessions must block concurrent execution creation"
+        );
+        drop(pause_lock);
+        let second = timeout(Duration::from_secs(5), insert_task)
+            .await
+            .expect("execution insert should unblock after pause lock drops")
+            .unwrap()
+            .execution;
+        assert_eq!(second.status, ExecutionStatus::Queued);
         reset_test_store(&store).await;
     }
 
