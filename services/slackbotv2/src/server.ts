@@ -67,6 +67,12 @@ const options: SlackbotV2Options = {
   assistantStatus: optionalEnv('SLACKBOTV2_ASSISTANT_STATUS'),
   activitySummaryStatusEnabled: booleanEnv('SLACKBOTV2_ACTIVITY_SUMMARY_STATUS_ENABLED', false),
   autoJoinCreatedChannels: booleanEnv('SLACKBOTV2_AUTO_JOIN_CREATED_CHANNELS', false),
+  liveActivity: {
+    enabled: booleanEnv('SLACKBOTV2_LIVE_ACTIVITY_ENABLED', false),
+    ...(optionalNumberEnv('SLACKBOTV2_LIVE_ACTIVITY_AFTER_SECS')
+      ? { showAfterMs: optionalNumberEnv('SLACKBOTV2_LIVE_ACTIVITY_AFTER_SECS')! * 1000 }
+      : {})
+  },
   botToken,
   botUserId,
   channelDefaults: parseChannelDefaults(optionalEnv('SLACKBOTV2_CHANNEL_DEFAULTS'), reason =>
@@ -155,6 +161,7 @@ console.log(
     service: 'slackbotv2',
     agent_view_enabled: options.agentViewEnabled,
     activity_summary_status_enabled: options.activitySummaryStatusEnabled,
+    live_activity_enabled: options.liveActivity?.enabled === true,
     auto_join_created_channels_enabled: options.autoJoinCreatedChannels,
     message_overrides_strategy: messageOverridesStrategyMode,
     enabled_harnesses: enabledHarnesses,

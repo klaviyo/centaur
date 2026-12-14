@@ -129,6 +129,10 @@ spec:
               value: {{ .Values.slackbotv2.steeringReactionEnabled | quote }}
             - name: SLACKBOTV2_STEERING_REACTION
               value: {{ .Values.slackbotv2.steeringReaction | quote }}
+            - name: SLACKBOTV2_LIVE_ACTIVITY_ENABLED
+              value: {{ .Values.slackbotv2.liveActivity.enabled | quote }}
+            - name: SLACKBOTV2_LIVE_ACTIVITY_AFTER_SECS
+              value: {{ .Values.slackbotv2.liveActivity.afterSecs | quote }}
             - name: SLACKBOTV2_RESPONSE_METADATA_MODE
               value: {{ .Values.slackbotv2.responseMetadataMode | quote }}
             - name: SLACKBOTV2_RESPONSE_SERVICE_TIER_ENABLED

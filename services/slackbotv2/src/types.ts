@@ -149,6 +149,17 @@ export type SlackbotV2Options = {
   activitySummaryStatusEnabled?: boolean
   /** Join public channels after Slack channel_created events. */
   autoJoinCreatedChannels?: boolean
+  /**
+   * Post one in-thread message per long execution that edits itself in place
+   * with the current step, elapsed time, plan progress, and quiet time, and
+   * ends as a one-line outcome. Progress updates fold into it instead of
+   * posting their own messages.
+   */
+  liveActivity?: {
+    enabled?: boolean
+    /** Execution age before the message is first posted. Defaults to 30s. */
+    showAfterMs?: number
+  }
   /** Named bot slug when this instance serves a Console-managed Slack bot. */
   botSlug?: string
   botToken: string
