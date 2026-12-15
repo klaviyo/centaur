@@ -3923,6 +3923,49 @@ describe('slackbotv2', () => {
     expect(texts).not.toContain(progress)
   })
 
+  it('shows a live activity card that folds in progress updates and is removed on a quick finish', async () => {
+    bot = createProductionDefaultTestBot({
+      activitySummaryStatusEnabled: true,
+      liveActivity: { enabled: true, showAfterMs: 50 }
+    })
+    codexApi.autoRespond = false
+
+    const parent = await postUserMessage('Context before a long task.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> audit every service`, {
+      threadTs: parent.ts
+    })
+    expect(mention.response.status).toBe(200)
+    await waitFor(() => codexApi.streamCount === 1)
+
+    const key = threadKey(parent.ts)
+    codexApi.emitOutputLine(
+      key,
+      JSON.stringify({
+        type: 'item.started',
+        item: { id: 'cmd-1', type: 'commandExecution', command: 'git status', status: 'inProgress' }
+      })
+    )
+    await waitFor(async () =>
+      (await threadTexts(parent.ts)).some(text => text.includes('Working') && text.includes('git status'))
+    )
+    const progress = 'I audited billing; now checking the search service.'
+    codexApi.emitSessionEvent(key, 'session.progress_update', { created_at_ms: Date.now(), text: progress })
+    // The card's edit interval holds the note back briefly.
+    await waitFor(
+      async () => (await threadTexts(parent.ts)).some(text => text.includes('Working') && text.includes(progress)),
+      8000
+    )
+    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Audit complete.' }))
+    await mention.finished()
+
+    const texts = await threadTexts(parent.ts)
+    // The update went into the card, not a message of its own.
+    expect(texts).not.toContain(progress)
+    // A run this short leaves only the answer behind.
+    expect(texts.some(text => text.includes('Working'))).toBe(false)
+    expect(texts.some(text => text.includes('Audit complete.'))).toBe(true)
+  }, 15000)
+
   it('drops progress updates that are already stale when rendered', async () => {
     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false

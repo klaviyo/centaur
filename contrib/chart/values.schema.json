@@ -591,6 +591,14 @@
           "enum": ["first", "always", "never"]
         },
         "responseServiceTierEnabled": { "type": "boolean" },
+        "liveActivity": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "afterSecs": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
         "generativeUi": {
           "type": "object",
           "properties": {

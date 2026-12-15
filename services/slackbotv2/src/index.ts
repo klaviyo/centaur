@@ -33,6 +33,7 @@ import {
   type RendererEvent
 } from '@centaur/rendering'
 import { conflateChatSdkStream } from './conflate'
+import { LiveActivity, type LiveActivityCard } from './live-activity'
 import {
   buildGenerativeUiCard,
   extractGenerativeUiBlocks,
@@ -226,6 +227,8 @@ const PROGRESS_UPDATE_DEDUPE_TTL_MS = 2 * 24 * 60 * 60 * 1000
 // Recovery replays every update of a long execution at once; only recent ones
 // still describe what the agent is doing.
 const PROGRESS_UPDATE_MAX_AGE_MS = 2 * 60 * 1000
+// Like the progress dedupe, outlives the day-old obligations recovery replays.
+const LIVE_ACTIVITY_STATE_TTL_MS = 2 * 24 * 60 * 60 * 1000
 const SLACK_TASK_DETAILS_MAX_CHARS = 256
 const SLACK_FALLBACK_TEXT_MAX_CHARS = 35_000
 // Leave room below Slack's 12,000-character limit for adapter mention and emoji expansion.
@@ -3925,6 +3928,7 @@ async function renderExecutionStream(
   })
   const capture = { diverged: false }
   const answerStream: AnswerStreamProgress = { started: false }
+  const liveActivity = await openLiveActivity(thread, message, options, statusTracker, answerStream, trace)
   let visibleStream: FirstChunkStream | null = null
   try {
     const taskDisplayMode = slackStreamTaskDisplayMode(options)
@@ -3940,9 +3944,10 @@ async function renderExecutionStream(
                   statusTracker,
                   options,
                   trace,
-                  answerStream
+                  answerStream,
+                  liveActivity
                 ),
-                rendererOptions(thread, options, capture, trace, statusTracker)
+                rendererOptions(thread, options, capture, trace, statusTracker, liveActivity)
               ),
               taskDisplayMode,
               answerStream
@@ -3973,6 +3978,7 @@ async function renderExecutionStream(
     // Stop the conflation pump and SSE even if the adapter abandoned the
     // stream without draining it, then clear the status this render owns.
     visibleStream?.close()
+    await liveActivity?.close()
     await closeAssistantStatus(thread, statusTracker, options, trace)
   }
 }
@@ -4000,6 +4006,7 @@ async function renderRecoveredExecutionStream(
   })
   const capture = { diverged: false }
   const answerStream: AnswerStreamProgress = { started: false }
+  const liveActivity = await openLiveActivity(thread, message, options, statusTracker, answerStream, trace)
   let visibleStream: FirstChunkStream | null = null
   try {
     const taskDisplayMode = slackStreamTaskDisplayMode(options)
@@ -4015,9 +4022,10 @@ async function renderRecoveredExecutionStream(
                   statusTracker,
                   options,
                   trace,
-                  answerStream
+                  answerStream,
+                  liveActivity
                 ),
-                rendererOptions(thread, options, capture, trace, statusTracker)
+                rendererOptions(thread, options, capture, trace, statusTracker, liveActivity)
               ),
               taskDisplayMode,
               answerStream
@@ -4042,6 +4050,7 @@ async function renderRecoveredExecutionStream(
     // Stop the conflation pump and SSE even if the adapter abandoned the
     // stream without draining it, then clear the status this render owns.
     visibleStream?.close()
+    await liveActivity?.close()
     await closeAssistantStatus(thread, statusTracker, options, trace)
   }
 }
@@ -5232,11 +5241,19 @@ async function* restoreAssistantStatusAfterSteering(
   options: SlackbotV2Options,
   trace?: SlackbotV2Trace,
   /** Absent when the answer is posted only after the stream ends. */
-  answerStream?: AnswerStreamProgress
+  answerStream?: AnswerStreamProgress,
+  /** While healthy, progress updates fold into its card instead of new messages. */
+  liveActivity?: LiveActivity
 ): AsyncIterable<SlackbotV2RendererSource> {
   for await (const event of stream) {
     if (sessionEventKind(event) === SESSION_PROGRESS_UPDATE_EVENT) {
-      await postProgressUpdate(thread, event, tracker, options, trace, answerStream)
+      if (liveActivity?.healthy) {
+        const data = 'data' in event ? event.data : undefined
+        const text = isJsonObject(data) ? stringValue(data.text) : undefined
+        if (text) liveActivity.noteProgress(text)
+      } else {
+        await postProgressUpdate(thread, event, tracker, options, trace, answerStream)
+      }
       continue
     }
     const steeringEvent = steeringEventKind(event)
@@ -5321,12 +5338,79 @@ async function postProgressUpdate(
   await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
 }
 
+/**
+ * Opens the live activity card for a render when the deployment enables it.
+ * A recovered render of the same turn resumes the card the earlier render
+ * posted instead of posting a second one.
+ */
+async function openLiveActivity(
+  thread: Thread,
+  message: SlackbotV2ApiMessage,
+  options: SlackbotV2Options,
+  statusTracker: AssistantStatusTracker,
+  answerStream: AnswerStreamProgress,
+  trace?: SlackbotV2Trace
+): Promise<LiveActivity | undefined> {
+  if (options.liveActivity?.enabled !== true) return undefined
+  const state = options.state
+  const key = `slackbotv2:live-activity:${thread.id}:${message.id}`
+  let resume: LiveActivityCard | undefined
+  if (state) {
+    try {
+      const stored = await state.get<LiveActivityCard>(key)
+      if (stored && typeof stored.messageId === 'string' && typeof stored.startedAtMs === 'number') {
+        resume = stored
+      }
+    } catch (error) {
+      traceWarn(options, 'slackbotv2_live_activity_resume_failed', trace, { error: errorMessage(error) })
+    }
+  }
+  const liveActivity = new LiveActivity(
+    {
+      async post(markdown) {
+        const sent = await withSlackApiTimeout(options, 'post live activity', () =>
+          thread.post({ markdown })
+        )
+        // Slack clears the assistant status when the app posts in the thread.
+        await setTrackedAssistantStatus(thread, statusTracker, statusTracker.current, options, trace)
+        return sent?.id
+      },
+      async edit(messageId, markdown) {
+        await withSlackApiTimeout(options, 'edit live activity', () =>
+          thread.adapter.editMessage(thread.id, messageId, { markdown })
+        )
+      },
+      async delete(messageId) {
+        await withSlackApiTimeout(options, 'delete live activity', () =>
+          thread.adapter.deleteMessage(thread.id, messageId)
+        )
+      },
+      async persist(card) {
+        await state?.set(key, card, LIVE_ACTIVITY_STATE_TTL_MS)
+      },
+      log(event, fields) {
+        traceLog(options, event, trace, fields)
+      }
+    },
+    {
+      ...(options.liveActivity.showAfterMs !== undefined
+        ? { showAfterMs: options.liveActivity.showAfterMs }
+        : {})
+    },
+    resume,
+    answerStream
+  )
+  liveActivity.start()
+  return liveActivity
+}
+
 function rendererOptions(
   thread: Thread,
   options: SlackbotV2Options,
   capture?: { diverged: boolean },
   trace?: SlackbotV2Trace,
-  statusTracker?: AssistantStatusTracker
+  statusTracker?: AssistantStatusTracker,
+  liveActivity?: LiveActivity
 ): CodexAppServerToChatStreamOptions {
   const mapper = options.mapper
   return {
@@ -5335,6 +5419,7 @@ function rendererOptions(
     // A Slack stop ends the reply without an interruption notice.
     silentInterrupt: true,
     async onRendererEvent(event: RendererEvent) {
+      liveActivity?.observe(event)
       await mapper?.onRendererEvent?.(event)
       if (event.type === 'renderer.title.update') {
         await setAssistantTitle(thread, event.title, options)

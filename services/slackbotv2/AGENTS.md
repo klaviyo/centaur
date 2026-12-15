@@ -21,6 +21,11 @@ lifecycle, harness formatting, and durable execution state belong in `api-rs`.
 - Preserve the boundary between create/reuse, durable append, execute, SSE
   replay, and final Slack delivery. Each phase needs its own timeout, retry,
   metrics, and idempotency behavior.
+- The live activity card (`src/live-activity.ts`, off by default) is one
+  message per turn, keyed in state by thread and user message so a recovered
+  render edits it instead of posting another. It never posts below an answer
+  that is already streaming, and it claims an outcome only from a terminal
+  renderer event.
 - Use stable client message and execution idempotency keys so Slack redelivery
   cannot produce a second turn. Serialize work that targets the same session.
 - Postgres-backed Chat SDK state and render obligations are crash-recovery

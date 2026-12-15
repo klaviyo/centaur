@@ -949,6 +949,15 @@ slackbotv2:
   # process if Slack reports that the scope is missing.
   steeringReactionEnabled: false
   steeringReaction: hourglass_flowing_sand
+  # Post one message per execution that runs longer than afterSecs and edit it
+  # in place with the current step, elapsed time, plan progress, and how long
+  # the run has been quiet. It ends as a one-line outcome, or is deleted when a
+  # run finishes within three minutes. Progress updates
+  # (apiRs.activitySummary.progressUpdates) fold into it instead of posting
+  # their own messages.
+  liveActivity:
+    enabled: false
+    afterSecs: 30
   # Join newly-created public channels after subscribed channel_created events.
   # Requires the Slack app to grant channels:read and channels:join.
   autoJoinCreatedChannels: false
