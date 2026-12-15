@@ -3,7 +3,10 @@ use std::{env, sync::Arc, time::Duration};
 use serde_json::{Value, json};
 use thiserror::Error;
 
-const SESSION_TITLE_MODEL: &str = "gpt-5.4-nano";
+use centaur_activity_summary::{
+    ActivitySummaryProvider, anthropic_body, anthropic_credentials, anthropic_request,
+    anthropic_text, redact_error_body,
+};
 const SESSION_TITLE_MAX_SOURCE_CHARS: usize = 4_000;
 const SESSION_TITLE_MAX_CHARS: usize = 80;
 const SESSION_TITLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -15,31 +18,62 @@ const SESSION_TITLE_REASONING_EFFORT_ENV: &str = "SESSION_TITLE_REASONING_EFFORT
 const DEFAULT_SESSION_TITLE_REASONING_EFFORT: &str = "low";
 
 #[derive(Clone)]
-pub(crate) struct OpenAiSessionTitleGenerator {
+pub(crate) struct ModelTitleGenerator {
     api_key: Arc<str>,
-    responses_url: Arc<str>,
+    base_url: Arc<str>,
+    provider: ActivitySummaryProvider,
+    model: String,
     client: reqwest::Client,
     /// `None` omits the parameter, for servers that reject an unknown field.
     reasoning_effort: Option<Arc<str>>,
 }
 
-impl OpenAiSessionTitleGenerator {
+impl ModelTitleGenerator {
     pub(crate) fn from_env() -> Option<Self> {
-        let api_key = env::var("OPENAI_API_KEY").ok()?;
-        let api_key = api_key.trim();
-        if api_key.is_empty() || api_key == "OPENAI_API_KEY" {
-            return None;
-        }
-        let responses_url = format!("{}/responses", openai_base_url());
-        let client = reqwest::Client::builder()
-            .timeout(SESSION_TITLE_REQUEST_TIMEOUT)
-            .build()
-            .ok()?;
+        Self::from_lookup(|name| env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let provider = match lookup("SESSION_TITLE_PROVIDER")
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("openai")
+        {
+            "disabled" => return None,
+            value => value.parse::<ActivitySummaryProvider>().ok()?,
+        };
+        let mut builder = reqwest::Client::builder().timeout(SESSION_TITLE_REQUEST_TIMEOUT);
+        let (base_url, api_key) = match provider {
+            ActivitySummaryProvider::Anthropic => {
+                builder = builder.redirect(reqwest::redirect::Policy::none());
+                anthropic_credentials(
+                    &lookup,
+                    &lookup("SESSION_TITLE_ANTHROPIC_BASE_URL").unwrap_or_default(),
+                )?
+            }
+            ActivitySummaryProvider::OpenAi => {
+                let key = lookup("OPENAI_API_KEY")?;
+                let key = key.trim();
+                if key.is_empty() || key == "OPENAI_API_KEY" {
+                    return None;
+                }
+                let base = lookup("OPENAI_BASE_URL")
+                    .map(|value| value.trim().trim_end_matches('/').to_owned())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+                (base, key.to_owned())
+            }
+        };
         Some(Self {
-            api_key: Arc::from(api_key.to_owned()),
-            responses_url: Arc::from(responses_url),
-            client,
-            reasoning_effort: session_title_reasoning_effort(),
+            provider,
+            model: provider.model(&lookup("SESSION_TITLE_MODEL").unwrap_or_default()),
+            api_key: api_key.into(),
+            base_url: base_url.into(),
+            client: builder.build().ok()?,
+            reasoning_effort: resolve_reasoning_effort(
+                lookup(SESSION_TITLE_REASONING_EFFORT_ENV).as_deref(),
+            ),
         })
     }
 
@@ -47,37 +81,50 @@ impl OpenAiSessionTitleGenerator {
         &self,
         source: String,
     ) -> Result<String, SessionTitleGenerationError> {
-        let mut body = json!({
-            "model": SESSION_TITLE_MODEL,
-            "instructions": "Generate a short session title for the user's request. Return only the title. Use commit-message style with an imperative verb first, such as Fix, Investigate, Add, Update, Debug, Review, Explain, or Analyze. Keep it to 5 words max; 6-7 words are okay only when needed for a product name. Do not include punctuation, quotes, emoji, markdown, or a trailing period.",
-            "input": format!("User request:\n{}", source),
-            "max_output_tokens": 24,
-        });
-        if let Some(effort) = &self.reasoning_effort
-            && let Some(object) = body.as_object_mut()
-        {
-            object.insert("reasoning".to_owned(), json!({ "effort": effort.as_ref() }));
+        let instructions = "Generate a short session title for the user's request. Return only the title. Use commit-message style with an imperative verb first, such as Fix, Investigate, Add, Update, Debug, Review, Explain, or Analyze. Keep it to 5 words max; 6-7 words are okay only when needed for a product name. Do not include punctuation, quotes, emoji, markdown, or a trailing period.";
+        let prompt = format!("User request:\n{source}");
+        let response = match self.provider {
+            ActivitySummaryProvider::Anthropic => {
+                anthropic_request(&self.client, &self.base_url, &self.api_key)
+                    .json(&anthropic_body(&self.model, instructions, &prompt, 32))
+            }
+            ActivitySummaryProvider::OpenAi => {
+                let mut body = json!({
+                    "model": self.model,
+                    "instructions": instructions,
+                    "input": prompt,
+                    "max_output_tokens": 24,
+                });
+                if let Some(effort) = &self.reasoning_effort
+                    && let Some(object) = body.as_object_mut()
+                {
+                    object.insert("reasoning".to_owned(), json!({ "effort": effort.as_ref() }));
+                }
+                self.client
+                    .post(format!("{}/responses", self.base_url))
+                    .bearer_auth(self.api_key.as_ref())
+                    .json(&body)
+            }
         }
-        let response = self
-            .client
-            .post(self.responses_url.as_ref())
-            .bearer_auth(self.api_key.as_ref())
-            .json(&body)
-            .send()
-            .await?;
+        .send()
+        .await?;
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
-            return Err(SessionTitleGenerationError::HttpStatus { status, body: text });
+            return Err(SessionTitleGenerationError::HttpStatus {
+                status,
+                body: redact_error_body(&text, &self.api_key),
+            });
         }
-        openai_response_output_text(&text).ok_or(SessionTitleGenerationError::MissingOutput)
+        match self.provider {
+            ActivitySummaryProvider::Anthropic => serde_json::from_str(&text)
+                .ok()
+                .as_ref()
+                .and_then(anthropic_text),
+            ActivitySummaryProvider::OpenAi => openai_response_output_text(&text),
+        }
+        .ok_or(SessionTitleGenerationError::MissingOutput)
     }
-}
-
-/// Reasoning effort for the title call. An empty value omits the parameter,
-/// which is the escape hatch for a server that rejects it outright.
-fn session_title_reasoning_effort() -> Option<Arc<str>> {
-    resolve_reasoning_effort(env::var(SESSION_TITLE_REASONING_EFFORT_ENV).ok().as_deref())
 }
 
 /// Split from the env read so the resolution is testable without mutating
@@ -88,14 +135,6 @@ fn resolve_reasoning_effort(configured: Option<&str>) -> Option<Arc<str>> {
         Some(value) => Some(Arc::from(value.to_owned())),
         None => Some(Arc::from(DEFAULT_SESSION_TITLE_REASONING_EFFORT)),
     }
-}
-
-pub fn openai_base_url() -> String {
-    env::var("OPENAI_BASE_URL")
-        .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned())
 }
 
 pub(crate) fn session_title_source_from_parts(parts: &[Value]) -> Option<String> {
@@ -372,9 +411,9 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 #[derive(Debug, Error)]
 pub enum SessionTitleGenerationError {
-    #[error("OpenAI title response did not include output text")]
+    #[error("Session title response did not include output text")]
     MissingOutput,
-    #[error("OpenAI title request failed with status {status}: {body}")]
+    #[error("Session title request failed with status {status}: {body}")]
     HttpStatus {
         status: reqwest::StatusCode,
         body: String,
@@ -387,6 +426,82 @@ pub enum SessionTitleGenerationError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn title_provider_selection() {
+        for provider in ["disabled", "invalid"] {
+            assert!(
+                ModelTitleGenerator::from_lookup(|name| {
+                    assert_eq!(name, "SESSION_TITLE_PROVIDER");
+                    Some(provider.into())
+                })
+                .is_none()
+            );
+        }
+        let openai = ModelTitleGenerator::from_lookup(|name| match name {
+            "SESSION_TITLE_PROVIDER" => Some("  ".into()),
+            "OPENAI_API_KEY" => Some("test".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(openai.model, "gpt-5.4-nano");
+        assert_eq!(openai.provider, ActivitySummaryProvider::OpenAi);
+        assert!(
+            ModelTitleGenerator::from_lookup(|name| match name {
+                "SESSION_TITLE_PROVIDER" => Some("anthropic".into()),
+                "ANTHROPIC_API_KEY" => Some(name.into()),
+                "OPENAI_API_KEY" => panic!(),
+                _ => None,
+            })
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_title_request() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/messages",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["x-api-key"], "test");
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+                assert_eq!(body["model"], "claude-haiku-5-5");
+                assert_eq!(body["max_tokens"], 32);
+                assert!(body["system"].is_string());
+                assert_eq!(
+                    body["messages"],
+                    json!([{"role":"user","content":"User request:\nfix tests"}])
+                );
+                assert_eq!(body.as_object().unwrap().len(), 4);
+                Json(json!({"content":[{"type":"text","text":"Fix tests"}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let resolve = |model: &str| {
+            ModelTitleGenerator::from_lookup(|name| {
+                Some(
+                    match name {
+                        "SESSION_TITLE_PROVIDER" => "anthropic",
+                        "ANTHROPIC_BASE_URL" => url.as_str(),
+                        "SESSION_TITLE_ANTHROPIC_BASE_URL" => "https://unused.example",
+                        "ANTHROPIC_API_KEY" => "test",
+                        "SESSION_TITLE_MODEL" => model,
+                        "OPENAI_API_KEY" => panic!(),
+                        _ => return None,
+                    }
+                    .to_owned(),
+                )
+            })
+            .unwrap()
+        };
+        assert_eq!(resolve("custom").model, "custom");
+        assert_eq!(
+            resolve("").generate("fix tests".into()).await.unwrap(),
+            "Fix tests"
+        );
+        server.abort();
+    }
     #[test]
     fn session_title_source_prefers_user_ask_over_slack_context() {
         let parts = vec![

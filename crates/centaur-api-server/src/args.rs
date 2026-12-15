@@ -54,7 +54,7 @@ use tracing::{info, warn};
 
 use crate::{
     ServerError,
-    activity_summary::{ActivitySummaryConfig, ProgressUpdateConfig},
+    activity_summary::{ActivitySummaryConfig, ActivitySummaryProvider, ProgressUpdateConfig},
 };
 
 const SANDBOX_REPOS_MOUNT_PATH: &str = "/home/agent/github";
@@ -459,6 +459,18 @@ struct ConsoleSessionArgs {
 
 #[derive(Debug, ClapArgs)]
 struct ActivitySummaryArgs {
+    #[arg(
+        long = "session-activity-summary-provider",
+        env = "SESSION_ACTIVITY_SUMMARY_PROVIDER",
+        default_value = "openai"
+    )]
+    provider: ActivitySummaryProvider,
+    #[arg(
+        long = "session-activity-summary-anthropic-base-url",
+        env = "SESSION_ACTIVITY_SUMMARY_ANTHROPIC_BASE_URL",
+        default_value = centaur_activity_summary::DEFAULT_ANTHROPIC_BASE_URL
+    )]
+    anthropic_base_url: String,
     /// Enable API-side model summaries of durable Codex App Server activity.
     #[arg(
         long = "session-activity-summary-enabled",
@@ -470,7 +482,7 @@ struct ActivitySummaryArgs {
     #[arg(
         long = "session-activity-summary-model",
         env = "SESSION_ACTIVITY_SUMMARY_MODEL",
-        default_value = "gpt-5.4-nano"
+        default_value = ""
     )]
     model: String,
     /// Deprecated activity-summary-specific endpoint. `OPENAI_BASE_URL` takes
@@ -587,23 +599,39 @@ impl ActivitySummaryArgs {
         if !self.enabled {
             return None;
         }
-        let Some(api_key) = clean_optional_value(env::var("OPENAI_API_KEY").ok().as_deref()) else {
-            warn!(
-                "session activity summaries are enabled but no OpenAI credential is configured; \
-                 set OPENAI_API_KEY in the api-rs environment"
-            );
-            return None;
+        let (base_url, api_key) = match self.provider {
+            ActivitySummaryProvider::Anthropic => centaur_activity_summary::anthropic_credentials(
+                |name| env::var(name).ok(),
+                &self.anthropic_base_url,
+            )
+            .or_else(|| {
+                warn!("activity summaries require a valid ANTHROPIC_API_KEY");
+                None
+            })?,
+            ActivitySummaryProvider::OpenAi => {
+                let Some(api_key) =
+                    clean_optional_value(env::var("OPENAI_API_KEY").ok().as_deref())
+                else {
+                    warn!(
+                        "session activity summaries are enabled but no OpenAI credential is configured; \
+                         set OPENAI_API_KEY in the api-rs environment"
+                    );
+                    return None;
+                };
+                let base_url = clean_optional_value(env::var("OPENAI_BASE_URL").ok().as_deref())
+                    .map(|value| value.trim_end_matches('/').to_owned())
+                    .unwrap_or_else(|| self.openai_base_url.trim_end_matches('/').to_owned());
+                (base_url, api_key)
+            }
         };
-        let base_url = clean_optional_value(env::var("OPENAI_BASE_URL").ok().as_deref())
-            .map(|value| value.trim_end_matches('/').to_owned())
-            .unwrap_or_else(|| self.openai_base_url.trim_end_matches('/').to_owned());
         Some(ActivitySummaryConfig {
+            provider: self.provider,
             base_url,
             api_key,
             max_facts: usize::try_from(self.max_facts).unwrap_or(usize::MAX),
             max_output_tokens: u16::try_from(self.max_output_tokens).unwrap_or(u16::MAX),
             min_interval: Duration::from_secs(self.min_interval_secs),
-            model: self.model.clone(),
+            model: self.provider.model(&self.model),
             reasoning_effort: clean_optional_value(Some(self.reasoning_effort.as_str())),
             timeout: Duration::from_secs(self.timeout_secs),
             progress: self.progress_update_enabled.then(|| ProgressUpdateConfig {
@@ -3367,6 +3395,32 @@ mod tests {
         assert!(!args.sandbox_cleanup_config().is_enabled());
     }
 
+    #[test]
+    fn anthropic_summary_uses_global_override_and_provider_default() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            ("OPENAI_API_KEY", ""),
+            ("ANTHROPIC_API_KEY", "test"),
+            ("ANTHROPIC_BASE_URL", "https://global.example/v1/"),
+            ("SESSION_ACTIVITY_SUMMARY_MODEL", ""),
+        ]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://localhost/test",
+            "--session-activity-summary-enabled",
+            "true",
+            "--session-activity-summary-provider",
+            "anthropic",
+            "--session-activity-summary-anthropic-base-url",
+            "https://fallback.example",
+        ])
+        .unwrap();
+        let config = args.activity_summary_config().unwrap();
+        assert_eq!(config.api_key, "test");
+        assert_eq!(config.model, "claude-haiku-5-5");
+        assert_eq!(config.base_url, "https://global.example/v1");
+    }
     #[test]
     fn activity_summary_uses_direct_openai_key_by_default() {
         let _lock = ENV_LOCK.lock().unwrap();

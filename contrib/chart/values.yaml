@@ -851,9 +851,15 @@ apiRs:
   # idle_timeout_ms. 0 disables the corresponding arm.
   sandboxCleanupIntervalSecs: 300
   sandboxIdleCleanupBackstopSecs: 21600 # 6 hours
+  sessionTitle:
+    provider: openai
+    model: "" # Use the provider default.
+    anthropicBaseUrl: https://api.anthropic.com
   activitySummary:
     enabled: false
-    model: gpt-5.4-nano
+    provider: openai
+    model: "" # Use the provider default.
+    anthropicBaseUrl: https://api.anthropic.com
     # Deprecated compatibility fallback. Prefer OPENAI_BASE_URL in apiRs.extraEnv.
     openaiBaseUrl: https://api.openai.com/v1
     minIntervalSecs: 20

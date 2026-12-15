@@ -502,6 +502,22 @@
       "allOf": [{ "$ref": "#/definitions/podScheduling" }],
       "type": "object",
       "properties": {
+        "activitySummary": {
+          "type": "object",
+          "properties": {
+            "provider": { "type": "string", "enum": ["openai", "anthropic"] },
+            "model": { "type": "string" },
+            "anthropicBaseUrl": { "type": "string" }
+          }
+        },
+        "sessionTitle": {
+          "type": "object",
+          "properties": {
+            "provider": { "type": "string", "enum": ["openai", "anthropic", "disabled"] },
+            "model": { "type": "string" },
+            "anthropicBaseUrl": { "type": "string" }
+          }
+        },
         "syncInfraSecrets": { "type": "boolean" },
         "mcpEnabled": { "type": "boolean" },
         "sessionOAuthEnabled": { "type": "boolean" },

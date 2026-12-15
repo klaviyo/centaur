@@ -452,9 +452,19 @@ spec:
               value: {{ .Values.apiRs.sandboxCleanupIntervalSecs | int64 | quote }}
             - name: SESSION_SANDBOX_IDLE_CLEANUP_BACKSTOP_SECS
               value: {{ .Values.apiRs.sandboxIdleCleanupBackstopSecs | int64 | quote }}
+            - name: SESSION_TITLE_MODEL
+              value: {{ .Values.apiRs.sessionTitle.model | quote }}
+            - name: SESSION_TITLE_ANTHROPIC_BASE_URL
+              value: {{ .Values.apiRs.sessionTitle.anthropicBaseUrl | quote }}
+            - name: SESSION_TITLE_PROVIDER
+              value: {{ .Values.apiRs.sessionTitle.provider | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_ENABLED
               value: {{ .Values.apiRs.activitySummary.enabled | quote }}
 {{- if .Values.apiRs.activitySummary.enabled }}
+            - name: SESSION_ACTIVITY_SUMMARY_ANTHROPIC_BASE_URL
+              value: {{ .Values.apiRs.activitySummary.anthropicBaseUrl | quote }}
+            - name: SESSION_ACTIVITY_SUMMARY_PROVIDER
+              value: {{ .Values.apiRs.activitySummary.provider | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_MODEL
               value: {{ .Values.apiRs.activitySummary.model | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL

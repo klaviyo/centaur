@@ -2,7 +2,7 @@
 //! progress updates (`session.progress_update`) for `nanocode` turns.
 //!
 //! Runs on the brain's tokio runtime, consumes compact turn events from
-//! `worker.rs` over a bounded channel, calls the configured OpenAI Responses
+//! `worker.rs` over a bounded channel, calls the configured model
 //! endpoint off the event loop, and asks the worker to durably append
 //! generated events back into the thread's `OneLog`.
 
@@ -13,11 +13,12 @@ use std::{
 };
 
 use centaur_activity_summary::{
-    ActivityFact, ActivitySummaryClient, ActivitySummaryConfig, ClientError, ExecutionActivity,
-    PROGRESS_UPDATE_CONCURRENCY, PROGRESS_UPDATE_MAX_OUTPUT_TOKENS, PROGRESS_UPDATE_PROMPT,
-    PROGRESS_UPDATE_TICK, ProgressUpdateConfig, SESSION_ACTIVITY_SUMMARY_EVENT,
-    SESSION_PROGRESS_UPDATE_EVENT, SYSTEM_PROMPT, clean_goal_text, is_low_signal_commentary,
-    one_line, sanitize_progress_update, sanitize_summary, summaries_are_similar,
+    ActivityFact, ActivitySummaryClient, ActivitySummaryConfig, ActivitySummaryProvider,
+    ClientError, ExecutionActivity, PROGRESS_UPDATE_CONCURRENCY, PROGRESS_UPDATE_MAX_OUTPUT_TOKENS,
+    PROGRESS_UPDATE_PROMPT, PROGRESS_UPDATE_TICK, ProgressUpdateConfig,
+    SESSION_ACTIVITY_SUMMARY_EVENT, SESSION_PROGRESS_UPDATE_EVENT, SYSTEM_PROMPT, clean_goal_text,
+    is_low_signal_commentary, one_line, sanitize_progress_update, sanitize_summary,
+    summaries_are_similar,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -63,12 +64,33 @@ fn from_lookup(
     if !bool_env("SESSION_ACTIVITY_SUMMARY_ENABLED") {
         return None;
     }
-    let base_url = global_openai_base_url
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL"))
-        .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
+    let provider = get("SESSION_ACTIVITY_SUMMARY_PROVIDER")
+        .unwrap_or_else(|| "openai".to_owned())
+        .parse::<ActivitySummaryProvider>()
+        .map_err(|error| warn!("invalid SESSION_ACTIVITY_SUMMARY_PROVIDER: {error}"))
+        .ok()?;
+    let (base_url, api_key) = match provider {
+        ActivitySummaryProvider::Anthropic => centaur_activity_summary::anthropic_credentials(
+            &lookup,
+            &get("SESSION_ACTIVITY_SUMMARY_ANTHROPIC_BASE_URL").unwrap_or_default(),
+        )
+        .or_else(|| {
+            warn!("activity summaries require a valid ANTHROPIC_API_KEY");
+            None
+        })?,
+        ActivitySummaryProvider::OpenAi => {
+            let base_url = global_openai_base_url
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL"))
+                .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
+            (
+                base_url,
+                get("OPENAI_API_KEY").unwrap_or_else(|| "OPENAI_API_KEY".to_owned()),
+            )
+        }
+    };
     let reasoning_effort = match lookup("SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT") {
         Some(value) => {
             let trimmed = value.trim();
@@ -78,14 +100,15 @@ fn from_lookup(
     };
     Some(ActivitySummaryConfig {
         base_url: base_url.trim_end_matches('/').to_owned(),
-        api_key: get("OPENAI_API_KEY").unwrap_or_else(|| "OPENAI_API_KEY".to_owned()),
+        provider,
+        api_key,
         max_facts: (u64_env("SESSION_ACTIVITY_SUMMARY_MAX_FACTS", 12) as usize).max(1),
         max_output_tokens: (u64_env("SESSION_ACTIVITY_SUMMARY_MAX_OUTPUT_TOKENS", 128) as u16)
             .max(16),
         min_interval: Duration::from_secs(
             u64_env("SESSION_ACTIVITY_SUMMARY_MIN_INTERVAL_SECS", 20).max(1),
         ),
-        model: get("SESSION_ACTIVITY_SUMMARY_MODEL").unwrap_or_else(|| "gpt-5.4-nano".to_owned()),
+        model: provider.model(&get("SESSION_ACTIVITY_SUMMARY_MODEL").unwrap_or_default()),
         reasoning_effort,
         timeout: Duration::from_secs(u64_env("SESSION_ACTIVITY_SUMMARY_TIMEOUT_SECS", 5).max(1)),
         progress: bool_env("SESSION_PROGRESS_UPDATE_ENABLED").then(|| ProgressUpdateConfig {
@@ -569,6 +592,7 @@ mod tests {
         progress: Option<ProgressUpdateConfig>,
     ) -> ActivitySummaryConfig {
         ActivitySummaryConfig {
+            provider: ActivitySummaryProvider::OpenAi,
             base_url,
             api_key: "test-key".to_owned(),
             max_facts: 8,
@@ -621,6 +645,46 @@ mod tests {
         format!("http://{addr}/v1")
     }
 
+    #[test]
+    fn anthropic_summary_configuration() {
+        let resolve = |key: &str, global: &str, model: &str| {
+            from_lookup(Some("https://unused.example"), |name| {
+                Some(
+                    match name {
+                        "SESSION_ACTIVITY_SUMMARY_ENABLED" => "true",
+                        "SESSION_ACTIVITY_SUMMARY_PROVIDER" => "anthropic",
+                        "ANTHROPIC_API_KEY" => key,
+                        "OPENAI_API_KEY" => panic!("unexpected OpenAI lookup"),
+                        "ANTHROPIC_BASE_URL" => global,
+                        "SESSION_ACTIVITY_SUMMARY_ANTHROPIC_BASE_URL" => {
+                            "https://fallback.example/"
+                        }
+                        "SESSION_ACTIVITY_SUMMARY_MODEL" => model,
+                        _ => return None,
+                    }
+                    .to_owned(),
+                )
+            })
+        };
+        for key in [" ", "ANTHROPIC_API_KEY"] {
+            assert!(resolve(key, "", "").is_none());
+        }
+        let config = resolve("test", " ", "").unwrap();
+        assert_eq!(config.model, "claude-haiku-5-5");
+        assert_eq!(config.base_url, "https://fallback.example");
+        let config = resolve("test", "https://global.example/", "custom").unwrap();
+        assert_eq!(config.base_url, "https://global.example");
+        assert_eq!(config.model, "custom");
+
+        // Blank provider env var defaults to openai.
+        let blank_provider = from_lookup(None, |name| match name {
+            "SESSION_ACTIVITY_SUMMARY_ENABLED" => Some("true".to_owned()),
+            "SESSION_ACTIVITY_SUMMARY_PROVIDER" => Some("  ".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(blank_provider.provider, ActivitySummaryProvider::OpenAi);
+    }
     #[test]
     fn from_lookup_respects_env_and_global_openai_base_url() {
         assert!(from_lookup(None, |_| None).is_none());

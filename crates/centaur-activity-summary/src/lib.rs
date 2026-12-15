@@ -57,8 +57,102 @@ logs, tests, or other mechanics, output exactly SKIP. Do not mention commands, \
 paths, IDs, or flags. Never mention or tag a person, group, or channel. Do not refer \
 to \"the agent\". No markdown, no quotes, no event IDs, and no speculation.";
 
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-haiku-5-5";
+pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivitySummaryProvider {
+    #[default]
+    OpenAi,
+    Anthropic,
+}
+
+impl std::str::FromStr for ActivitySummaryProvider {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "openai" => Ok(Self::OpenAi),
+            "anthropic" => Ok(Self::Anthropic),
+            _ => Err("expected openai or anthropic"),
+        }
+    }
+}
+
+impl ActivitySummaryProvider {
+    pub fn model(self, configured: &str) -> String {
+        match (configured.trim(), self) {
+            ("", Self::OpenAi) => "gpt-5.4-nano",
+            ("", Self::Anthropic) => DEFAULT_ANTHROPIC_MODEL,
+            (value, _) => value,
+        }
+        .to_owned()
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+        }
+    }
+}
+
+pub fn anthropic_credentials(
+    lookup: impl Fn(&str) -> Option<String>,
+    fallback: &str,
+) -> Option<(String, String)> {
+    let key = lookup("ANTHROPIC_API_KEY")?;
+    let key = key.trim();
+    if key.is_empty() || key == "ANTHROPIC_API_KEY" {
+        return None;
+    }
+    let global = lookup("ANTHROPIC_BASE_URL");
+    let url = [
+        global.as_deref().unwrap_or_default(),
+        fallback,
+        DEFAULT_ANTHROPIC_BASE_URL,
+    ]
+    .into_iter()
+    .map(|s| s.trim().trim_end_matches('/'))
+    .find(|s| !s.is_empty())?;
+    Some((url.to_owned(), key.to_owned()))
+}
+
+pub fn anthropic_body(model: &str, instructions: &str, prompt: &str, tokens: u16) -> Value {
+    json!({
+        "model": model,
+        "system": instructions,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": tokens,
+    })
+}
+
+pub fn anthropic_request(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+) -> reqwest::RequestBuilder {
+    let base = base.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    client
+        .post(format!("{root}/v1/messages"))
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+}
+
+pub fn anthropic_text(value: &Value) -> Option<String> {
+    let parts: Vec<_> = value
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| string_at(block, &["text"]))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 #[derive(Clone, Debug)]
 pub struct ActivitySummaryConfig {
+    pub provider: ActivitySummaryProvider,
     pub base_url: String,
     pub api_key: String,
     pub max_facts: usize,
@@ -862,26 +956,32 @@ fn normalize_summary(summary: &str) -> String {
 
 #[derive(Clone)]
 pub struct ActivitySummaryClient {
+    provider: ActivitySummaryProvider,
     api_key: String,
     client: reqwest::Client,
     model: String,
     reasoning_effort: Option<String>,
-    responses_url: String,
+    base_url: String,
 }
 
 impl ActivitySummaryClient {
     pub fn new(config: &ActivitySummaryConfig) -> Result<Self, ClientError> {
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if config.provider == ActivitySummaryProvider::Anthropic {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = builder
             .timeout(config.timeout)
             .build()
             .map_err(ClientError::Http)?;
-        let responses_url = format!("{}/responses", config.base_url.trim_end_matches('/'));
+
         Ok(Self {
             api_key: config.api_key.clone(),
             client,
             model: config.model.clone(),
             reasoning_effort: config.reasoning_effort.clone(),
-            responses_url,
+            provider: config.provider,
+            base_url: config.base_url.trim_end_matches('/').to_owned(),
         })
     }
 
@@ -891,6 +991,9 @@ impl ActivitySummaryClient {
     /// depending on the server's default; `None` omits it for servers that
     /// reject the field.
     pub fn request_body(&self, instructions: &str, prompt: &str, max_output_tokens: u16) -> Value {
+        if self.provider == ActivitySummaryProvider::Anthropic {
+            return anthropic_body(&self.model, instructions, prompt, max_output_tokens);
+        }
         let mut body = json!({
             "model": self.model.as_str(),
             "instructions": instructions,
@@ -912,26 +1015,36 @@ impl ActivitySummaryClient {
         prompt: &str,
         max_output_tokens: u16,
     ) -> Result<String, ClientError> {
-        let response = self
-            .client
-            .post(&self.responses_url)
-            .bearer_auth(&self.api_key)
-            .json(&self.request_body(instructions, prompt, max_output_tokens))
-            .send()
-            .await?;
+        let response = match self.provider {
+            ActivitySummaryProvider::OpenAi => self
+                .client
+                .post(format!("{}/responses", self.base_url))
+                .bearer_auth(&self.api_key),
+            ActivitySummaryProvider::Anthropic => {
+                anthropic_request(&self.client, &self.base_url, &self.api_key)
+            }
+        }
+        .json(&self.request_body(instructions, prompt, max_output_tokens))
+        .send()
+        .await?;
         let status = response.status();
         let body = response.text().await?;
         if !status.is_success() {
-            return Err(ClientError::OpenAiStatus {
-                body: redact_openai_error_body(&body),
+            return Err(ClientError::Status {
+                provider: self.provider.name(),
+                body: redact_error_body(&body, &self.api_key),
                 status,
             });
         }
         let value = serde_json::from_str::<Value>(&body)?;
+        if self.provider == ActivitySummaryProvider::Anthropic {
+            return anthropic_text(&value)
+                .ok_or(ClientError::MissingOutputText(self.provider.name()));
+        }
         if let Some(reason) = string_at(&value, &["incomplete_details", "reason"]) {
             return Err(ClientError::Incomplete { reason });
         }
-        extract_response_text(&value).ok_or(ClientError::MissingOutputText)
+        extract_response_text(&value).ok_or(ClientError::MissingOutputText(self.provider.name()))
     }
 }
 
@@ -952,6 +1065,43 @@ fn extract_response_text(value: &Value) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+pub fn redact_error_body(body: &str, key: &str) -> String {
+    // Replace before truncation so a key crossing the length limit cannot leak.
+    let sanitized = if key.is_empty() {
+        body.to_owned()
+    } else {
+        body.replace(key, "[redacted]")
+    };
+    let sanitized = redact_sk_tokens(&sanitized);
+    redact_openai_error_body(&sanitized)
+}
+
+fn redact_sk_tokens(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_boundary && body[i..].starts_with("sk-") {
+            let mut end = i + 3;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+            {
+                end += 1;
+            }
+            if end > i + 3 {
+                out.push_str("[redacted]");
+                i = end;
+                continue;
+            }
+        }
+        let ch = body[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn redact_openai_error_body(body: &str) -> String {
@@ -976,12 +1126,16 @@ fn redact_openai_error_body(body: &str) -> String {
 pub enum ClientError {
     #[error("activity summary HTTP error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("activity summary OpenAI request failed with {status}: {body}")]
-    OpenAiStatus { status: StatusCode, body: String },
+    #[error("activity summary {provider} request failed with {status}: {body}")]
+    Status {
+        provider: &'static str,
+        status: StatusCode,
+        body: String,
+    },
     #[error("activity summary OpenAI response incomplete: {reason}")]
     Incomplete { reason: String },
-    #[error("activity summary OpenAI response did not include output text")]
-    MissingOutputText,
+    #[error("activity summary {0} response did not include output text")]
+    MissingOutputText(&'static str),
     #[error("activity summary JSON error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -1094,6 +1248,16 @@ mod tests {
         .unwrap();
 
         assert_eq!(reason, "max_output_tokens");
+    }
+
+    #[test]
+    fn redacts_partial_and_truncated_keys() {
+        let body = format!("{}private-credential", "a".repeat(290));
+        assert!(!redact_error_body(&body, "private-credential").contains("private"));
+        assert_eq!(
+            redact_error_body("invalid sk-ant-masked...", "other"),
+            "invalid [redacted]..."
+        );
     }
 
     #[test]
@@ -1292,8 +1456,102 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn provider_requests_and_errors() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        for provider in [
+            ActivitySummaryProvider::OpenAi,
+            ActivitySummaryProvider::Anthropic,
+        ] {
+            let mut client = client_with_effort(Some("low"));
+            client.provider = provider;
+            client.api_key = "test-credential".into();
+            client.model = provider.model("");
+            let anthropic = provider == ActivitySummaryProvider::Anthropic;
+            let path = if anthropic {
+                "/v1/messages"
+            } else {
+                "/v1/responses"
+            };
+            let handler = move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                if anthropic {
+                    assert!(!headers.contains_key("authorization"));
+                    assert_eq!(headers["x-api-key"], "test-credential");
+                    assert_eq!(headers["anthropic-version"], "2023-06-01");
+                    assert_eq!(
+                        body,
+                        json!({
+                            "model": "claude-haiku-5-5",
+                            "system": "system",
+                            "messages": [{"role": "user", "content": "hello"}],
+                            "max_tokens": 64
+                        })
+                    );
+                    Json(json!({"content":[
+                        {"type":"text","text":" a "},
+                        {"type":"thinking","text":"ignore"},
+                        {"type":"text","text":" "},
+                        {"type":"text","text":"b"}
+                    ]}))
+                } else {
+                    assert_eq!(headers["authorization"], "Bearer test-credential");
+                    assert!(!headers.contains_key("x-api-key"));
+                    assert_eq!(
+                        body,
+                        json!({
+                            "model": "gpt-5.4-nano",
+                            "instructions": "system",
+                            "input": "hello",
+                            "max_output_tokens": 64,
+                            "store": false,
+                            "reasoning": {"effort": "low"}
+                        })
+                    );
+                    Json(json!({"output_text":"a b"}))
+                }
+            };
+            let unauthorized = || async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "bad test-credential test-credential",
+                )
+            };
+            let empty = || async { Json(json!({"content":[{"type":"text","text":" "}]})) };
+            let app = Router::new()
+                .route(path, post(handler))
+                .route(&format!("/error{path}"), post(unauthorized))
+                .route(&format!("/empty{path}"), post(empty));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let root = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            client.base_url = format!("{root}/v1");
+            assert_eq!(client.respond("system", "hello", 64).await.unwrap(), "a b");
+            if anthropic {
+                client.base_url = root.clone();
+                assert_eq!(client.respond("system", "hello", 64).await.unwrap(), "a b");
+            }
+            for prefix in ["error", "empty"] {
+                client.base_url = format!("{root}/{prefix}/v1");
+                let error = client
+                    .respond("system", "hello", 64)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(provider.name()));
+                assert!(!error.contains("test-credential"));
+                assert!(error.contains(if prefix == "error" {
+                    "401"
+                } else {
+                    "output text"
+                }));
+            }
+            server.abort();
+        }
+    }
+
     fn client_with_effort(effort: Option<&str>) -> ActivitySummaryClient {
         ActivitySummaryClient::new(&ActivitySummaryConfig {
+            provider: ActivitySummaryProvider::OpenAi,
             base_url: "http://localhost/v1".to_owned(),
             api_key: "key".to_owned(),
             max_facts: 10,
@@ -1349,5 +1607,24 @@ mod tests {
         .unwrap();
         assert!(fact.text.chars().count() <= "using ".len() + 80);
         assert!(fact.text.ends_with("..."));
+    }
+
+    #[test]
+    fn redact_error_body_redacts_keys_without_wiping_normal_words() {
+        assert_eq!(
+            redact_error_body("task-123 failed: disk-full", ""),
+            "task-123 failed: disk-full"
+        );
+        assert_eq!(
+            redact_error_body(
+                "invalid key sk-ant-api03-secret_123 for task-456",
+                "other-key"
+            ),
+            "invalid key [redacted] for task-456"
+        );
+        assert_eq!(
+            redact_error_body("rejected token custom-secret-val", "custom-secret-val"),
+            "rejected token [redacted]"
+        );
     }
 }

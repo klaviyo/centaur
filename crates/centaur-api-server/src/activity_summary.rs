@@ -11,7 +11,9 @@ use centaur_activity_summary::{
     activity_fact_from_line, clean_goal_text, sanitize_progress_update, sanitize_summary,
     string_at, summaries_are_similar,
 };
-pub(crate) use centaur_activity_summary::{ActivitySummaryConfig, ProgressUpdateConfig};
+pub(crate) use centaur_activity_summary::{
+    ActivitySummaryConfig, ActivitySummaryProvider, ProgressUpdateConfig,
+};
 use centaur_session_core::{MessageRole, SessionEvent, ThreadKey, ThreadKeyError};
 use centaur_session_runtime::SESSION_OUTPUT_LINE_EVENT;
 use centaur_session_sqlx::{PgSessionStore, SessionEventNotification, SessionStoreError};
