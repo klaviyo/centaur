@@ -225,7 +225,7 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         }))
         .with_session_principal_admission(args.session_principal_admission())
         .with_linked_requester_policy(args.linked_requester_policy())
-        .with_openai_session_title_generator_from_env();
+        .with_session_title_generator_from_env();
     runtime = runtime.with_personas(args.persona_registry()?);
     if centaur_api_server::mcp_enabled() {
         let image = args.codemode_image();

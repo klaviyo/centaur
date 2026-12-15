@@ -131,6 +131,10 @@ spec:
             - name: SESSION_ACTIVITY_SUMMARY_ENABLED
               value: {{ .Values.apiRs.activitySummary.enabled | quote }}
 {{- if .Values.apiRs.activitySummary.enabled }}
+            - name: SESSION_ACTIVITY_SUMMARY_ANTHROPIC_BASE_URL
+              value: {{ .Values.apiRs.activitySummary.anthropicBaseUrl | quote }}
+            - name: SESSION_ACTIVITY_SUMMARY_PROVIDER
+              value: {{ .Values.apiRs.activitySummary.provider | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_MODEL
               value: {{ .Values.apiRs.activitySummary.model | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL
