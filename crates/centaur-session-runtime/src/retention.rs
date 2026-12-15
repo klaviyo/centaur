@@ -1,5 +1,6 @@
 use std::time::{Duration, SystemTime};
 
+use centaur_session_sqlx::content_retention::{ContentCounts, ContentTable};
 use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
@@ -81,6 +82,75 @@ impl SessionEventRetentionWorker {
     }
 }
 
+pub(crate) fn spawn_content_retention(store: PgSessionStore, config: SessionEventRetentionConfig) {
+    tokio::spawn(async move {
+        let mut tick = interval(config.interval);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Some(cutoff) = SystemTime::now().checked_sub(config.retention) {
+                sweep_content(&store, cutoff).await;
+            }
+        }
+    });
+}
+
+async fn sweep_content(store: &PgSessionStore, cutoff: SystemTime) -> ContentCounts {
+    let mut counts = ContentCounts::default();
+    for table in [
+        ContentTable::Events,
+        ContentTable::Messages,
+        ContentTable::Executions,
+    ] {
+        if let Err(error) = sweep_table(store, table, cutoff, &mut counts).await {
+            warn!(component = crate::COMPONENT_SESSION_RUNTIME, event = "session_content_retention_failed", ?table, %error, "session content sweep failed");
+        }
+    }
+    if counts.deleted_events
+        + counts.scrubbed_events
+        + counts.deleted_messages
+        + counts.scrubbed_executions
+        > 0
+    {
+        info!(
+            component = crate::COMPONENT_SESSION_RUNTIME,
+            event = "session_content_retention",
+            deleted_events = counts.deleted_events,
+            scrubbed_events = counts.scrubbed_events,
+            deleted_messages = counts.deleted_messages,
+            scrubbed_executions = counts.scrubbed_executions,
+            "finished session content sweep"
+        );
+    }
+    counts
+}
+
+async fn sweep_table(
+    store: &PgSessionStore,
+    table: ContentTable,
+    cutoff: SystemTime,
+    counts: &mut ContentCounts,
+) -> Result<(), SessionStoreError> {
+    if !store.content_retention_index_is_valid(table).await? {
+        warn!(
+            component = crate::COMPONENT_SESSION_RUNTIME,
+            event = "session_content_retention_skipped",
+            index = table.index(),
+            "missing or invalid content retention index"
+        );
+        return Ok(());
+    }
+    for _ in 0..EVENT_RETENTION_MAX_BATCHES {
+        let changed = store
+            .expire_content_batch(table, cutoff, EVENT_RETENTION_BATCH_ROWS, counts)
+            .await?;
+        if changed < EVENT_RETENTION_BATCH_ROWS as u64 {
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{error::Error, str::FromStr};
@@ -107,7 +177,14 @@ mod tests {
         let options = PgConnectOptions::from_str(&database_url)?.database(&database);
         let pool = PgPool::connect_with(options).await?;
         let store = PgSessionStore::new(pool.clone());
-        let result = check_index_recovery(store).await;
+        let result = async {
+            store
+                .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+                .await?;
+            check_content_retention(&store).await?;
+            check_index_recovery(store).await
+        }
+        .await;
         pool.close().await;
         sqlx::query(&format!("drop database if exists {database} with (force)"))
             .execute(&admin)
@@ -116,10 +193,92 @@ mod tests {
         result
     }
 
-    async fn check_index_recovery(store: PgSessionStore) -> Result<(), Box<dyn Error>> {
+    async fn check_content_retention(store: &PgSessionStore) -> Result<(), Box<dyn Error>> {
+        let cutoff = SystemTime::now() - Duration::from_secs(86400);
+        let pool = store.pool();
+        let key = ThreadKey::parse("test:content")?;
         store
-            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+            .create_or_get_session(
+                &key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
             .await?;
+        sqlx::raw_sql(r#"
+            insert into session_messages(message_id, thread_key, role, parts, created_at)
+              values ('old','test:content','user','[]',now()-interval '2 days');
+            insert into session_executions(execution_id, thread_key, status, request, error, completed_at)
+              values ('expired','test:content','failed','{"input":"prompt"}','failure',now()-interval '2 days');
+            insert into session_events(thread_key,execution_id,event_type,payload,created_at)
+              values ('test:content','expired','session.execution_completed','{"result_text":"answer","execution_id":"expired"}',now()-interval '2 days'),
+                     ('test:content',null,'session.unknown','{}',now()-interval '2 days'),
+                     ('test:content',null,'session.interrupt_delivered','{"reason":"free text"}',now()-interval '2 days');
+        "#).execute(pool).await?;
+        let skipped = sweep_content(store, cutoff).await;
+        assert_eq!(
+            (
+                skipped.deleted_events,
+                skipped.deleted_messages,
+                skipped.scrubbed_executions
+            ),
+            (0, 0, 0)
+        );
+        for statement in include_str!(
+            "../../centaur-session-sqlx/manual-migrations/session_content_retention_indexes.sql"
+        )
+        .split(';')
+        .filter(|s| !s.trim().is_empty())
+        {
+            sqlx::raw_sql(statement).execute(pool).await?;
+        }
+        sqlx::query("drop index session_messages_created_at_idx")
+            .execute(pool)
+            .await?;
+        let counts = sweep_content(store, cutoff).await;
+        assert_eq!(
+            (
+                counts.deleted_events,
+                counts.scrubbed_events,
+                counts.deleted_messages,
+                counts.scrubbed_executions
+            ),
+            (1, 2, 0, 1)
+        );
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "select request = '{}' and error is null and status = 'failed' from session_executions where execution_id='expired'"
+            ).fetch_one(pool).await?
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "select payload from session_events where execution_id='expired'"
+            )
+            .fetch_one(pool)
+            .await?,
+            json!({"execution_id":"expired"})
+        );
+        sqlx::query("create index session_messages_created_at_idx on session_messages(created_at)")
+            .execute(pool)
+            .await?;
+        let counts = sweep_content(store, cutoff).await;
+        assert_eq!(
+            (
+                counts.deleted_events,
+                counts.scrubbed_events,
+                counts.deleted_messages,
+                counts.scrubbed_executions
+            ),
+            (0, 0, 1, 0)
+        );
+        sqlx::query("delete from sessions where thread_key='test:content'")
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn check_index_recovery(store: PgSessionStore) -> Result<(), Box<dyn Error>> {
         let thread_key = ThreadKey::parse("test:retention-index")?;
         store
             .create_or_get_session(
