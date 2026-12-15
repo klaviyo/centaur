@@ -309,7 +309,13 @@ impl Args {
     }
 
     pub(crate) fn session_event_retention_config(&self) -> Option<SessionEventRetentionConfig> {
-        self.session_event_retention.config()
+        self.session_event_retention
+            .config(self.session_event_retention.retention_days)
+    }
+
+    pub(crate) fn session_content_retention_config(&self) -> Option<SessionEventRetentionConfig> {
+        self.session_event_retention
+            .config(self.session_event_retention.content_days)
     }
 
     pub(crate) fn session_principal_admission(&self) -> SessionPrincipalAdmission {
@@ -554,6 +560,10 @@ struct SessionEventRetentionArgs {
         value_parser = clap::value_parser!(u32).range(0..=3650)
     )]
     retention_days: u32,
+    /// Expire session content after this many days. Zero disables content retention.
+    #[arg(long = "session-content-retention-days", env = "SESSION_CONTENT_RETENTION_DAYS",
+        default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=3650))]
+    content_days: u32,
     #[arg(
         long = "session-events-retention-sweep-interval-secs",
         env = "SESSION_EVENTS_RETENTION_SWEEP_INTERVAL_SECS",
@@ -564,10 +574,10 @@ struct SessionEventRetentionArgs {
 }
 
 impl SessionEventRetentionArgs {
-    fn config(&self) -> Option<SessionEventRetentionConfig> {
-        (self.retention_days > 0).then(|| SessionEventRetentionConfig {
+    fn config(&self, days: u32) -> Option<SessionEventRetentionConfig> {
+        (days > 0).then(|| SessionEventRetentionConfig {
             interval: Duration::from_secs(self.sweep_interval_secs),
-            retention: Duration::from_secs(u64::from(self.retention_days) * 24 * 60 * 60),
+            retention: Duration::from_secs(u64::from(days) * 24 * 60 * 60),
         })
     }
 }
@@ -3270,6 +3280,36 @@ mod tests {
         .unwrap();
 
         assert!(args.session_event_retention_config().is_none());
+        assert!(args.session_content_retention_config().is_none());
+    }
+
+    #[test]
+    fn content_retention_is_independent_and_bounded() {
+        let parse = |days| {
+            Args::try_parse_from([
+                "centaur-api-server",
+                "--database-url",
+                "postgres://localhost/test",
+                "--session-content-retention-days",
+                days,
+                "--session-events-retention-sweep-interval-secs",
+                "42",
+            ])
+        };
+        assert!(
+            parse("0")
+                .unwrap()
+                .session_content_retention_config()
+                .is_none()
+        );
+        for days in ["-1", "3651", "invalid"] {
+            assert!(parse(days).is_err());
+        }
+        let args = parse("3650").unwrap();
+        assert!(args.session_event_retention_config().is_none());
+        let config = args.session_content_retention_config().unwrap();
+        assert_eq!(config.interval, Duration::from_secs(42));
+        assert_eq!(config.retention, Duration::from_secs(3650 * 86400));
     }
 
     #[test]

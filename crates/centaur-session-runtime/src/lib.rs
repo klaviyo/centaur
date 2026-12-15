@@ -1179,6 +1179,11 @@ impl SessionRuntime {
         self
     }
 
+    pub fn with_session_content_retention(self, config: SessionEventRetentionConfig) -> Self {
+        retention::spawn_content_retention(self.store.clone(), config);
+        self
+    }
+
     /// Create or load an internal session, automatically provisioning its
     /// derived principal when no explicit principal is supplied.
     pub async fn create_or_get_session(

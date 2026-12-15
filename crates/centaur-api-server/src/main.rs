@@ -243,6 +243,9 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         .map_err(|error| ServerError::UnsupportedConfig(error.to_string()))?;
     runtime = runtime.with_sandbox_reaper(args.sandbox_reaper_config());
     runtime = runtime.with_sandbox_cleanup(args.sandbox_cleanup_config());
+    if let Some(config) = args.session_content_retention_config() {
+        runtime = runtime.with_session_content_retention(config);
+    }
     if let Some(config) = args.session_event_retention_config() {
         runtime = runtime.with_session_event_retention(config);
     }

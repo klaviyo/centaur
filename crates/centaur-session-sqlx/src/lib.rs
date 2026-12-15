@@ -24,6 +24,7 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+pub mod content_retention;
 mod migrations;
 mod peers;
 

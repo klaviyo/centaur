@@ -131,7 +131,8 @@ Sandbox lifecycle:
 | `SESSION_MAX_DURATION_MS` | `slackbotv2.extraEnv`. | Optional per-execution max duration forwarded to api-rs. api-rs rejects requests where `idle_timeout_ms` is greater than `max_duration_ms`. |
 | `apiRs.sandboxMaxLifetimeSecs` / `SESSION_SANDBOX_MAX_LIFETIME_SECS` | Helm value, default `259200` (72 hours). | Restart-surviving sandbox deletion backstop. The reaper stops any non-terminal sandbox older than this, whether it is running or suspended. A warm-pool sandbox's age counts from when a session claims it, and a sandbox whose session has a queued or running execution is skipped until that turn ends, unless the turn itself has run longer than this. Set `0` to disable max-lifetime reaping. |
 | `apiRs.sessionEventsRetentionDays` / `SESSION_EVENTS_RETENTION_DAYS` | Helm value, default `0` (disabled); range `0` through `3650`. | Deletes only `session.output.line` events older than this many days, once their execution also completed before the cutoff. Other session event types are preserved. Events without an execution expire by event age alone. Requires the [manual retention index](#stdout-event-retention). Sweeps skip deletion when the index is missing or invalid. |
-| `apiRs.sessionEventsRetentionSweepIntervalSecs` / `SESSION_EVENTS_RETENTION_SWEEP_INTERVAL_SECS` | Helm value, default `300`. | How often api-rs runs a session-event retention sweep when retention is enabled. |
+| `apiRs.sessionContentRetentionDays` / `SESSION_CONTENT_RETENTION_DAYS` | Default `0` (disabled), range `0` through `3650`. | Expires prompts, event content and execution payloads. Install the [manual indexes](#session-content-retention) first. |
+| `apiRs.sessionEventsRetentionSweepIntervalSecs` / `SESSION_EVENTS_RETENTION_SWEEP_INTERVAL_SECS` | Helm value, default `300`. | Sweep interval shared by stdout and session content retention. |
 | `apiRs.sandboxReapIntervalSecs` / `SESSION_SANDBOX_REAP_INTERVAL_SECS` | Helm value, default `300`. | How often api-rs sweeps observed sandboxes for max-lifetime expiry and orphaned proxy resources. |
 | `apiRs.sandboxOrphanSweepGraceSecs` / `SESSION_SANDBOX_ORPHAN_SWEEP_GRACE_SECS` | Helm value, default `600`. | Minimum age of an iron-proxy resource with no live Sandbox before the orphan sweep may delete it. |
 | `apiRs.activitySummary.reasoningEffort` / `SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT` | Helm value, default `low`. | Reasoning effort sent with the activity-summary call. The output budget is small, so a server that resolves an absent effort to its highest level spends the whole budget reasoning and returns an `incomplete` response with no message. Set empty to omit the parameter for a server that rejects it. |
@@ -281,6 +282,33 @@ Company-context search:
 | --- | --- | --- |
 | `VICTORIAMETRICS_URL`, `VICTORIAMETRICS_PUSH_ENABLED` | Workflow host env. | Push-based Python workflow host metrics. |
 | `apiRs.metrics.*` | Helm values. | Pull-based scrape metadata for API-RS Prometheus metrics. |
+
+### Session Content Retention
+
+Before enabling deletion, run the following command outside a transaction.
+
+```sh
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  --file crates/centaur-session-sqlx/manual-migrations/session_content_retention_indexes.sql
+```
+
+Set `apiRs.sessionContentRetentionDays`, `SESSION_CONTENT_RETENTION_DAYS` or
+`--session-content-retention-days` to a positive number of days. Deletion is
+irreversible. The stdout policy operates independently, so either policy can
+expire output lines first.
+
+- Events must predate the cutoff. Linked executions must also have completed
+  before it. Lifecycle events survive, with final answer text and caller-supplied
+  interrupt reasons removed. Unknown event types expire.
+- Messages must predate the cutoff. A queued or running execution or a completion
+  at or after the cutoff protects all messages in that thread.
+- Earlier completed executions retain their metadata and timestamps. Their
+  request becomes `{}` and their error becomes null. Sessions and titles remain.
+
+Each sweep processes up to 20 batches of 5,000 rows per table. A missing or
+invalid index skips only that table and logs `session_content_retention_skipped`.
+Repair invalid indexes with `REINDEX INDEX CONCURRENTLY` and rerun the script
+for missing indexes. The next sweep rechecks readiness.
 
 ### Stdout Event Retention
 

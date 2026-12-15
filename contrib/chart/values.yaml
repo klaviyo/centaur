@@ -840,6 +840,8 @@ apiRs:
   # Sweeps skip deletion if session_events_stdout_created_at_idx is missing
   # or invalid. See the configuration reference for setup and recovery.
   sessionEventsRetentionDays: 0
+  # Install session_content_retention_indexes.sql before enabling. Zero disables.
+  sessionContentRetentionDays: 0
   sessionEventsRetentionSweepIntervalSecs: 300
   # Minimum age before proxy resources without a live Sandbox are reaped.
   sandboxOrphanSweepGraceSecs: 600
