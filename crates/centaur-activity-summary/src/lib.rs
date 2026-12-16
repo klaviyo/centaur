@@ -117,6 +117,9 @@ pub fn anthropic_credentials(
     Some((url.to_owned(), key.to_owned()))
 }
 
+/// OpenAI-only efforts such as `minimal` are dropped rather than sent as a 400.
+const ANTHROPIC_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
 /// Thinking is on by default and spends `max_tokens`, so callers with small
 /// budgets pass an effort to keep room for the reply.
 pub fn anthropic_body(
@@ -132,7 +135,7 @@ pub fn anthropic_body(
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": tokens,
     });
-    if let Some(effort) = effort {
+    if let Some(effort) = effort.filter(|effort| ANTHROPIC_EFFORTS.contains(effort)) {
         body["output_config"] = json!({ "effort": effort });
     }
     body
@@ -1641,9 +1644,11 @@ mod tests {
         client.provider = ActivitySummaryProvider::Anthropic;
         let body = client.request_body(SYSTEM_PROMPT, "prompt", 512);
         assert_eq!(body["output_config"]["effort"], "low");
-        client.reasoning_effort = None;
-        let body = client.request_body(SYSTEM_PROMPT, "prompt", 512);
-        assert!(body.get("output_config").is_none());
+        for effort in [None, Some("minimal"), Some("none")] {
+            client.reasoning_effort = effort.map(str::to_owned);
+            let body = client.request_body(SYSTEM_PROMPT, "prompt", 512);
+            assert!(body.get("output_config").is_none(), "{effort:?}");
+        }
     }
 
     #[test]
