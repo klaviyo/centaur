@@ -333,10 +333,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
                 (Method::HEAD, Capability::SessionsRead),
             ],
         )
-        .methods(
+        .either_capability(
             "/api/session/{thread_key}/pause",
             post(pause_session_sandbox),
-            [(Method::POST, Capability::SandboxesDrain)],
+            Capability::SessionsSandboxRelease,
+            Capability::SandboxesDrain,
         )
         .methods(
             "/api/session/{thread_key}/sandbox",
@@ -1153,7 +1154,8 @@ async fn drain_sandboxes(
 }
 
 /// Pauses a session's sandbox now, as its idle timeout would; the next turn
-/// resumes it. An operator action, so it needs the sandbox-control capability.
+/// resumes it. The route guard applies the same caller-specific session
+/// access checks as sandbox release.
 async fn pause_session_sandbox(
     State(state): State<AppState>,
     Path(raw_thread_key): Path<String>,

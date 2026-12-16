@@ -14,10 +14,10 @@ api-rs, after an admin has registered the client.
 | Scope | Grants |
 | --- | --- |
 | `sessions:read` | `GET`/`HEAD /api/session/{key}` and `/api/session/{key}/events` |
-| `sessions:write` | also `POST /api/session/{key}` (create or get), `/messages`, `/execute`, `/interrupt`, and `DELETE /api/session/{key}/sandbox` |
+| `sessions:write` | also `POST /api/session/{key}` (create or get), `/messages`, `/execute`, `/interrupt`, `/pause`, and `DELETE /api/session/{key}/sandbox` |
 
-No scope reaches anything else: sandbox drain or pause, workflows, Slack, the
-Console API, or `/mcp`.
+Pause suspends an idle sandbox and preserves its state for the next turn.
+These scopes are limited to the session routes above.
 
 The resource (the access token audience) is
 `CENTAUR_MCP_PUBLIC_URL` with `/mcp` replaced by `/api/session`, for example

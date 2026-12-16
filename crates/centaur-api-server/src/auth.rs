@@ -43,8 +43,8 @@ pub(crate) enum Capability {
     // api-rs session, sandbox, workflow, and Slack routes.
     SessionsRead,
     SessionsWrite,
-    /// Releasing a session's sandbox. API clients and the static admin key
-    /// hold it; ingress keys do not.
+    /// Pausing or releasing a session's sandbox. Session OAuth users, API
+    /// clients, and the static admin key can hold it.
     SessionsSandboxRelease,
     SandboxesDrain,
     WorkflowsRead,
@@ -506,6 +506,18 @@ impl ApiAuthConfig {
             None,
         ));
         self.static_callers = Arc::new(callers);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_drain(mut self, key: &str) -> Self {
+        Arc::make_mut(&mut self.static_callers).push(static_caller(
+            "test-drain",
+            CallerClass::Admin,
+            key.to_owned(),
+            [Capability::SandboxesDrain],
+            None,
+        ));
         self
     }
 
