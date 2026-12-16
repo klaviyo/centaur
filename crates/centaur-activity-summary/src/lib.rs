@@ -117,13 +117,28 @@ pub fn anthropic_credentials(
     Some((url.to_owned(), key.to_owned()))
 }
 
-pub fn anthropic_body(model: &str, instructions: &str, prompt: &str, tokens: u16) -> Value {
-    json!({
+/// OpenAI-only efforts such as `minimal` are dropped rather than sent as a 400.
+const ANTHROPIC_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Thinking is on by default and spends `max_tokens`, so callers with small
+/// budgets pass an effort to keep room for the reply.
+pub fn anthropic_body(
+    model: &str,
+    instructions: &str,
+    prompt: &str,
+    tokens: u16,
+    effort: Option<&str>,
+) -> Value {
+    let mut body = json!({
         "model": model,
         "system": instructions,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": tokens,
-    })
+    });
+    if let Some(effort) = effort.filter(|effort| ANTHROPIC_EFFORTS.contains(effort)) {
+        body["output_config"] = json!({ "effort": effort });
+    }
+    body
 }
 
 pub fn anthropic_request(
@@ -139,7 +154,15 @@ pub fn anthropic_request(
         .header("anthropic-version", "2023-06-01")
 }
 
+fn anthropic_hit_max_tokens(value: &Value) -> bool {
+    value["stop_reason"] == "max_tokens"
+}
+
+/// `None` for a reply cut off at `max_tokens`, so partial text is never shown.
 pub fn anthropic_text(value: &Value) -> Option<String> {
+    if anthropic_hit_max_tokens(value) {
+        return None;
+    }
     let parts: Vec<_> = value
         .get("content")?
         .as_array()?
@@ -992,7 +1015,13 @@ impl ActivitySummaryClient {
     /// reject the field.
     pub fn request_body(&self, instructions: &str, prompt: &str, max_output_tokens: u16) -> Value {
         if self.provider == ActivitySummaryProvider::Anthropic {
-            return anthropic_body(&self.model, instructions, prompt, max_output_tokens);
+            return anthropic_body(
+                &self.model,
+                instructions,
+                prompt,
+                max_output_tokens,
+                self.reasoning_effort.as_deref(),
+            );
         }
         let mut body = json!({
             "model": self.model.as_str(),
@@ -1038,11 +1067,20 @@ impl ActivitySummaryClient {
         }
         let value = serde_json::from_str::<Value>(&body)?;
         if self.provider == ActivitySummaryProvider::Anthropic {
+            if anthropic_hit_max_tokens(&value) {
+                return Err(ClientError::Incomplete {
+                    provider: self.provider.name(),
+                    reason: "max_tokens".to_owned(),
+                });
+            }
             return anthropic_text(&value)
                 .ok_or(ClientError::MissingOutputText(self.provider.name()));
         }
         if let Some(reason) = string_at(&value, &["incomplete_details", "reason"]) {
-            return Err(ClientError::Incomplete { reason });
+            return Err(ClientError::Incomplete {
+                provider: self.provider.name(),
+                reason,
+            });
         }
         extract_response_text(&value).ok_or(ClientError::MissingOutputText(self.provider.name()))
     }
@@ -1132,8 +1170,11 @@ pub enum ClientError {
         status: StatusCode,
         body: String,
     },
-    #[error("activity summary OpenAI response incomplete: {reason}")]
-    Incomplete { reason: String },
+    #[error("activity summary {provider} response incomplete: {reason}")]
+    Incomplete {
+        provider: &'static str,
+        reason: String,
+    },
     #[error("activity summary {0} response did not include output text")]
     MissingOutputText(&'static str),
     #[error("activity summary JSON error: {0}")]
@@ -1484,7 +1525,8 @@ mod tests {
                             "model": "claude-haiku-5-5",
                             "system": "system",
                             "messages": [{"role": "user", "content": "hello"}],
-                            "max_tokens": 64
+                            "max_tokens": 64,
+                            "output_config": {"effort": "low"}
                         })
                     );
                     Json(json!({"content":[
@@ -1517,10 +1559,20 @@ mod tests {
                 )
             };
             let empty = || async { Json(json!({"content":[{"type":"text","text":" "}]})) };
+            let truncated = || async {
+                Json(json!({
+                    "stop_reason": "max_tokens",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_tokens"},
+                    "content": [{"type": "text", "text": "cut off mid-wo"}],
+                    "output_text": "cut off mid-wo"
+                }))
+            };
             let app = Router::new()
                 .route(path, post(handler))
                 .route(&format!("/error{path}"), post(unauthorized))
-                .route(&format!("/empty{path}"), post(empty));
+                .route(&format!("/empty{path}"), post(empty))
+                .route(&format!("/truncated{path}"), post(truncated));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let root = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1545,6 +1597,12 @@ mod tests {
                     "output text"
                 }));
             }
+            client.base_url = format!("{root}/truncated/v1");
+            let error = client.respond("system", "hello", 64).await.unwrap_err();
+            assert!(
+                matches!(&error, ClientError::Incomplete { reason, .. } if reason == "max_tokens"),
+                "{error}"
+            );
             server.abort();
         }
     }
@@ -1578,6 +1636,34 @@ mod tests {
     fn summary_request_omits_the_effort_when_unset() {
         let body = client_with_effort(None).request_body(SYSTEM_PROMPT, "prompt", 128);
         assert!(body.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn anthropic_request_carries_the_effort_only_when_set() {
+        let mut client = client_with_effort(Some("low"));
+        client.provider = ActivitySummaryProvider::Anthropic;
+        let body = client.request_body(SYSTEM_PROMPT, "prompt", 512);
+        assert_eq!(body["output_config"]["effort"], "low");
+        for effort in [None, Some("minimal"), Some("none")] {
+            client.reasoning_effort = effort.map(str::to_owned);
+            let body = client.request_body(SYSTEM_PROMPT, "prompt", 512);
+            assert!(body.get("output_config").is_none(), "{effort:?}");
+        }
+    }
+
+    #[test]
+    fn anthropic_text_rejects_a_reply_cut_off_by_max_tokens() {
+        let reply = |stop_reason: &str| {
+            json!({
+                "stop_reason": stop_reason,
+                "content": [{"type": "text", "text": "Transport replay is the last pi"}]
+            })
+        };
+        assert_eq!(anthropic_text(&reply("max_tokens")), None);
+        assert_eq!(
+            anthropic_text(&reply("end_turn")).as_deref(),
+            Some("Transport replay is the last pi")
+        );
     }
 
     #[test]

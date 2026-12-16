@@ -85,8 +85,15 @@ impl ModelTitleGenerator {
         let prompt = format!("User request:\n{source}");
         let response = match self.provider {
             ActivitySummaryProvider::Anthropic => {
-                anthropic_request(&self.client, &self.base_url, &self.api_key)
-                    .json(&anthropic_body(&self.model, instructions, &prompt, 32))
+                anthropic_request(&self.client, &self.base_url, &self.api_key).json(
+                    &anthropic_body(
+                        &self.model,
+                        instructions,
+                        &prompt,
+                        32,
+                        self.reasoning_effort.as_deref(),
+                    ),
+                )
             }
             ActivitySummaryProvider::OpenAi => {
                 let mut body = json!({
@@ -473,7 +480,8 @@ mod tests {
                     body["messages"],
                     json!([{"role":"user","content":"User request:\nfix tests"}])
                 );
-                assert_eq!(body.as_object().unwrap().len(), 4);
+                assert_eq!(body["output_config"], json!({"effort": "low"}));
+                assert_eq!(body.as_object().unwrap().len(), 5);
                 Json(json!({"content":[{"type":"text","text":"Fix tests"}]}))
             }),
         );
