@@ -9,10 +9,13 @@ use crate::protocol::{
     DynamicToolCallOutputContentItem, DynamicToolCallStatus, ErrorNotification,
     ItemCompletedNotification, ItemStartedNotification, MessagePhase,
     ReasoningTextDeltaNotification, ServerNotification, SessionSource, Thread, ThreadItem,
-    ThreadStartedNotification, ThreadStatus, Turn, TurnCompletedNotification, TurnError,
-    TurnItemsView, TurnStartedNotification, TurnStatus, UserInput,
+    ThreadStartedNotification, ThreadStatus, ThreadTokenUsage, ThreadTokenUsageUpdatedNotification,
+    TokenUsageBreakdown, Turn, TurnCompletedNotification, TurnError, TurnItemsView,
+    TurnStartedNotification, TurnStatus, UserInput,
 };
-use crate::traits::{NormalizedContent, NormalizedEvent, NormalizedToolResult};
+use crate::traits::{
+    NormalizedContent, NormalizedEvent, NormalizedTokenUsage, NormalizedToolResult,
+};
 use crate::util::{absolute_path, now_millis, now_secs, stable_id, suffix_delta};
 
 #[derive(Debug, Clone)]
@@ -54,6 +57,8 @@ pub struct CodexTurnNormalizer {
     started_items: HashMap<String, ThreadItem>,
     completed_items: Vec<ThreadItem>,
     user_message_count: usize,
+    /// Sum of this turn's `TurnTokenUsage` events.
+    token_usage_total: TokenUsageBreakdown,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +94,7 @@ impl CodexTurnNormalizer {
             started_items: HashMap::new(),
             completed_items: Vec::new(),
             user_message_count: 0,
+            token_usage_total: TokenUsageBreakdown::default(),
         }
     }
 
@@ -195,6 +201,9 @@ impl CodexTurnNormalizer {
                 }
             }
             NormalizedEvent::TokenUsage { .. } => {}
+            NormalizedEvent::TurnTokenUsage { usage } => {
+                out.push(self.token_usage_notification(usage));
+            }
             NormalizedEvent::Result { error } => {
                 if let Some(error) = error {
                     self.last_error = Some(error.clone());
@@ -676,6 +685,25 @@ impl CodexTurnNormalizer {
         })
     }
 
+    fn token_usage_notification(&mut self, usage: &NormalizedTokenUsage) -> ServerNotification {
+        let last = codex_token_usage(usage);
+        let total = &mut self.token_usage_total;
+        total.total_tokens += last.total_tokens;
+        total.input_tokens += last.input_tokens;
+        total.cached_input_tokens += last.cached_input_tokens;
+        total.output_tokens += last.output_tokens;
+        total.reasoning_output_tokens += last.reasoning_output_tokens;
+        ServerNotification::ThreadTokenUsageUpdated(ThreadTokenUsageUpdatedNotification {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            token_usage: ThreadTokenUsage {
+                total: *total,
+                last,
+                model_context_window: None,
+            },
+        })
+    }
+
     fn error_notification(&self, message: String) -> ServerNotification {
         ServerNotification::Error(ErrorNotification {
             error: TurnError {
@@ -687,6 +715,24 @@ impl CodexTurnNormalizer {
             thread_id: self.thread_id.clone(),
             turn_id: self.turn_id.clone(),
         })
+    }
+}
+
+/// Maps Anthropic-style usage, where `input_tokens` excludes cache reads and
+/// writes, onto Codex's breakdown, where input includes cached input.
+fn codex_token_usage(usage: &NormalizedTokenUsage) -> TokenUsageBreakdown {
+    let count = |value: Option<i64>| value.unwrap_or(0).max(0);
+    let cached_input_tokens = count(usage.cache_read_input_tokens);
+    let input_tokens = count(usage.input_tokens)
+        .saturating_add(count(usage.cache_creation_input_tokens))
+        .saturating_add(cached_input_tokens);
+    let output_tokens = count(usage.output_tokens);
+    TokenUsageBreakdown {
+        total_tokens: input_tokens.saturating_add(output_tokens),
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        reasoning_output_tokens: count(usage.reasoning_output_tokens),
     }
 }
 

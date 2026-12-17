@@ -199,7 +199,14 @@ pub enum NormalizedEvent {
         delta: String,
     },
     ToolResults(Vec<NormalizedToolResult>),
+    /// Usage for one model call. Feeds telemetry only: harnesses may repeat
+    /// it per content block, so it is not summed onto the wire.
     TokenUsage {
+        usage: NormalizedTokenUsage,
+    },
+    /// Cumulative usage for a native harness turn (Claude Code's
+    /// `result.usage`), emitted as `thread/tokenUsage/updated`.
+    TurnTokenUsage {
         usage: NormalizedTokenUsage,
     },
     Result {
@@ -227,7 +234,7 @@ impl NormalizedEvent {
 
     pub(crate) fn token_usage(&self) -> Option<&NormalizedTokenUsage> {
         match self {
-            Self::TokenUsage { usage } => Some(usage),
+            Self::TokenUsage { usage } | Self::TurnTokenUsage { usage } => Some(usage),
             _ => None,
         }
     }
