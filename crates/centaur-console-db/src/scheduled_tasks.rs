@@ -49,7 +49,7 @@ const DESTINATION_UNAVAILABLE: &str =
     "Slack delivery destination is no longer available to the task owner";
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
-     cron_expression, timezone, enabled, slack_thread, \
+     cron_expression, timezone, enabled, slack_thread, harness_type, model, \
      next_run_at AT TIME ZONE 'UTC' AS next_run_at";
 
 /// A workflow run to start for one occurrence of a task.
@@ -109,6 +109,8 @@ struct Task {
     timezone: String,
     enabled: bool,
     slack_thread: bool,
+    harness_type: Option<String>,
+    model: Option<String>,
     next_run_at: Option<DateTime<Utc>>,
 }
 
@@ -347,6 +349,22 @@ async fn run_input(
         json!(oid(OID_PREFIX, task.id)),
     );
     input.insert("scheduled_task_name".to_owned(), json!(task.name));
+    if let Some(harness_type) = task
+        .harness_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        input.insert("harness_type".to_owned(), json!(harness_type));
+    }
+    if let Some(model) = task
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        input.insert("model".to_owned(), json!(model));
+    }
     Ok(Ok(Value::Object(input)))
 }
 
@@ -425,6 +443,8 @@ async fn lock_task(connection: &mut PgConnection, id: i64, lock: &str) -> Result
         timezone: row.try_get("timezone")?,
         enabled: row.try_get("enabled")?,
         slack_thread: row.try_get("slack_thread")?,
+        harness_type: row.try_get("harness_type")?,
+        model: row.try_get("model")?,
         next_run_at: row
             .try_get::<Option<OffsetDateTime>, _>("next_run_at")?
             .map(to_chrono),

@@ -764,3 +764,114 @@ async fn only_channel_tasks_run_in_their_own_slack_thread() {
     .unwrap();
     assert!(starter.requests()[0].input.get("slack_thread").is_none());
 }
+
+#[tokio::test]
+async fn harness_type_and_model_overrides_flow_to_run_input() {
+    use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let dm = fixture.slack_id('U');
+
+    // Invalid harness is rejected with a 422 field error on `harness_type`.
+    let invalid = create_task(
+        &fixture.pool,
+        TaskOwner::Author(fixture.author),
+        TaskDraft {
+            name: Some("Bad harness".to_owned()),
+            prompt: Some("Write docs.".to_owned()),
+            delivery_channel: Some(Some(dm.clone())),
+            harness_type: Some(Some("bogus".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(invalid.task.is_none());
+    assert!(invalid.errors.entries().any(|(k, _)| k == "harness_type"));
+
+    let saved = create_task(
+        &fixture.pool,
+        TaskOwner::Author(fixture.author),
+        TaskDraft {
+            name: Some("Neon docs".to_owned()),
+            prompt: Some("Write docs.".to_owned()),
+            delivery_channel: Some(Some(dm)),
+            harness_type: Some(Some("PI".to_owned())),
+            model: Some(Some(" google/gemini-4-neon ".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .task
+    .unwrap();
+    assert_eq!(saved.harness_type.as_deref(), Some("pi"));
+    assert_eq!(saved.model.as_deref(), Some("google/gemini-4-neon"));
+
+    let starter = Starter::ok();
+    scheduled_tasks::run_now(
+        &fixture.pool,
+        saved.id,
+        None,
+        at("2026-08-19T12:00:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    let input = &starter.requests()[0].input;
+    assert_eq!(input["harness_type"], json!("pi"));
+    assert_eq!(input["model"], json!("google/gemini-4-neon"));
+
+    // Omitting harness_type/model preserves them; passing None clears them.
+    let kept = update_task(
+        &fixture.pool,
+        TaskOwner::Author(fixture.author),
+        saved.id,
+        TaskDraft {
+            prompt: Some("Write better docs.".to_owned()),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .task
+    .unwrap();
+    assert_eq!(kept.harness_type.as_deref(), Some("pi"));
+    assert_eq!(kept.model.as_deref(), Some("google/gemini-4-neon"));
+
+    let cleared = update_task(
+        &fixture.pool,
+        TaskOwner::Author(fixture.author),
+        saved.id,
+        TaskDraft {
+            harness_type: Some(None),
+            model: Some(None),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .task
+    .unwrap();
+    assert_eq!(cleared.harness_type, None);
+    assert_eq!(cleared.model, None);
+
+    let starter = Starter::ok();
+    scheduled_tasks::run_now(
+        &fixture.pool,
+        saved.id,
+        None,
+        at("2026-08-19T12:10:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    assert!(starter.requests()[0].input.get("harness_type").is_none());
+    assert!(starter.requests()[0].input.get("model").is_none());
+}

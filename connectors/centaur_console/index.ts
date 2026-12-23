@@ -75,6 +75,10 @@ export interface ScheduledTask {
   enabled: boolean;
   /** Channel tasks only: each run posts a root message and runs in that Slack thread. */
   slack_thread?: boolean;
+  /** Optional harness override (`codex`, `claudecode`, `pi`, `omp`, `amp`, `hermes`, `nanocode`). */
+  harness_type?: string | null;
+  /** Optional model override (for example `google/gemini-4-neon`). */
+  model?: string | null;
   next_run_at?: string | null;
   last_enqueued_at?: string | null;
   last_run_id?: string | null;
@@ -410,6 +414,8 @@ export async function create_scheduled_task(
     enabled?: boolean;
     owner?: "me";
     slack_thread?: boolean;
+    harness_type?: string | null;
+    model?: string | null;
   },
   ctx: Ctx,
 ): Promise<{ task: ScheduledTask }> {
@@ -422,6 +428,8 @@ export async function create_scheduled_task(
   if (args.delivery_channel !== undefined) data.delivery_channel = args.delivery_channel;
   if (args.owner !== undefined) data.owner = args.owner;
   if (args.slack_thread !== undefined) data.slack_thread = args.slack_thread;
+  if (args.harness_type !== undefined) data.harness_type = args.harness_type;
+  if (args.model !== undefined) data.model = args.model;
   return {
     task: dataObject(
       await request(ctx, SCHEDULED_TASKS_PATH, {
@@ -449,11 +457,22 @@ export async function update_scheduled_task(
     delivery_channel?: string;
     enabled?: boolean;
     slack_thread?: boolean;
+    harness_type?: string | null;
+    model?: string | null;
   },
   ctx: Ctx,
 ): Promise<{ task: ScheduledTask }> {
   const data: Record<string, unknown> = {};
-  const keys = ["name", "prompt", "cron_expression", "delivery_channel", "enabled", "slack_thread"] as const;
+  const keys = [
+    "name",
+    "prompt",
+    "cron_expression",
+    "delivery_channel",
+    "enabled",
+    "slack_thread",
+    "harness_type",
+    "model",
+  ] as const;
   for (const key of keys) {
     const value = args[key];
     if (value !== undefined) data[key] = value;

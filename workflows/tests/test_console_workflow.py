@@ -498,3 +498,47 @@ def test_handler_ignores_a_non_boolean_slack_thread_flag():
 
     assert context.step_calls == ACTION_STEPS
     assert "thread_key" not in context.agent_calls[0][1]
+
+
+def test_handler_forwards_optional_harness_type_and_model():
+    context = FakeContext()
+
+    asyncio.run(
+        console_workflow.handler(
+            {
+                "prompt": "Draft release docs",
+                "principal": "console-user-kai",
+                "channel": "U0123456789",
+                "scheduled_task_id": "tsk_123",
+                "harness_type": "pi",
+                "model": "google/gemini-4-neon",
+            },
+            context,
+        )
+    )
+
+    turn_kwargs = context.agent_calls[0][1]
+    assert turn_kwargs["harness_type"] == "pi"
+    assert turn_kwargs["model"] == "google/gemini-4-neon"
+
+
+def test_handler_omits_blank_harness_type_and_model():
+    context = FakeContext()
+
+    asyncio.run(
+        console_workflow.handler(
+            {
+                "prompt": "Draft release docs",
+                "principal": "console-user-kai",
+                "channel": "U0123456789",
+                "scheduled_task_id": "tsk_123",
+                "harness_type": "  ",
+                "model": None,
+            },
+            context,
+        )
+    )
+
+    turn_kwargs = context.agent_calls[0][1]
+    assert "harness_type" not in turn_kwargs
+    assert "model" not in turn_kwargs

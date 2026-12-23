@@ -52,13 +52,24 @@ const SCHEDULE_INVALID: &str = "is not a valid five-field cron schedule";
 const DELIVERY_UNAVAILABLE: &str = "is not available to the author";
 const NAME_TAKEN: &str = "has already been taken";
 const TIMEZONE_INVALID: &str = "must be an IANA timezone name";
+const HARNESS_INVALID: &str = "is not a supported harness";
+/// Supported `HarnessType` wire values for per-task overrides.
+pub const SUPPORTED_HARNESS_TYPES: [&str; 7] = [
+    "codex",
+    "amp",
+    "claudecode",
+    "nanocode",
+    "hermes",
+    "pi",
+    "omp",
+];
 /// The swarm board needs a Slack channel principal whose channel is the
 /// thread's, so a personal task cannot run in its own thread.
 pub const SLACK_THREAD_CHANNEL_ONLY: &str = "is only available for Slack channel tasks";
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
      cron_expression, timezone, enabled, next_run_at, last_enqueued_at, last_run_id, \
-     last_run_at, last_error, created_at, updated_at, slack_thread";
+     last_run_at, last_error, created_at, updated_at, slack_thread, harness_type, model";
 
 /// A `scheduled_tasks` row. Timestamps are naive UTC.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -81,6 +92,10 @@ pub struct ScheduledTask {
     pub updated_at: PrimitiveDateTime,
     /// Whether a run posts a root message and runs in its Slack thread.
     pub slack_thread: bool,
+    /// Optional per-task harness override (`codex`, `claudecode`, `pi`, ...).
+    pub harness_type: Option<String>,
+    /// Optional per-task model override (for example `google/gemini-4-neon`).
+    pub model: Option<String>,
 }
 
 /// The task `id` when `author_id` owns it, which is Console's `owned_scope`.
@@ -231,6 +246,8 @@ pub struct ConsoleTaskPayload {
     pub custom_time: String,
     pub enabled: bool,
     pub slack_thread: bool,
+    pub harness_type: Option<String>,
+    pub model: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -279,6 +296,8 @@ impl ConsoleTaskPayload {
             custom_time: task.custom_schedule_time(),
             enabled: task.enabled,
             slack_thread: task.slack_thread,
+            harness_type: task.harness_type.clone(),
+            model: task.model.clone(),
             next_run_at: task.next_run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
@@ -318,6 +337,8 @@ pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTask
         custom_time,
         enabled: true,
         slack_thread: false,
+        harness_type: None,
+        model: None,
         next_run_at: None,
         last_enqueued_at: None,
         last_run_id: None,
@@ -348,6 +369,8 @@ pub struct NewTaskPayload {
     pub custom_time: String,
     pub enabled: bool,
     pub slack_thread: bool,
+    pub harness_type: Option<String>,
+    pub model: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -426,6 +449,8 @@ pub struct SandboxTaskPayload {
     pub schedule_label: String,
     pub enabled: bool,
     pub slack_thread: bool,
+    pub harness_type: Option<String>,
+    pub model: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -452,6 +477,8 @@ impl From<&ScheduledTask> for SandboxTaskPayload {
             schedule_label: schedule_label(task.cron_expression.as_deref()),
             enabled: task.enabled,
             slack_thread: task.slack_thread,
+            harness_type: task.harness_type.clone(),
+            model: task.model.clone(),
             next_run_at: task.next_run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
@@ -687,6 +714,8 @@ pub struct TaskDraft {
     pub delivery_channel: Option<Option<String>>,
     pub cron_expression: Option<Option<String>>,
     pub slack_thread: Option<bool>,
+    pub harness_type: Option<Option<String>>,
+    pub model: Option<Option<String>>,
 }
 
 /// Who owns the task being written.
@@ -1104,6 +1133,16 @@ async fn save_task(
     if let Some(slack_thread) = draft.slack_thread {
         candidate.slack_thread = slack_thread;
     }
+    if let Some(harness_type) = draft.harness_type {
+        candidate.harness_type = harness_type
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+    }
+    if let Some(model) = draft.model {
+        candidate.model = model
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+    }
     if let Some(delivery_channel) = draft.delivery_channel {
         candidate.delivery_channel = delivery_channel.unwrap_or_default().trim().to_owned();
     }
@@ -1180,6 +1219,8 @@ async fn save_task(
                 || existing.timezone != candidate.timezone
                 || existing.enabled != candidate.enabled
                 || existing.slack_thread != candidate.slack_thread
+                || existing.harness_type != candidate.harness_type
+                || existing.model != candidate.model
                 || existing.next_run_at != candidate.next_run_at
         }
         None => true,
@@ -1205,6 +1246,8 @@ async fn save_task(
                         "enabled",
                         "next_run_at",
                         "slack_thread",
+                        "harness_type",
+                        "model",
                     ],
                 )
             );
@@ -1217,6 +1260,8 @@ async fn save_task(
                 .bind(candidate.enabled)
                 .bind(candidate.next_run_at)
                 .bind(candidate.slack_thread)
+                .bind(&candidate.harness_type)
+                .bind(&candidate.model)
                 .bind(existing.id)
                 .fetch_one(&mut *tx)
                 .await?
@@ -1240,6 +1285,8 @@ async fn save_task(
                     "enabled",
                     "next_run_at",
                     "slack_thread",
+                    "harness_type",
+                    "model",
                 ],
                 TASK_COLUMNS,
             );
@@ -1254,6 +1301,8 @@ async fn save_task(
                 .bind(candidate.enabled)
                 .bind(candidate.next_run_at)
                 .bind(candidate.slack_thread)
+                .bind(&candidate.harness_type)
+                .bind(&candidate.model)
                 .fetch_one(&mut *tx)
                 .await?
         }
@@ -1298,6 +1347,12 @@ struct Candidate {
     // Checked against the owner in [`validate`].
     #[garde(skip)]
     slack_thread: bool,
+    // Optional HarnessType wire value (`codex`, `claudecode`, `pi`, ...).
+    #[garde(custom(task_rules::harness_type_included))]
+    harness_type: Option<String>,
+    // Optional model identifier (for example `google/gemini-4-neon`).
+    #[garde(length(chars, max = 128))]
+    model: Option<String>,
     #[garde(skip)]
     next_run_at: Option<PrimitiveDateTime>,
 }
@@ -1313,6 +1368,8 @@ impl From<Option<ScheduledTask>> for Candidate {
                 timezone: task.timezone,
                 enabled: task.enabled,
                 slack_thread: task.slack_thread,
+                harness_type: task.harness_type,
+                model: task.model,
                 next_run_at: task.next_run_at,
             },
             None => Self {
@@ -1323,6 +1380,8 @@ impl From<Option<ScheduledTask>> for Candidate {
                 timezone: None,
                 enabled: true,
                 slack_thread: false,
+                harness_type: None,
+                model: None,
                 next_run_at: None,
             },
         }
@@ -1331,7 +1390,19 @@ impl From<Option<ScheduledTask>> for Candidate {
 
 /// The field rules garde has no built-in for.
 mod task_rules {
-    use super::{SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid};
+    use super::{
+        HARNESS_INVALID, SCHEDULE_INVALID, SUPPORTED_HARNESS_TYPES, TIMEZONE_INVALID, cron_valid,
+    };
+
+    /// The harness override, when set, must match a known `HarnessType` wire value.
+    pub(super) fn harness_type_included(value: &Option<String>, _: &()) -> garde::Result {
+        match value.as_deref() {
+            Some(harness) if !harness.is_empty() && !SUPPORTED_HARNESS_TYPES.contains(&harness) => {
+                Err(garde::Error::new(HARNESS_INVALID))
+            }
+            _ => Ok(()),
+        }
+    }
 
     /// The timezone must be an IANA identifier.
     pub(super) fn timezone_included(value: &Option<String>, _: &()) -> garde::Result {
@@ -3639,6 +3710,8 @@ mod tests {
             timezone: Some(DEFAULT_TIMEZONE.to_owned()),
             enabled: true,
             slack_thread: false,
+            harness_type: None,
+            model: None,
             next_run_at: None,
         }
     }
@@ -3649,6 +3722,23 @@ mod tests {
         let mut without_schedule = candidate();
         without_schedule.cron_expression = None;
         assert!(without_schedule.validate_fields().is_ok());
+        let mut with_harness_and_model = candidate();
+        with_harness_and_model.harness_type = Some("pi".to_owned());
+        with_harness_and_model.model = Some("google/gemini-4-neon".to_owned());
+        assert!(with_harness_and_model.validate_fields().is_ok());
+    }
+
+    #[test]
+    fn unknown_harness_and_oversized_model_are_rejected() {
+        let mut bad_harness = candidate();
+        bad_harness.harness_type = Some("unknown".to_owned());
+        let errors = bad_harness.validate_fields().unwrap_err();
+        assert_eq!(keys(errors), vec!["harness_type".to_owned()]);
+
+        let mut bad_model = candidate();
+        bad_model.model = Some("m".repeat(129));
+        let errors = bad_model.validate_fields().unwrap_err();
+        assert_eq!(keys(errors), vec!["model".to_owned()]);
     }
 
     #[test]
